@@ -1,6 +1,7 @@
 // src/api/session.ts
 import { Env } from "../types";
 import { getSession } from "../auth/middleware";
+import { verifyJWT } from "../auth/jwt";
 import {
   AssetBindMode,
   AssetDescriptor,
@@ -12,7 +13,7 @@ import {
   SourceRefEntry,
   UnifiedProtocolEnvelope
 } from "../orchestration/types";
-import { extractHandoverBundleFromStepOutputs } from "../orchestration/slicing";
+import { extractHandoverBundleFromStepOutputs, HANDOVER_KEY_MEDIA } from "../orchestration/slicing";
 
 export class StorageUnavailableError extends Error {
   constructor(message = "权威状态存储服务暂时不可用，请稍后重试。") {
@@ -429,6 +430,7 @@ export async function finishRunWithoutCommit(
     runId: string;
     outcome: "FAILED" | "ABORTED";
     expectedOccupancyPhase?: string;
+    browserCancellation?: { planHash: string; handshakeId: string } | { nonceHash: string };
     failureStatus?: number | null;
     failureCode?: string | null;
     failureMessage?: string | null;
@@ -438,6 +440,25 @@ export async function finishRunWithoutCommit(
     return { success: false, sessionChanges: 0, planChanges: 0 };
   }
   try {
+    const cancel = params.browserCancellation;
+    if (cancel && params.expectedOccupancyPhase !== "EXECUTING") {
+      return { success: false, sessionChanges: 0, planChanges: 0 };
+    }
+    const handshake = cancel && "handshakeId" in cancel ? cancel : null;
+    const cancelGuard = handshake
+      ? `AND plan_hash = ? AND EXISTS (
+           SELECT 1 FROM dag_handshakes
+           WHERE handshake_id = ? AND user_id = ? AND session_id = ?
+             AND status = 'ISSUED' AND datetime(expires_at) > datetime('now')
+         )`
+      : cancel && "nonceHash" in cancel
+        ? "AND exec_owner = 'BROWSER_TAIL' AND client_commit_nonce_hash = ?"
+        : "";
+    const cancelArgs = handshake
+      ? [handshake.planHash, handshake.handshakeId, params.userId, params.sessionId]
+      : cancel && "nonceHash" in cancel
+        ? [cancel.nonceHash]
+        : [];
     const sessionUpdateSql = params.expectedOccupancyPhase
       ? `UPDATE chat_session_states
          SET active_run_id = NULL,
@@ -469,7 +490,7 @@ export async function finishRunWithoutCommit(
              SELECT 1 FROM chat_session_states
              WHERE user_id = ? AND session_id = ? AND active_run_id = ? AND occupancy_phase = ?
                AND deleted_at IS NULL
-           )`
+           ) ${cancelGuard}`
       : `UPDATE dag_run_plans
          SET commit_state = ?,
              status = ?,
@@ -493,7 +514,8 @@ export async function finishRunWithoutCommit(
           params.userId,
           params.sessionId,
           params.runId,
-          params.expectedOccupancyPhase
+          params.expectedOccupancyPhase,
+          ...cancelArgs
         )
       : env.DB.prepare(planUpdateSql).bind(
           params.outcome,
@@ -515,7 +537,17 @@ export async function finishRunWithoutCommit(
         )
       : env.DB.prepare(sessionUpdateSql).bind(params.userId, params.sessionId, params.runId);
 
-    const batchResults = await env.DB.batch([planStmt, sessionStmt]);
+    const statements = [planStmt, sessionStmt];
+    if (handshake) {
+      statements.push(
+        env.DB.prepare(
+          `UPDATE dag_handshakes SET status = 'ABORTED'
+           WHERE handshake_id = ? AND user_id = ? AND session_id = ? AND status = 'ISSUED'
+             AND changes() = 1`
+        ).bind(handshake.handshakeId, params.userId, params.sessionId)
+      );
+    }
+    const batchResults = await env.DB.batch(statements);
     const planChanges = Number(batchResults[0]?.meta?.changes ?? 0);
     const sessionChanges = Number(batchResults[1]?.meta?.changes ?? 0);
 
@@ -2058,9 +2090,14 @@ export async function commitAuthoritativeSessionTurn(
     const now = Date.now();
     const summaryText = finalOutput.replace(/\s+/g, " ").trim().slice(0, 600);
     const attemptId = crypto.randomUUID();
+    const generatedMedia =
+      params.authMode === "cloud"
+        ? params.generatedMedia || []
+        : params.serverTrustedGeneratedMedia || [];
     const tailPayloadJson = JSON.stringify({
       finalOutput,
       generatedMedia: params.generatedMedia || [],
+      generatedAssetIds: Array.from(new Set(generatedMedia.map((media) => media.asset_id))),
       perceptualCacheUpdates: params.perceptualCacheUpdates || []
     });
 
@@ -2227,10 +2264,6 @@ export async function commitAuthoritativeSessionTurn(
     }
 
     // Promote generated media from STAGING -> COMMITTED (cloud or server-persisted Phase 1 media before browser_tail)
-    const generatedMedia =
-      params.authMode === "cloud"
-        ? params.generatedMedia || []
-        : params.serverTrustedGeneratedMedia || [];
     const generatedAssetIds: string[] = [];
     for (const gm of generatedMedia) {
       generatedAssetIds.push(gm.asset_id);
@@ -2757,6 +2790,57 @@ export async function tombstoneAndPurgeSession(
   return { deleted: true };
 }
 
+async function loadHistoryGeneratedAssetIds(
+  env: Env,
+  userId: string,
+  snapshot: AuthoritativeSessionSnapshot
+): Promise<Record<string, string[]>> {
+  const permittedIds = new Set(
+    snapshot.session_asset_ledger
+      .filter((asset) => asset.origin === "generated")
+      .map((asset) => asset.asset_id)
+  );
+  if (!permittedIds.size) return {};
+
+  const rows = await env.DB.prepare(
+    `SELECT run_id,
+            CASE WHEN json_valid(tail_result_json) THEN json_extract(tail_result_json, '$.generatedAssetIds') END AS asset_ids,
+            CASE WHEN json_valid(tail_result_json) THEN json_extract(tail_result_json, '$.generatedMedia') END AS tail_media,
+            CASE WHEN json_valid(step_outputs_json) THEN json_extract(step_outputs_json, ?) END AS handover_media
+     FROM dag_run_plans WHERE user_id = ? AND session_id = ? AND commit_state = 'COMMITTED'`
+  )
+    .bind(`$.${HANDOVER_KEY_MEDIA}`, userId, snapshot.session_id)
+    .all<{
+      run_id: string;
+      asset_ids: string | null;
+      tail_media: string | null;
+      handover_media: string | null;
+    }>();
+  const result = new Map<string, string[]>();
+  const mediaIds = (json: string | null) => {
+    const media = safeJsonParse<MediaArtifact[]>(json, []);
+    return Array.isArray(media) ? media.map((asset) => asset?.asset_id) : [];
+  };
+  for (const row of rows.results || []) {
+    const saved = safeJsonParse<string[] | null>(row.asset_ids, null);
+    const candidates = Array.isArray(saved)
+      ? saved
+      : [
+          ...(snapshot.commits[row.run_id]?.generated_asset_ids || []),
+          ...mediaIds(row.tail_media),
+          ...mediaIds(row.handover_media)
+        ];
+    const ids = [...new Set(candidates.filter((id) => permittedIds.has(id)))];
+    if (ids.length) result.set(row.run_id, ids);
+  }
+  for (const commit of Object.values(snapshot.commits)) {
+    if (result.has(commit.commit_id)) continue;
+    const ids = (commit.generated_asset_ids || []).filter((id) => permittedIds.has(id));
+    if (ids.length) result.set(commit.commit_id, ids);
+  }
+  return Object.fromEntries(result);
+}
+
 export async function handleGetSessionState(
   request: Request,
   env: Env,
@@ -2778,10 +2862,20 @@ export async function handleGetSessionState(
   }
   try {
     const snapshot = await loadAuthoritativeSessionState(env, session.userId, cleanId);
-    return new Response(JSON.stringify(buildPublicSessionSnapshot(snapshot)), {
-      status: 200,
-      headers: { "Content-Type": "application/json" }
-    });
+    const historyMedia =
+      new URL(request.url).searchParams.get("history_media") === "1"
+        ? await loadHistoryGeneratedAssetIds(env, session.userId, snapshot)
+        : undefined;
+    return new Response(
+      JSON.stringify({
+        ...buildPublicSessionSnapshot(snapshot),
+        ...(historyMedia ? { history_generated_asset_ids_by_run: historyMedia } : {})
+      }),
+      {
+        status: 200,
+        headers: { "Content-Type": "application/json" }
+      }
+    );
   } catch (err: any) {
     if (err instanceof SessionDeletedError) {
       return new Response(JSON.stringify({ error: "session_deleted", message: err.message }), {
@@ -3108,6 +3202,94 @@ export async function handleCommitRetrySessionTurn(
         status: 503,
         headers: { "Content-Type": "application/json" }
       }
+    );
+  }
+}
+
+export async function handleCancelBrowserDownload(
+  request: Request,
+  env: Env,
+  sessionId: string
+): Promise<Response> {
+  const session = await getSession(request, env);
+  if (!session) return Response.json({ error: "Unauthorized" }, { status: 401 });
+
+  let cleanId: string;
+  try {
+    cleanId = decodeURIComponent(sessionId).trim();
+  } catch {
+    return Response.json({ error: "invalid_session_id" }, { status: 400 });
+  }
+  const body = (await request.json().catch(() => null)) as {
+    run_id?: unknown;
+    continuation_token?: unknown;
+    client_commit_token?: unknown;
+  } | null;
+  const runId = typeof body?.run_id === "string" ? body.run_id.trim() : "";
+  const continuation = typeof body?.continuation_token === "string" ? body.continuation_token : "";
+  const commitToken = typeof body?.client_commit_token === "string" ? body.client_commit_token : "";
+  if (
+    !cleanId ||
+    !runId ||
+    runId.length > 128 ||
+    Boolean(continuation) === Boolean(commitToken) ||
+    continuation.length > 8192 ||
+    commitToken.length > 256
+  ) {
+    return Response.json({ error: "invalid_browser_cancellation" }, { status: 400 });
+  }
+  try {
+    let browserCancellation: { planHash: string; handshakeId: string } | { nonceHash: string };
+    if (commitToken) {
+      browserCancellation = { nonceHash: await sha256Hex(commitToken) };
+    } else {
+      const claims = await verifyJWT(continuation, env.JWT_SECRET);
+      if (
+        claims?.sub !== session.userId ||
+        claims.sid !== cleanId ||
+        claims.rid !== runId ||
+        typeof claims.jti !== "string" ||
+        typeof claims.ph !== "string"
+      ) {
+        return Response.json({ error: "invalid_browser_cancellation" }, { status: 403 });
+      }
+      browserCancellation = { planHash: claims.ph, handshakeId: claims.jti };
+    }
+
+    const result = await finishRunWithoutCommit(env, {
+      userId: session.userId,
+      sessionId: cleanId,
+      runId,
+      outcome: "ABORTED",
+      expectedOccupancyPhase: "EXECUTING",
+      browserCancellation,
+      failureStatus: 409,
+      failureCode: "browser_download_cancelled",
+      failureMessage: "用户已取消本次浏览器模型下载。"
+    });
+    if (result.success) return Response.json({ cancelled: true });
+    const plan = await env.DB.prepare(
+      "SELECT commit_state, failure_code FROM dag_run_plans WHERE user_id = ? AND session_id = ? AND run_id = ?"
+    )
+      .bind(session.userId, cleanId, runId)
+      .first<{ commit_state: string; failure_code: string | null }>();
+    if (plan?.commit_state === "ABORTED" && plan.failure_code === "browser_download_cancelled") {
+      return Response.json({ cancelled: true });
+    }
+    const snapshot = await loadAuthoritativeSessionState(env, session.userId, cleanId);
+    return Response.json(
+      {
+        error: "browser_cancellation_conflict",
+        authoritative_git_state: buildPublicSessionSnapshot(snapshot)
+      },
+      { status: 409 }
+    );
+  } catch (err) {
+    return Response.json(
+      {
+        error: err instanceof SessionDeletedError ? "session_deleted" : "storage_unavailable"
+      },
+      { status: err instanceof SessionDeletedError ? 410 : 503 }
     );
   }
 }

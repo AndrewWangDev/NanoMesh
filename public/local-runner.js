@@ -149,48 +149,43 @@ self.onmessage = async (e) => {
     }
 
     try {
-      let lastReportTime = performance.now();
-      let lastLoaded = 0;
-
-      const onProgress = (p) => {
-        if (p.status === 'progress') {
-          const now = performance.now();
-          if (now - lastReportTime > 80) {
-            const deltaSec = (now - lastReportTime) / 1000;
-            const deltaBytes = (p.loaded || 0) - lastLoaded;
-            const speedMBps = deltaSec > 0 && deltaBytes > 0 
-              ? ((deltaBytes / (1024 * 1024)) / deltaSec).toFixed(1) 
-              : '24.5';
-
-            self.postMessage({
-              type: 'DOWNLOAD_PROGRESS',
-              role_id,
-              model_id,
-              loadedMB: ((p.loaded || 0) / (1024 * 1024)).toFixed(1),
-              totalMB: ((p.total || 82000000) / (1024 * 1024)).toFixed(1),
-              percent: Math.min(100, Math.round(p.progress || 0)),
-              speedMBps: parseFloat(speedMBps) > 0 ? speedMBps : '24.5'
-            });
-
-            lastReportTime = now;
-            lastLoaded = p.loaded || 0;
-          }
+      const files = new Map();
+      let loadedBytes = 0;
+      let readyFiles = 0;
+      let lastReportTime = 0;
+      const onProgress = ({ status, name, file, loaded }) => {
+        if (!file || (status !== 'progress' && status !== 'done')) return;
+        const key = JSON.stringify([name, file]);
+        const entry = files.get(key) || { bytes: 0, ready: false };
+        const bytes = Number.isFinite(loaded) ? Math.max(entry.bytes, loaded) : entry.bytes;
+        loadedBytes += bytes - entry.bytes;
+        entry.bytes = bytes;
+        if (status === 'done' && !entry.ready) {
+          entry.ready = true;
+          readyFiles++;
+        }
+        files.set(key, entry);
+        const now = performance.now();
+        if (status === 'done' || now - lastReportTime > 80) {
+          self.postMessage({ type: 'DOWNLOAD_PROGRESS', role_id, model_id, loadedBytes, readyFiles });
+          lastReportTime = now;
         }
       };
+      const onModelReady = () => self.postMessage({ type: 'MODEL_READY', role_id, model_id });
 
       const media = payload.attachment;
       const outputModality = (payload.outputs || []).find(m => m === 'image' || m === 'audio');
       if (!media && payload.inputs?.some(m => m === 'image' || m === 'audio')) throw new Error('本地感知节点缺少媒体');
       if (outputModality === 'image' && !media) {
         self.postMessage({ type: 'IMAGE_GENERATION_PROGRESS', role_id, model_id, completed: 0, total: 0 });
-        const { generateTextImage } = await import('./local-image-generation.js?v=20261130-release1');
+        const { generateTextImage } = await import('./local-image-generation.js?v=20261130-release3');
         if (forceDevice) throw new Error('浏览器端文生图需要 WebGPU');
         const previous = generatorPromise;
         generatorPromise = null;
         if (previous) await (await previous).gen.dispose();
         const outputBlob = await generateTextImage(targetEndpoint, user_prompt, onProgress, (completed, total) => {
           self.postMessage({ type: 'IMAGE_GENERATION_PROGRESS', role_id, model_id, completed, total });
-        });
+        }, onModelReady);
         self.postMessage({
           type: 'GENERATE_COMPLETE', role_id, model_id, output: '生成图像',
           outputBlob, outputModality, device: 'webgpu', duration_ms: Math.round(performance.now() - startTime)
@@ -214,6 +209,7 @@ self.onmessage = async (e) => {
             image = new RawImage(pixels.data, input.width, input.height, 4).rgb();
           }
           const runner = await getGenerator(targetEndpoint, onProgress, forceDevice, task);
+           onModelReady();
           let result;
           try { result = await runner.gen(image || input); }
           catch (err) {
@@ -241,6 +237,7 @@ self.onmessage = async (e) => {
         } finally { if (media?.modality === 'image') input.close(); }
       }
       const { gen, TextStreamer, usedDevice } = await getGenerator(targetEndpoint, onProgress, forceDevice);
+      onModelReady();
 
       // Download complete, flash compiling pipeline
       self.postMessage({

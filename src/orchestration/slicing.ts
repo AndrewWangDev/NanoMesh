@@ -8,7 +8,7 @@ import {
   UnifiedProtocolEnvelope
 } from "./types";
 
-const HANDOVER_KEY_MEDIA = "__nm_generated_media";
+export const HANDOVER_KEY_MEDIA = "__nm_generated_media";
 const HANDOVER_KEY_CONSUMED = "__nm_consumed_assets";
 const HANDOVER_KEY_PERCEPTUAL = "__nm_perceptual_updates";
 const HANDOVER_KEY_ALLOW_FAILOVER = "__nm_allow_standby_failover";

@@ -3651,6 +3651,9 @@ async function runUnitTests() {
       syncSaveHistoryToCloud,
       fetchCloudHistory,
       rollbackTurnToPreFlight,
+      captureCanvasSnapshotDraft,
+      restoreConversationFromHistory,
+      renderHistoryMedia,
       sendChatMessage,
       handleSSEMessage,
       setWorkflowExecutionLocked
@@ -3691,6 +3694,9 @@ async function runUnitTests() {
         this.children.push(child);
         return child;
       },
+      replaceChildren(...children: any[]) {
+        this.children = children;
+      },
       insertBefore(child: any) {
         this.children.unshift(child);
         return child;
@@ -3730,6 +3736,8 @@ async function runUnitTests() {
   let customFetchHandler: ((url: string, init?: any) => Promise<any>) | null = null;
   let vmSandbox: any;
 
+  const windowListeners = new Map<string, () => void>();
+  let testLocale = "zh";
   const baseWindow: any = {
     innerWidth: 1280,
     location: { href: "/", search: "", pathname: "/", replace: () => {} },
@@ -3739,7 +3747,7 @@ async function runUnitTests() {
       setItem: (k: string, v: string) => storageMap.set(k, String(v)),
       removeItem: (k: string) => storageMap.delete(k)
     },
-    addEventListener: () => {},
+    addEventListener: (event: string, listener: () => void) => windowListeners.set(event, listener),
     matchMedia: () => ({ matches: false, addEventListener: () => {} }),
     marked: { parse: (s: string) => `<p>${s}</p>` },
     DOMPurify: { sanitize: (s: string) => s }
@@ -3793,12 +3801,12 @@ async function runUnitTests() {
     requestAnimationFrame: (cb: () => void) => cb(),
     cancelAnimationFrame: () => {},
     escapeHtml: (s: string) => String(s || ""),
-    t: (k: string) => k,
-    getLocale: () => "zh",
+    t: (k: string) =>
+      k === "dag.route_label" ? (testLocale === "en" ? "Route:" : "当前路由:") : k,
+    getLocale: () => testLocale,
     setLocale: () => {},
     getCompactRoleName: (_id: string, name: string) => name,
     getCompactModelName: (_id: string, name: string) => name,
-    getCompactTemplateName: (_id: string, name: string) => name,
     getCompactIntentName: (i: string) => i,
     getCompactArbitrationText: () => "Arb OK",
     fetch: async (url: string, init?: any) => {
@@ -4119,6 +4127,228 @@ async function runUnitTests() {
   );
   assert.equal(switchAfterFailReq.body.reRouteMode, "switch_template");
   assert.equal(switchAfterFailReq.body.chosenTemplateId, "tpl_cloud_fallback");
+
+  // The route label, menu and saved snapshot all use the actual template, including on rollback.
+  const routeTitle = sandboxDocument.getElementById("macro-route-chain");
+  const routeLabel = sandboxDocument.getElementById("macro-label");
+  const routeMenu = sandboxDocument.getElementById("macro-dropdown");
+  const drawTemplate = {
+    template_id: "tpl-draw-test",
+    name_zh: "文生图创作流水线",
+    name_en: "Text-to-Image Pipeline"
+  };
+  const chatTemplate = {
+    template_id: "tpl-chat-test",
+    name_zh: "全能直答",
+    name_en: "Direct Chat"
+  };
+  const extraTemplate = { template_id: "tpl-extra-test", name_zh: "备用模板", name_en: "Backup" };
+  const drawerNode = {
+    node_id: "draw",
+    role_id: "role_flux_draw",
+    name_zh: "视觉概念与图像生成",
+    name_en: "Visual Concept & Image Generation",
+    selected_model: { model_id: "draw-model", display_name: "Draw Model", inference_target: "edge" }
+  };
+  const renderPlan = (template: typeof drawTemplate, candidates: (typeof drawTemplate)[]) =>
+    vmApi.handleSSEMessage(
+      "dag_plan",
+      { template, candidate_templates: candidates, nodes: [{ ...drawerNode }] },
+      "route-ui-test",
+      "Draw a cat"
+    );
+  const activeRouteIds = () =>
+    [
+      ...String(routeMenu.innerHTML).matchAll(
+        /class="macro-dropdown-item active" data-tpl-id="([^"]+)"/g
+      )
+    ].map((match) => match[1]);
+  vmApi.setWorkflowExecutionLocked(false);
+  renderPlan(drawTemplate, [chatTemplate, drawTemplate]);
+  assert.equal(routeTitle.textContent, "文生图创作流水线");
+  assert.deepEqual(activeRouteIds(), [drawTemplate.template_id]);
+  assert.doesNotMatch(routeMenu.innerHTML, /视觉概念与图像生成/);
+
+  const setRouteTestLocale = (locale: string) => {
+    testLocale = locale;
+    windowListeners.get("nanomesh-locale-changed")!();
+  };
+  setRouteTestLocale("en");
+  assert.equal(routeTitle.textContent, "Text-to-Image Pipeline");
+  assert.match(routeMenu.innerHTML, /Route 2: Text-to-Image Pipeline/);
+  assert.deepEqual(activeRouteIds(), [drawTemplate.template_id]);
+  setRouteTestLocale("zh");
+
+  vmSandbox.window._stagedCanvasDraft = vmApi.captureCanvasSnapshotDraft("switch_template");
+  renderPlan(chatTemplate, [chatTemplate, extraTemplate]);
+  assert.equal(routeTitle.textContent, "全能直答");
+  assert.deepEqual(activeRouteIds(), [chatTemplate.template_id]);
+  vmApi.handleSSEMessage("dag_error", { error: "Simulated route-switch failure" }, "route-ui-test");
+  assert.equal(routeTitle.textContent, "文生图创作流水线");
+  assert.deepEqual(activeRouteIds(), [drawTemplate.template_id]);
+  assert.match(routeMenu.innerHTML, /路线 1: 全能直答/);
+  assert.doesNotMatch(routeMenu.innerHTML, /备用模板/);
+
+  const routeHistory = {
+    id: "route-ui-history",
+    title: "History test",
+    rounds: [
+      {
+        runId: "route-r1",
+        roundIndex: 1,
+        assistantOutput: "Initial",
+        template: drawTemplate,
+        nodes: [drawerNode]
+      },
+      {
+        runId: "route-r2",
+        roundIndex: 2,
+        assistantOutput: "Latest saved",
+        template: chatTemplate,
+        candidateTemplates: [drawTemplate, chatTemplate],
+        nodes: [drawerNode]
+      },
+      {
+        runId: "route-failed",
+        roundIndex: 2,
+        assistantOutput: "",
+        isFastFailed: true,
+        template: extraTemplate,
+        nodes: [drawerNode]
+      }
+    ]
+  };
+  vmApi.restoreConversationFromHistory(routeHistory);
+  assert.equal(routeLabel.textContent, "快照:");
+  assert.equal(routeTitle.textContent, "全能直答");
+  assert.deepEqual(activeRouteIds(), [chatTemplate.template_id]);
+  setRouteTestLocale("en");
+  assert.equal(routeLabel.textContent, "Snapshot:");
+  assert.equal(routeTitle.textContent, "Direct Chat");
+  assert.deepEqual(activeRouteIds(), [chatTemplate.template_id]);
+
+  vmApi.restoreConversationFromHistory({
+    ...routeHistory,
+    rounds: [{ ...routeHistory.rounds[1], candidateTemplates: [] }]
+  });
+  assert.equal(routeTitle.textContent, "Direct Chat");
+  assert.equal(routeMenu.innerHTML, "");
+  assert.equal(sandboxDocument.getElementById("macro-capsule-btn").onclick, null);
+  setRouteTestLocale("zh");
+  console.log("  [PASS] Actual template route label, rollback, snapshots and locale");
+
+  vmSandbox.window.historyAccountId = "u_vm";
+  const uploadGrid = makeEl("upload-history-grid");
+  const originalGallery = makeEl("original-history-gallery");
+  const revisedGallery = makeEl("revised-history-gallery");
+  const mediaLedger = [
+    {
+      asset_id: "upload",
+      filename: "Input image",
+      modality: "image",
+      origin: "upload",
+      r2_key: "tmp/u_vm/upload.png"
+    },
+    {
+      asset_id: "original",
+      filename: "Original output",
+      modality: "image",
+      origin: "generated",
+      r2_key: "tmp/u_vm/original.png"
+    },
+    {
+      asset_id: "revised",
+      filename: "Revised output",
+      modality: "image",
+      origin: "generated",
+      r2_key: "tmp/u_vm/revised.png"
+    }
+  ];
+  vmApi.renderHistoryMedia(
+    [
+      {
+        row: { querySelector: () => uploadGrid },
+        isUser: true,
+        round: {
+          runId: "original-run",
+          assets: [
+            { asset_id: "upload", name: "Input image", modality: "image", previewUrl: "blob:old" }
+          ]
+        }
+      },
+      {
+        row: { querySelector: () => originalGallery },
+        isUser: false,
+        round: { runId: "original-run" }
+      },
+      {
+        row: { querySelector: () => revisedGallery },
+        isUser: false,
+        round: { runId: "revised-run", baseRunId: "original-run" }
+      }
+    ],
+    mediaLedger,
+    {
+      "original-run": { introduced_asset_ids: ["upload"], generated_asset_ids: ["original"] }
+    },
+    { "revised-run": ["revised"] }
+  );
+  assert.match(uploadGrid.innerHTML, /tmp%2Fu_vm%2Fupload\.png/);
+  assert.doesNotMatch(uploadGrid.innerHTML, /blob:old/);
+  assert.match(originalGallery.children[0].children[0].src, /original\.png$/);
+  assert.match(revisedGallery.children[0].children[0].src, /revised\.png$/);
+  console.log(
+    "  [PASS] History rendering restores upload references and places generated images in the correct revision"
+  );
+
+  let cancelRequests = 0;
+  customFetchHandler = async (url) => {
+    if (url.endsWith("/cancel-browser-download")) {
+      cancelRequests++;
+      if (cancelRequests === 1) throw new Error("Network temporarily unavailable");
+      return Response.json({ cancelled: true });
+    }
+    throw new Error("Unexpected request during explicit browser cancellation: " + url);
+  };
+  vmSandbox.window.chatSessionId = "browser-cancel-ui";
+  vmApi.setWorkflowExecutionLocked(true);
+  vmApi.handleSSEMessage(
+    "client_exec_request",
+    {
+      run_id: "download-run",
+      role_id: "download-role",
+      model_id: "browser-download-model",
+      client_commit_token: "download-token",
+      continuation_token: "must-not-fail-over"
+    },
+    "download-ui-test"
+  );
+  const downloadWorker = vmSandbox.window._localWorker;
+  const cancelButton = [...mockElements.values()].findLast((el) => el.textContent === "取消下载");
+  assert.ok(cancelButton);
+  await downloadWorker.onmessage({
+    data: { type: "DOWNLOAD_PROGRESS", loadedBytes: 1024, readyFiles: 1 },
+    currentTarget: downloadWorker
+  });
+  await cancelButton.onclick();
+  assert.equal(downloadWorker.terminated, true);
+  assert.equal(cancelButton.textContent, "重试取消");
+  vmApi.setWorkflowExecutionLocked(false);
+  assert.equal(
+    vmApi.getState().isWorkflowExecuting,
+    true,
+    "Hold the session until cancellation is confirmed"
+  );
+  await downloadWorker.onerror({ message: "Ignored after cancel", currentTarget: downloadWorker });
+  await cancelButton.onclick();
+  await vmSandbox.window._activeLocalRunnerPromise;
+  assert.equal(vmApi.getState().isWorkflowExecuting, false);
+  assert.equal(cancelRequests, 2);
+  assert.ok(!capturedFetches.some((f) => f.url === "/api/chat/continue"));
+  vmSandbox.window._activeLocalRunnerPromise = null;
+  console.log(
+    "  [PASS] Browser download cancel stops the Worker, retries confirmation and suppresses failover"
+  );
 
   // Suite 24b: Phase 4 Closure - Delete 409 keeps local drawer/view & AWAITING_COMMIT lock + abandon (NM-STATE-R01/R03)
   assert.ok(
@@ -4644,6 +4874,57 @@ async function runUnitTests() {
     path.resolve(process.cwd(), "public/local-runner.js"),
     "utf8"
   );
+  const progressEvents: any[] = [];
+  const workerScope = vm.createContext({
+    self: { postMessage: (event: unknown) => progressEvents.push(event) },
+    performance: {
+      now: (() => {
+        let tick = 0;
+        return () => (tick += 100);
+      })()
+    },
+    console
+  });
+  vm.runInContext(localRunnerSource, workerScope);
+  vm.runInContext(
+    `
+    getGenerator = async (_endpoint, report) => {
+      report({name:'model',file:'a',status:'progress',loaded:100,total:900});
+      report({name:'model',file:'b',status:'progress',loaded:25,total:800});
+      report({name:'model',file:'a',status:'progress',loaded:50,total:500});
+      report({name:'model',file:'a',status:'done'});
+      report({name:'model',file:'a',status:'done'});
+      report({name:'model',file:'b',status:'progress',loaded:75,total:0});
+      report({name:'model',file:'b',status:'done'});
+      return {gen: async () => ({text:'Transcribed audio'}),usedDevice:'webgpu'};
+    };
+  `,
+    workerScope
+  );
+  await workerScope.self.onmessage({
+    data: {
+      type: "GENERATE",
+      payload: {
+        model_id: "progress-test",
+        attachment: { modality: "audio", samples: [] }
+      }
+    }
+  });
+  const reports = progressEvents.filter((event) => event.type === "DOWNLOAD_PROGRESS");
+  assert.deepEqual(
+    reports.map((event) => event.loadedBytes),
+    [100, 125, 125, 125, 125, 175, 175]
+  );
+  assert.deepEqual(
+    reports.map((event) => event.readyFiles),
+    [0, 0, 0, 1, 1, 1, 2]
+  );
+  assert.ok(reports.every((report) => !("totalMB" in report) && !("percent" in report)));
+  assert.ok(progressEvents.some((event) => event.type === "MODEL_READY"));
+  console.log(
+    "  [PASS] Download progress aggregates parallel files without guessed totals or duplicate bytes"
+  );
+
   assert.ok(
     localRunnerSource.includes("dtype: 'q4'") &&
       !localRunnerSource.includes("dtype: 'q4f16'") &&

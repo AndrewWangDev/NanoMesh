@@ -3175,6 +3175,187 @@ async function runRealSqliteClosureSuite() {
   console.log(
     "  [PASS] Janus plan selects the browser model and commits a PNG without image input"
   );
+  const readHistoryMedia = async () => {
+    const response = await handleGetSessionState(
+      new Request("https://nanomesh.local/api/session/" + janusSession + "/state?history_media=1", {
+        headers: janusHeaders
+      }),
+      env,
+      janusSession
+    );
+    assert.equal(response.status, 200);
+    return (await response.json()) as {
+      history_generated_asset_ids_by_run: Record<string, string[]>;
+    };
+  };
+  assert.deepEqual((await readHistoryMedia()).history_generated_asset_ids_by_run[janus.run_id], [
+    janusAssetId
+  ]);
+  const imageRevisionRun = "history-image-revision-2";
+  const revisionDag = buildSampleDag();
+  const revisionImage = {
+    asset_id: "history-image-revision-2-asset",
+    modality: "image" as const,
+    mime_type: "image/png",
+    file_size: janusPng.length,
+    r2_key: `tmp/${billingUser}/${janusSession}/revised.png`,
+    source_digest: "revised-image-digest"
+  };
+  await r2.put(revisionImage.r2_key, new Uint8Array(janusPng));
+  await acquireSessionExecutionLock(env, {
+    userId: billingUser,
+    sessionId: janusSession,
+    runId: imageRevisionRun,
+    clientOpId: imageRevisionRun
+  });
+  await registerAndFreezeDagRunPlan(env, {
+    userId: billingUser,
+    sessionId: janusSession,
+    runId: imageRevisionRun,
+    clientOpId: imageRevisionRun,
+    requestDigest: imageRevisionRun,
+    planHash: await computePlanHash(revisionDag),
+    dag: revisionDag,
+    originalEnvelope: janusEnvelope,
+    resolvedEnvelope: janusEnvelope,
+    isReRun: true,
+    baseCommitId: janus.run_id,
+    expectedParentCommitId: null,
+    expectedBaseRevision: 1
+  });
+  const imageRevision = await commitAuthoritativeSessionTurn(env, {
+    userId: billingUser,
+    sessionId: janusSession,
+    runId: imageRevisionRun,
+    envelope: janusEnvelope,
+    dag: revisionDag,
+    finalOutput: "Revised image",
+    generatedMedia: [revisionImage],
+    perceptualCacheUpdates: [],
+    authMode: "cloud"
+  });
+  assert.equal(imageRevision.ok, true);
+  // Simulate history saved before per-run IDs were available.
+  db.prepare(
+    "UPDATE dag_run_plans SET tail_result_json=json_remove(tail_result_json,'$.generatedAssetIds') WHERE user_id=? AND run_id=?"
+  ).run(billingUser, imageRevisionRun);
+  assert.deepEqual((await readHistoryMedia()).history_generated_asset_ids_by_run, {
+    [janus.run_id]: [janusAssetId],
+    [imageRevisionRun]: [revisionImage.asset_id]
+  });
+  console.log(
+    "  [PASS] History media distinguishes original and legacy revision despite shared commit ID"
+  );
+
+  async function prepareCancellation(label: string, tail: boolean) {
+    const sessionId = "cancel-download-" + label;
+    const runId = sessionId + "-run";
+    const dag = buildSampleDag();
+    const envelope = buildEnvelope(sessionId, billingUser, "Download test");
+    const planHash = await computePlanHash(dag);
+    await acquireSessionExecutionLock(env, {
+      userId: billingUser,
+      sessionId,
+      runId,
+      clientOpId: runId
+    });
+    await registerAndFreezeDagRunPlan(env, {
+      userId: billingUser,
+      sessionId,
+      runId,
+      clientOpId: runId,
+      requestDigest: runId,
+      planHash,
+      dag,
+      originalEnvelope: envelope,
+      resolvedEnvelope: envelope,
+      isReRun: false,
+      expectedParentCommitId: null,
+      expectedBaseRevision: null
+    });
+    const handshakeId = runId + "-handshake";
+    let credential: { client_commit_token: string } | { continuation_token: string };
+    if (tail) {
+      credential = {
+        client_commit_token: await acquireBrowserTailCredential(env, billingUser, sessionId, runId)
+      };
+    } else {
+      db.prepare(
+        "INSERT INTO dag_handshakes (handshake_id,user_id,session_id,template_id,next_step,status,expires_at) VALUES (?,?,?,?,1,'ISSUED',datetime('now','+5 minutes'))"
+      ).run(handshakeId, billingUser, sessionId, dag.template.template_id);
+      credential = {
+        continuation_token: await signJWT(
+          { sub: billingUser, sid: sessionId, rid: runId, jti: handshakeId, ph: planHash },
+          env.JWT_SECRET,
+          300
+        )
+      };
+    }
+    const post = (action: string, body: object) =>
+      worker.fetch(
+        new Request(`https://nanomesh.local/api/session/${sessionId}/${action}`, {
+          method: "POST",
+          headers: janusHeaders,
+          body: JSON.stringify(body)
+        }),
+        env,
+        {} as ExecutionContext
+      );
+    const cancel = () => post("cancel-browser-download", { run_id: runId, ...credential });
+    const resume = () =>
+      reservePhaseCredits(
+        env,
+        billingUser,
+        runId,
+        "resume_" + handshakeId,
+        "resume",
+        0,
+        handshakeId,
+        undefined,
+        sessionId
+      );
+    const commit = () =>
+      post("commit", { run_id: runId, final_output: "Committed result", ...credential });
+    const occupancy = () =>
+      db
+        .prepare("SELECT active_run_id FROM chat_session_states WHERE user_id=? AND session_id=?")
+        .get(billingUser, sessionId)?.active_run_id;
+    return { runId, handshakeId, cancel, resume, commit, occupancy };
+  }
+
+  const tailCancelled = await prepareCancellation("tail", true);
+  assert.equal((await tailCancelled.cancel()).status, 200);
+  assert.equal((await tailCancelled.cancel()).status, 200);
+  assert.equal(tailCancelled.occupancy(), null);
+  assert.equal((await tailCancelled.commit()).status, 403);
+  const tailCommitted = await prepareCancellation("tail-commit-wins", true);
+  assert.equal((await tailCommitted.commit()).status, 200);
+  assert.equal((await tailCommitted.cancel()).status, 409);
+
+  const midCancelled = await prepareCancellation("middle", false);
+  assert.equal((await midCancelled.cancel()).status, 200);
+  assert.equal((await midCancelled.cancel()).status, 200);
+  assert.equal(midCancelled.occupancy(), null);
+  assert.equal(await midCancelled.resume(), "conflict");
+  assert.equal(
+    db
+      .prepare("SELECT status FROM dag_handshakes WHERE handshake_id=?")
+      .get(midCancelled.handshakeId)?.status,
+    "ABORTED"
+  );
+  const midResumed = await prepareCancellation("resume-wins", false);
+  assert.equal(await midResumed.resume(), "reserved");
+  assert.equal((await midResumed.cancel()).status, 409);
+  assert.equal(midResumed.occupancy(), midResumed.runId);
+  assert.equal(
+    db.prepare("SELECT status FROM dag_handshakes WHERE handshake_id=?").get(midResumed.handshakeId)
+      ?.status,
+    "CONSUMED"
+  );
+  console.log(
+    "  [PASS] Browser download cancellation arbitrates with handover and commit in both orders"
+  );
+
   console.log("  ✓ NM-A05 durable reservation, supplement, duplicate and crash refund: PASSED");
   console.log("\n==================================================");
   console.log("   🎉 REAL SQLITE STATE CLOSURE SUITE PASSED!     ");

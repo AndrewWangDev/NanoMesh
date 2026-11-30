@@ -1,7 +1,7 @@
 const JANUS_ENDPOINT = 'onnx-community/Janus-Pro-1B-ONNX';
 const JANUS_REVISION = '04efdf2e36cb07a034b0d94f7322356b292f0418';
 
-export async function generateTextImage(endpoint, prompt, onDownload, onProgress) {
+export async function generateTextImage(endpoint, prompt, onDownload, onProgress, onReady) {
   if (endpoint !== JANUS_ENDPOINT) throw new Error('该浏览器模型尚未接入文生图：' + endpoint);
   if (typeof prompt !== 'string' || !prompt.trim()) throw new Error('文生图提示词不能为空');
 
@@ -38,6 +38,7 @@ export async function generateTextImage(endpoint, prompt, onDownload, onProgress
     }
   });
   try {
+    onReady?.();
     const inputs = await processor([{ role: '<|User|>', content: prompt }], {
       chat_template: 'text_to_image'
     });

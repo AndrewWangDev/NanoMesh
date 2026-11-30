@@ -2,7 +2,7 @@
 import { 
   t, setLocale, getLocale, 
   getCompactRoleName, getCompactModelName, 
-  getCompactTemplateName, getCompactIntentName, getCompactArbitrationText 
+  getCompactIntentName, getCompactArbitrationText
 } from './i18n.js?v=1791660000000';
 
 function localToast(message, type = 'error') {
@@ -708,19 +708,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     if (typeof updateRerouteButtonState === 'function') {
       updateRerouteButtonState();
     }
-    const macroLabel = document.getElementById('macro-label') || document.querySelector('.macro-label');
-    if (macroLabel) {
-      const lockIcon = document.getElementById('macro-lock-icon');
-      const isSnapshot = lockIcon && lockIcon.style.display !== 'none';
-      macroLabel.textContent = isSnapshot ? (isEn ? 'Snapshot:' : '快照:') : (isEn ? 'Route:' : '当前路由:');
-    }
-    const routeChain = document.getElementById('macro-route-chain');
-    const nodesForChain = (typeof activeDagNodes !== 'undefined' && activeDagNodes && activeDagNodes.length > 0)
-      ? activeDagNodes
-      : window.lastDagNodesToRender;
-    if (routeChain && nodesForChain && nodesForChain.length > 0) {
-      routeChain.textContent = nodesForChain.map(n => getCompactRoleName(n.role_id, n.name_zh, n.name_en)).join(' ➔ ');
-    }
+    renderMacroRoute();
     if (typeof renderDagNodesWithAnchors === 'function' && window.lastDagNodesToRender) {
       renderDagNodesWithAnchors(window.lastDagNodesToRender, window.lastDagOptions || {});
     }
@@ -1933,16 +1921,20 @@ document.addEventListener('DOMContentLoaded', async () => {
   window.activeChatAbortController = null;
   let activeDagNodes = [];
   let currentCandidateTemplates = [];
+  let macroRouteSnapshot = false;
+  let macroRouteStatus = null;
   let currentActiveAssistantId = null;
   let currentActiveRunId = null;
 
   // Console Back Button & Workflow State Management
   let isWorkflowExecuting = false;
   let isAwaitingCommitResolution = false;
+  let pendingDownloadCancellation = null;
   window.isAwaitingCommitResolution = false;
   function setWorkflowExecutionLocked(isLocked) {
-    const effectiveLocked = !!isLocked || !!isAwaitingCommitResolution;
-    isWorkflowExecuting = !!isLocked;
+    const cancellingDownload = pendingDownloadCancellation?.sessionId === window.chatSessionId;
+    const effectiveLocked = !!isLocked || !!isAwaitingCommitResolution || cancellingDownload;
+    isWorkflowExecuting = !!isLocked || cancellingDownload;
     window.isWorkflowExecuting = effectiveLocked;
     const macroCapsuleBtn = document.getElementById('macro-capsule-btn');
     const macroDropdown = document.getElementById('macro-dropdown');
@@ -2090,6 +2082,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   function resetToRootInterface() {
     // 1. Abort active execution if running
+    pendingDownloadCancellation = null;
     isAwaitingCommitResolution = false;
     window.isAwaitingCommitResolution = false;
     window._awaitingCommitMeta = null;
@@ -2169,11 +2162,15 @@ document.addEventListener('DOMContentLoaded', async () => {
     window._pendingRoundTrace = null;
     window._pendingClarificationContext = null;
     window.currentRunningTemplateId = null;
+    window.currentRunningTemplateObj = null;
+    macroRouteSnapshot = false;
+    macroRouteStatus = null;
     window.lastUserPrompt = '';
     currentActiveRunId = null;
     currentActiveAssistantId = null;
     activeDagNodes = [];
     currentCandidateTemplates = [];
+    renderMacroRoute();
     window.activeCustomRolePrompts = {};
     window.activeChosenRoleModels = {};
     window.originalNodeConfigs = {};
@@ -2614,6 +2611,117 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
   }
 
+  function historyAssetUrl(asset) {
+    const key = asset?.r2Key || asset?.r2_key;
+    if (typeof key !== 'string' || !window.historyAccountId ||
+        !key.startsWith(`tmp/${window.historyAccountId}/`)) return '';
+    return '/api/asset?key=' + encodeURIComponent(key);
+  }
+
+  function showUnavailableImage(container) {
+    const message = document.createElement('span');
+    message.textContent = getLocale() === 'en' ? 'Image unavailable' : '图片不可用';
+    container.replaceChildren(message);
+  }
+
+  function appendGeneratedImage(gallery, { url, id, name }) {
+    const isEn = getLocale() === 'en';
+    const card = document.createElement('div');
+    card.className = 'generated-image-card';
+    card.style.cssText = 'max-width:360px;border-radius:8px;overflow:hidden;border:1px solid var(--border-color,#e2e8f0);';
+    gallery.appendChild(card);
+    if (!url) {
+      showUnavailableImage(card);
+      return;
+    }
+    const image = document.createElement('img');
+    image.alt = name || (isEn ? 'AI image' : 'AI 生成图片');
+    image.style.cssText = 'width:100%;height:auto;display:block;';
+    image.loading = 'lazy';
+    image.addEventListener('error', () => showUnavailableImage(card), { once: true });
+    image.src = url;
+    const footer = document.createElement('div');
+    footer.style.cssText = 'padding:6px 10px;font-size:11px;color:var(--text-secondary,#64748b);background:var(--bg-secondary,#f8fafc);display:flex;justify-content:space-between;gap:8px;';
+    const title = document.createElement('span');
+    title.textContent = '🖼️ ' + image.alt;
+    const download = document.createElement('a');
+    download.href = url;
+    download.download = `generated-${id.slice(0, 8)}.png`;
+    download.textContent = isEn ? 'Download' : '下载';
+    footer.appendChild(title);
+    footer.appendChild(download);
+    card.appendChild(image);
+    card.appendChild(footer);
+  }
+
+  function renderHistoryMedia(entries, ledger, commits, generatedByRun = {}) {
+    const byId = new Map(ledger.map(asset => [asset.assetId || asset.asset_id || asset.id, asset]));
+    const byKey = new Map(ledger.filter(asset => asset.r2Key || asset.r2_key)
+      .map(asset => [asset.r2Key || asset.r2_key, asset]));
+    const isImage = asset => asset?.modality === 'image' || String(asset?.type || asset?.mime_type || '').startsWith('image/');
+    for (const { round, row, isUser } of entries) {
+      if (row.isConnected === false) continue;
+      const commit = commits[round.runId] || commits[round.baseRunId];
+      if (isUser) {
+        const grid = row.querySelector('.history-round-attachments');
+        if (!grid) continue;
+        const originalUploads = (commit?.introduced_asset_ids || [])
+          .map(id => byId.get(id)).filter(asset => asset && asset.origin !== 'generated');
+        const used = new Set();
+        const files = (Array.isArray(round.assets) ? round.assets : []).filter(Boolean).map(file => {
+          const id = file.assetId || file.asset_id || file.id;
+          let saved = byId.get(id) || byKey.get(file.r2Key || file.r2_key);
+          if (!saved && !historyAssetUrl(file) && isImage(file)) {
+            const matches = originalUploads.filter(asset => (asset.filename || asset.name) === (file.name || file.filename));
+            if (matches.length === 1) saved = matches[0];
+          }
+          if (saved) used.add(saved.assetId || saved.asset_id || saved.id);
+          return { ...file, ...saved, r2Key: saved?.r2_key || saved?.r2Key || file.r2Key };
+        });
+        files.push(...originalUploads.filter(asset => isImage(asset) && !used.has(asset.assetId || asset.asset_id || asset.id)));
+        grid.innerHTML = files.map(file => {
+          const name = String(file.name || file.filename || (getLocale() === 'en' ? 'Attachment' : '附件'));
+          const size = formatFileSize(file.size ?? file.file_size);
+          const url = historyAssetUrl(file);
+          const details = `<div class="user-asset-meta-col"><span class="user-asset-filename">${escapeHtml(name)}</span><span class="user-asset-filesize">${size}</span></div>`;
+          const icon = file.modality === 'audio' ? '🎙️' : name.toLowerCase().endsWith('.pdf') ? '📄' : '📎';
+          const thumb = isImage(file) && url
+            ? `<a class="user-asset-thumb-box" href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer"><img src="${escapeHtml(url)}" class="user-asset-thumb-img" alt="${escapeHtml(name)}" /></a>`
+            : `<div class="user-asset-thumb-box is-doc"><span class="user-asset-doc-icon">${isImage(file) ? (getLocale() === 'en' ? 'Image unavailable' : '图片不可用') : icon}</span></div>`;
+          return `<div class="user-asset-card" title="${escapeHtml(name)} (${size})">${thumb}${details}</div>`;
+        }).join('');
+        for (const image of grid.querySelectorAll('img')) {
+          image.addEventListener('error', () => {
+            const link = image.parentElement;
+            if (!link) return;
+            link.removeAttribute('href');
+            showUnavailableImage(link);
+          }, { once: true });
+          if (image.complete && !image.naturalWidth) image.dispatchEvent(new Event('error'));
+        }
+      } else {
+        const gallery = row.querySelector('.history-generated-media');
+        if (!gallery) continue;
+        gallery.innerHTML = '';
+        const ids = generatedByRun[round.runId] || round.generatedImageIds ||
+          commits[round.runId]?.generated_asset_ids || [];
+        if (!Array.isArray(ids)) continue;
+        for (const id of new Set(ids.filter(id => typeof id === 'string'))) {
+          const asset = byId.get(id);
+          if (!asset && !round.generatedImageIds?.includes(id)) continue;
+          if (asset && (asset.origin !== 'generated' || !isImage(asset))) continue;
+          appendGeneratedImage(gallery, { id: String(id), url: historyAssetUrl(asset), name: asset?.name || asset?.filename });
+        }
+      }
+    }
+  }
+
+  function currentGeneratedImageIds() {
+    return (window._currentRoundGeneratedAssets || [])
+      .filter(asset => asset.modality === 'image' && asset.assetId)
+      .map(asset => asset.assetId);
+  }
+
   function restoreConversationFromHistory(record) {
     if (!record) return;
 
@@ -2652,12 +2760,15 @@ document.addEventListener('DOMContentLoaded', async () => {
       userPrompt: record.title || '历史会话',
       assistantOutput: record.assistantOutput || '【历史归档记录】此记录创建于历史快照中，仅保留了路由摘要。',
       nodes: record.nodes || [],
+      template: record.template || null,
+      candidateTemplates: record.candidateTemplates || [],
       cost: record.cost,
       duration: record.duration,
       cached: record.cached,
       timestamp: record.timestamp || Date.now()
     }];
 
+    const historyMediaEntries = [];
     const roundGroups = new Map();
     rawRounds.forEach(r => {
       const groupKey = r.baseRunId || ('round-' + (r.roundIndex || r.runId));
@@ -2676,45 +2787,6 @@ document.addEventListener('DOMContentLoaded', async () => {
       const userRow = document.createElement('div');
       userRow.className = 'chat-msg-row user';
       userRow.id = 'user-row-' + baseRound.runId;
-
-      let attachmentsHtml = '';
-      if (baseRound.assets && baseRound.assets.length > 0) {
-        attachmentsHtml = '<div class="user-attachments-grid">' + 
-          baseRound.assets.map(f => {
-            const sizeStr = formatFileSize(f.size);
-            const isImg = (f.previewUrl && !f.previewUrl.startsWith('blob:')) || (f.type && f.type.startsWith('image/')) || f.modality === 'image';
-            const imgUrl = (f.previewUrl && !f.previewUrl.startsWith('blob:')) ? f.previewUrl : (f.r2Key ? `/api/asset?key=${encodeURIComponent(f.r2Key)}` : '');
-            const isSafeImgUrl = imgUrl && (/^https?:\/\//i.test(imgUrl) || imgUrl.startsWith('/api/') || imgUrl.startsWith('data:image/'));
-            if (isImg && isSafeImgUrl) {
-              return `
-                <div class="user-asset-card" title="${escapeHtml(f.name)} (${sizeStr})" onclick="window.open('${escapeHtml(imgUrl)}', '_blank', 'noopener,noreferrer')" style="cursor:pointer;">
-                  <div class="user-asset-thumb-box">
-                    <img src="${escapeHtml(imgUrl)}" class="user-asset-thumb-img" alt="${escapeHtml(f.name)}" />
-                  </div>
-                  <div class="user-asset-meta-col">
-                    <span class="user-asset-filename">${escapeHtml(f.name)}</span>
-                    <span class="user-asset-filesize">${sizeStr}</span>
-                  </div>
-                </div>
-              `;
-            } else {
-              const isPdf = (f.name || '').toLowerCase().endsWith('.pdf') || f.modality === 'pdf';
-              const docIcon = isPdf ? '📄' : f.modality === 'audio' ? '🎙️' : '📎';
-              return `
-                <div class="user-asset-card" title="${escapeHtml(f.name)} (${sizeStr})">
-                  <div class="user-asset-thumb-box is-doc">
-                    <span class="user-asset-doc-icon">${docIcon}</span>
-                  </div>
-                  <div class="user-asset-meta-col">
-                    <span class="user-asset-filename">${escapeHtml(f.name)}</span>
-                    <span class="user-asset-filesize">${sizeStr}</span>
-                  </div>
-                </div>
-              `;
-            }
-          }).join('') +
-          '</div>';
-      }
 
       let intentPillHtml = '';
       if (baseRound.intentState) {
@@ -2757,7 +2829,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             ${cachePillHtml}
           </div>
           <div class="chat-bubble-user">
-            ${attachmentsHtml}
+            <div class="user-attachments-grid history-round-attachments"></div>
             <div class="chat-user-text">${escapeHtml(baseRound.userPrompt)}</div>
             <div class="user-action-row">
               <button class="chat-action-btn copy-btn" title="${isEn ? 'Copy' : '复制内容'}" aria-label="${isEn ? 'Copy' : '复制'}">
@@ -2770,6 +2842,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         </div>
       `;
       messagesFlow.appendChild(userRow);
+      historyMediaEntries.push({ row: userRow, round: baseRound, isUser: true });
 
       // 8b. Assistant row for each revision in this round group
       groupRounds.forEach((rnd, revIdx) => {
@@ -2880,6 +2953,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             <div class="assistant-steps-stream" id="assistant-steps-${assistantId}">${stepsHtml}</div>
             <div class="chat-response-wrapper">
               <div class="chat-response-text" id="response-text-${assistantId}">${parsedOutput}</div>
+              <div class="history-generated-media"></div>
               <div class="chat-response-actions is-visible" id="actions-${assistantId}" ${actionsVisibility}>
                 <button class="chat-action-btn copy-btn" title="${isEn ? 'Copy' : '复制内容'}" aria-label="${isEn ? 'Copy' : '复制'}">
                   <svg class="copy-icon" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
@@ -2892,6 +2966,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         </div>
       `;
       messagesFlow.appendChild(assistantRow);
+      if (!rnd.isFastFailed) historyMediaEntries.push({ row: assistantRow, round: rnd, isUser: false });
       });
     });
 
@@ -2937,66 +3012,14 @@ document.addEventListener('DOMContentLoaded', async () => {
       setTimeout(() => renderDagSvgConnectors(), 520);
     }
 
-    const routeChain = document.getElementById('macro-route-chain');
-    if (routeChain && nodesToRender.length > 0) {
-      routeChain.textContent = nodesToRender.map(n => getCompactRoleName(n.role_id, n.name_zh, n.name_en)).join(' ➔ ');
-    }
-
-    // Set Macro Capsule to Snapshot mode for history viewing
-    const macroLabel = document.getElementById('macro-label') || document.querySelector('.macro-label');
-    const lockIcon = document.getElementById('macro-lock-icon');
-    const isEn = (typeof getLocale === 'function' ? getLocale() : 'zh') === 'en';
-    if (macroLabel) {
-      macroLabel.textContent = isEn ? 'Snapshot:' : '快照:';
-    }
-    if (lockIcon) {
-      lockIcon.style.display = 'inline';
-    }
-
-    // 10. Restore candidate templates and macro route dropdown if present
-    if (lastRound.candidateTemplates && lastRound.candidateTemplates.length > 0) {
-      currentCandidateTemplates = lastRound.candidateTemplates;
-      window.currentRunningTemplateId = lastRound.template?.template_id;
-      const macroDropdown = document.getElementById('macro-dropdown');
-      const macroCapsuleBtn = document.getElementById('macro-capsule-btn');
-      if (macroCapsuleBtn && macroDropdown) {
-        macroCapsuleBtn.onclick = (e) => {
-          e.stopPropagation();
-          if (isWorkflowExecuting || isAwaitingCommitResolution) return;
-          macroDropdown.style.display = macroDropdown.style.display === 'none' ? 'block' : 'none';
-        };
-        macroDropdown.innerHTML = currentCandidateTemplates.map((t, idx) => {
-          const tplTitle = isEn 
-            ? `${idx === 0 ? '🏆' : (idx === 1 ? '⚡' : '🔍')} Route ${idx + 1}: ${escapeHtml(getCompactTemplateName(t.template_id, t.name_zh, t.name_en))}`
-            : `${idx === 0 ? '🏆' : (idx === 1 ? '⚡' : '🔍')} 路线 ${idx + 1}: ${escapeHtml(t.name_zh)}`;
-          const tplDesc = isEn
-            ? (idx === 0 ? 'Optimal match · Recommended' : (idx === 1 ? 'Cost saver · Save 40% ⚡' : 'Low latency direct route'))
-            : (idx === 0 ? '综合胜任度最高 · 智能推荐' : (idx === 1 ? '更省算力 · 预估节省 40% ⚡' : '低时延直出路线'));
-          return `
-            <div class="macro-dropdown-item ${t.template_id === window.currentRunningTemplateId ? 'active' : ''}" data-tpl-id="${t.template_id}">
-              <div style="font-weight:600; font-size:0.85rem; color:var(--text-primary);">
-                ${tplTitle}
-              </div>
-              <div style="font-size:0.74rem; color:var(--text-secondary); margin-top:2px;">
-                ${tplDesc}
-              </div>
-            </div>
-          `;
-        }).join('');
-
-        macroDropdown.querySelectorAll('.macro-dropdown-item').forEach(item => {
-          item.onclick = (e) => {
-            e.stopPropagation();
-            if (isWorkflowExecuting || isAwaitingCommitResolution) return;
-            const chosenId = item.getAttribute('data-tpl-id');
-            macroDropdown.style.display = 'none';
-            if (chosenId !== window.currentRunningTemplateId) {
-              triggerTemplateSwitch(chosenId, window.lastUserPrompt || '切换工作流');
-            }
-          };
-        });
-      }
-    }
+    window.currentRunningTemplateObj = lastRound.template || null;
+    window.currentRunningTemplateId = window.currentRunningTemplateObj?.template_id || null;
+    currentCandidateTemplates = lastRound.candidateTemplates || [];
+    macroRouteSnapshot = true;
+    macroRouteStatus = lastRound.isFastFailed
+      ? (nodesToRender.some(n => n.role_id === 'role_edge_firewall' || n.status === 'blocked') ? 'blocked' : 'unreachable')
+      : null;
+    renderMacroRoute();
 
     // 11. Restore session parameters & full Git tree topology for next follow-up round
     const successfulGroupsCount = allGroups.filter(g => g.some(r => !isRoundFailed(r))).length;
@@ -3040,14 +3063,18 @@ document.addEventListener('DOMContentLoaded', async () => {
       });
     }
     syncLegacyGlobalsFromGitState();
+    renderHistoryMedia(historyMediaEntries, Object.values(window.gitState.assetVault || {}), window.gitState.commits || {});
+    const restoreAccountId = window.historyAccountId;
     // Refresh from server-authoritative Git session state asynchronously when available
     if (window.chatSessionId && typeof fetch === 'function') {
       const targetRestoreSessId = window.chatSessionId;
-      fetch('/api/session/' + encodeURIComponent(targetRestoreSessId) + '/state')
+      fetch('/api/session/' + encodeURIComponent(targetRestoreSessId) + '/state?history_media=1')
         .then(r => (r.ok ? r.json() : null))
         .then(snap => {
-          if (snap && window.chatSessionId === targetRestoreSessId) {
+          if (snap && window.chatSessionId === targetRestoreSessId && window.historyAccountId === restoreAccountId &&
+              historyMediaEntries.some(entry => entry.row.isConnected !== false)) {
             hydrateGitStateFromServer(snap);
+            renderHistoryMedia(historyMediaEntries, snap.session_asset_ledger || [], snap.commits || {}, snap.history_generated_asset_ids_by_run);
           }
         })
         .catch(() => {});
@@ -3942,6 +3969,71 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
   }
 
+  function renderMacroRoute() {
+    const isEn = getLocale() === 'en';
+    const template = window.currentRunningTemplateObj;
+    const templateId = template?.template_id;
+    const templateName = (item) => (isEn ? item.name_en || item.name_zh : item.name_zh || item.name_en) || item.template_id;
+    const label = document.getElementById('macro-label');
+    const route = document.getElementById('macro-route-chain');
+    const lockIcon = document.getElementById('macro-lock-icon');
+    const button = document.getElementById('macro-capsule-btn');
+    const dropdown = document.getElementById('macro-dropdown');
+
+    if (label) label.textContent = macroRouteSnapshot ? (isEn ? 'Snapshot:' : '快照:') : t('dag.route_label');
+    if (lockIcon) lockIcon.style.display = macroRouteSnapshot ? 'inline' : 'none';
+    if (route) {
+      if (macroRouteStatus === 'blocked') {
+        route.textContent = isEn ? '🛡️ Edge Firewall (Blocked)' : '🛡️ 边界防御网关 (已拦截)';
+      } else if (macroRouteStatus === 'unreachable') {
+        route.textContent = isEn ? '∅ Unreachable (No Matching Pipeline)' : '∅ 意图不可达 (未匹配到流水线)';
+      } else if (macroRouteStatus === 'clarification') {
+        route.textContent = isEn ? 'Confirm branch' : '待确认分支';
+      } else {
+        route.textContent = templateId ? templateName(template) : '—';
+      }
+    }
+    if (!button || !dropdown) return;
+
+    const candidates = currentCandidateTemplates.filter(candidate => candidate?.template_id);
+    if (templateId && candidates.length && !candidates.some(candidate => candidate.template_id === templateId)) {
+      candidates.unshift(template);
+    }
+    const canOpen = !macroRouteStatus && candidates.length > 0;
+    button.style.pointerEvents = canOpen ? '' : 'none';
+    button.style.opacity = canOpen ? '1' : '0.6';
+    if (!canOpen) {
+      button.onclick = null;
+      dropdown.style.display = 'none';
+      dropdown.innerHTML = '';
+      return;
+    }
+
+    button.onclick = (event) => {
+      event.stopPropagation();
+      if (isWorkflowExecuting || isAwaitingCommitResolution) return;
+      dropdown.style.display = dropdown.style.display === 'none' ? 'block' : 'none';
+    };
+    dropdown.innerHTML = candidates.map((candidate, index) => {
+      const id = candidate.template_id;
+      const active = id === templateId;
+      const title = templateName(active ? template : candidate);
+      return `<div class="macro-dropdown-item${active ? ' active' : ''}" data-tpl-id="${escapeHtml(id)}"${active ? ' aria-current="true"' : ''}>
+        <div style="font-weight:600; font-size:0.85rem; color:var(--text-primary);">
+          ${isEn ? 'Route' : '路线'} ${index + 1}: ${escapeHtml(title)}
+        </div>
+      </div>`;
+    }).join('');
+    dropdown.querySelectorAll('.macro-dropdown-item').forEach(item => {
+      item.onclick = (event) => {
+        event.stopPropagation();
+        if (isWorkflowExecuting || isAwaitingCommitResolution) return;
+        dropdown.style.display = 'none';
+        triggerTemplateSwitch(item.getAttribute('data-tpl-id'), window.lastUserPrompt);
+      };
+    });
+  }
+
   function captureCanvasSnapshotDraft(mode) {
     return {
       mode,
@@ -3950,6 +4042,8 @@ document.addEventListener('DOMContentLoaded', async () => {
       customRolePrompts: { ...(window.activeCustomRolePrompts || {}) },
       prevTemplateId: window.currentRunningTemplateId,
       prevTemplateObj: window.currentRunningTemplateObj || null,
+      prevMacroRouteSnapshot: macroRouteSnapshot,
+      prevMacroRouteStatus: macroRouteStatus,
       prevCandidateTemplates: Array.isArray(currentCandidateTemplates) ? [...currentCandidateTemplates] : [],
       prevOriginalNodeConfigs: JSON.parse(JSON.stringify(window.originalNodeConfigs || {})),
       prevActiveDagNodes: JSON.parse(JSON.stringify(activeDagNodes || [])),
@@ -3965,7 +4059,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         window.currentRunningTemplateId = draft.prevTemplateId;
         window.currentRunningTemplateObj = draft.prevTemplateObj || null;
       }
-      if (Array.isArray(draft.prevCandidateTemplates) && draft.prevCandidateTemplates.length > 0) {
+      if (Array.isArray(draft.prevCandidateTemplates)) {
         currentCandidateTemplates = draft.prevCandidateTemplates;
       }
       if (draft.prevOriginalNodeConfigs) {
@@ -3985,22 +4079,10 @@ document.addEventListener('DOMContentLoaded', async () => {
           });
           requestAnimationFrame(() => renderDagSvgConnectors());
         }
-        const routeChain = document.getElementById('macro-route-chain');
-        if (routeChain) {
-          routeChain.textContent = activeDagNodes.map(n => getCompactRoleName(n.role_id, n.name_zh, n.name_en)).join(' ➔ ');
-        }
-        const macroCapsuleBtn = document.getElementById('macro-capsule-btn');
-        if (macroCapsuleBtn) {
-          macroCapsuleBtn.style.pointerEvents = '';
-          macroCapsuleBtn.style.opacity = '1';
-        }
-        const macroDropdown = document.getElementById('macro-dropdown');
-        if (macroDropdown && draft.prevTemplateId) {
-          macroDropdown.querySelectorAll('.macro-dropdown-item').forEach(item => {
-            item.classList.toggle('active', item.getAttribute('data-tpl-id') === draft.prevTemplateId);
-          });
-        }
       }
+      macroRouteSnapshot = draft.prevMacroRouteSnapshot ?? false;
+      macroRouteStatus = draft.prevMacroRouteStatus ?? null;
+      renderMacroRoute();
 
       window.pendingModifiedRoleIds = new Set(draft.pendingRoleIds || []);
       window.activeChosenRoleModels = { ...(draft.chosenRoleModels || {}) };
@@ -4486,10 +4568,8 @@ document.addEventListener('DOMContentLoaded', async () => {
     // Show Unified Control Bar (bound to current active route)
     const controlBar = document.getElementById('unified-control-bar') || document.getElementById('macro-workflow-bar');
     if (controlBar) controlBar.style.display = 'inline-flex';
-    const macroLabel = document.getElementById('macro-label') || document.querySelector('.macro-label');
-    const lockIcon = document.getElementById('macro-lock-icon');
-    if (lockIcon) lockIcon.style.display = 'none';
-    if (macroLabel) macroLabel.textContent = (typeof getLocale === 'function' && getLocale() === 'en') ? 'Route:' : '当前路由:';
+    macroRouteSnapshot = false;
+    renderMacroRoute();
 
     const messagesFlow = document.getElementById('messages-flow');
 
@@ -5303,78 +5383,11 @@ document.addEventListener('DOMContentLoaded', async () => {
         }
       }
 
-      // 3. Macro Route Switcher (Step 2 Mapping)
-      const routeChain = document.getElementById('macro-route-chain');
-      const macroDropdown = document.getElementById('macro-dropdown');
-      const macroCapsuleBtn = document.getElementById('macro-capsule-btn');
-      const macroLabel = document.getElementById('macro-label') || document.querySelector('.macro-label');
-      const lockIcon = document.getElementById('macro-lock-icon');
-
-      if (macroLabel) {
-        macroLabel.textContent = isEn ? 'Route:' : '当前路由:';
-      }
-      if (lockIcon) {
-        lockIcon.style.display = 'none';
-      }
-
-      if (routeChain && data.nodes) {
-        if (isFirewall) {
-          routeChain.textContent = isEn ? '🛡️ Edge Firewall (Blocked)' : '🛡️ 边界防御网关 (已拦截)';
-        } else if (isUnreachable) {
-          routeChain.textContent = isEn ? '∅ Unreachable (No Matching Pipeline)' : '∅ 意图不可达 (未匹配到流水线)';
-        } else {
-          routeChain.textContent = data.nodes.map(n => getCompactRoleName(n.role_id, n.name_zh, n.name_en)).join(' ➔ ');
-        }
-      }
-
-      if (macroCapsuleBtn) {
-        if (isFirewall || isUnreachable) {
-          macroCapsuleBtn.style.pointerEvents = 'none';
-          macroCapsuleBtn.style.opacity = '0.6';
-        } else {
-          macroCapsuleBtn.style.pointerEvents = '';
-          macroCapsuleBtn.style.opacity = '1';
-        }
-      }
-
-      if (macroCapsuleBtn && macroDropdown && currentCandidateTemplates.length > 0 && !isFirewall && !isUnreachable) {
-        macroCapsuleBtn.onclick = (e) => {
-          e.stopPropagation();
-          if (isWorkflowExecuting || isAwaitingCommitResolution) return;
-          macroDropdown.style.display = macroDropdown.style.display === 'none' ? 'block' : 'none';
-        };
-
-        macroDropdown.innerHTML = currentCandidateTemplates.map((t, idx) => {
-          const tplTitle = isEn 
-            ? `${idx === 0 ? '🏆' : (idx === 1 ? '⚡' : '🔍')} Route ${idx + 1}: ${escapeHtml(getCompactTemplateName(t.template_id, t.name_zh, t.name_en))}`
-            : `${idx === 0 ? '🏆' : (idx === 1 ? '⚡' : '🔍')} 路线 ${idx + 1}: ${escapeHtml(t.name_zh)}`;
-          const tplDesc = isEn
-            ? (idx === 0 ? 'Optimal match · Recommended' : (idx === 1 ? 'Cost saver · Save 40% ⚡' : 'Low latency direct route'))
-            : (idx === 0 ? '综合胜任度最高 · 智能推荐' : (idx === 1 ? '更省算力 · 预估节省 40% ⚡' : '低时延直出路线'));
-          return `
-            <div class="macro-dropdown-item ${t.template_id === data.template?.template_id ? 'active' : ''}" data-tpl-id="${t.template_id}">
-              <div style="font-weight:600; font-size:0.85rem; color:var(--text-primary);">
-                ${tplTitle}
-              </div>
-              <div style="font-size:0.74rem; color:var(--text-secondary); margin-top:2px;">
-                ${tplDesc}
-              </div>
-            </div>
-          `;
-        }).join('');
-
-        macroDropdown.querySelectorAll('.macro-dropdown-item').forEach(item => {
-          item.onclick = (e) => {
-            e.stopPropagation();
-            if (isWorkflowExecuting || isAwaitingCommitResolution) return;
-            const chosenId = item.getAttribute('data-tpl-id');
-            macroDropdown.style.display = 'none';
-            if (chosenId !== data.template?.template_id) {
-              triggerTemplateSwitch(chosenId, userPrompt || '切换工作流');
-            }
-          };
-        });
-      }
+      macroRouteSnapshot = false;
+      macroRouteStatus = isFirewall ? 'blocked'
+        : isUnreachable ? 'unreachable'
+        : data.is_clarification_required ? 'clarification' : null;
+      renderMacroRoute();
 
       // 4. Render Left 65% Whitebox DAG Nodes with Intent-Resolved Mounted Assets
       const intentStateVal = data.reasoning_trace?.intent_state || null;
@@ -5562,6 +5575,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       const nodeCard = document.getElementById('dag-node-' + targetNodeId);
       const meta = document.getElementById('node-meta-' + targetNodeId);
 
+      let downloadPanel = null;
       // 1. Right 35% Chat Flow: Immediate System Preflight Diagnostics Log below user bubble
       const stepsContainer = document.getElementById('assistant-steps-' + currentActiveAssistantId);
       if (stepsContainer) {
@@ -5580,6 +5594,7 @@ document.addEventListener('DOMContentLoaded', async () => {
           stepsContainer.parentNode.insertBefore(diagEl, stepsContainer);
         }
         diagEl.dataset.browserNodeId = targetNodeId;
+        downloadPanel = diagEl;
       }
 
       // 2. Step Badge in right chat flow
@@ -5616,6 +5631,10 @@ document.addEventListener('DOMContentLoaded', async () => {
       const leaseRunId = data.run_id || window._activeServerRunId;
       const leaseSessionId = window.chatSessionId;
       const leaseSignal = window.activeChatAbortController?.signal;
+      const attachmentAbort = new AbortController();
+      const abortAttachment = () => attachmentAbort.abort();
+      leaseSignal?.addEventListener('abort', abortAttachment, { once: true });
+      if (leaseSignal?.aborted) abortAttachment();
       let leaseTimer = null;
       const stopLease = () => {
         if (leaseTimer !== null) clearInterval(leaseTimer);
@@ -5645,7 +5664,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       }
       window._activeLocalRunnerPromise = new Promise((resolve, reject) => {
         try {
-          const createLocalWorker = () => new Worker('/local-runner.js?v=20261130-release1', { type: 'module' });
+          const createLocalWorker = () => new Worker('/local-runner.js?v=20261130-release3', { type: 'module' });
           if (!window._localWorker) window._localWorker = createLocalWorker();
           let worker = window._localWorker;
           let generationPayload;
@@ -5671,9 +5690,93 @@ document.addEventListener('DOMContentLoaded', async () => {
           resetWatchdog();
 
           let workerCrashed = false;
+          const cancelCredential = isTailNode
+            ? (data.client_commit_token ? { client_commit_token: data.client_commit_token } : null)
+            : (data.continuation_token ? { continuation_token: data.continuation_token } : null);
+          const cancelDownload = downloadPanel && leaseRunId && leaseSessionId && cancelCredential
+            ? document.createElement('button') : null;
+          const cancelText = isEn ? 'Cancel download' : '取消下载';
+          let canCancelDownload = true;
+          const hideCancelDownload = () => {
+            canCancelDownload = false;
+            cancelDownload?.remove();
+          };
+          if (cancelDownload) {
+            cancelDownload.type = 'button';
+            cancelDownload.className = 'chat-action-btn';
+            cancelDownload.textContent = cancelText;
+            downloadPanel.appendChild(cancelDownload);
+            cancelDownload.onclick = async () => {
+              if (!canCancelDownload || cancelDownload.disabled || window.chatSessionId !== leaseSessionId) return;
+              cancelDownload.disabled = true;
+              pendingDownloadCancellation = { sessionId: leaseSessionId, runId: leaseRunId };
+              if (!workerCrashed) {
+                workerCrashed = true;
+                if (watchdogTimer) clearTimeout(watchdogTimer);
+                watchdogTimer = null;
+                stopLease();
+                abortAttachment();
+                worker.terminate();
+                if (window._localWorker === worker) window._localWorker = null;
+              }
+              const status = document.getElementById('diag-worker-status-' + assistantId);
+              const pendingText = isEn ? 'Download stopped. Confirming cancellation…' : '下载已停止，正在确认取消…';
+              if (status) status.textContent = pendingText;
+              if (meta) meta.textContent = pendingText;
+              try {
+                const sessionUrl = '/api/session/' + encodeURIComponent(leaseSessionId);
+                const response = await fetch(sessionUrl + '/cancel-browser-download', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ run_id: leaseRunId, ...cancelCredential })
+                });
+                const result = await response.json().catch(() => null);
+                let snapshot = result?.authoritative_git_state;
+                const cancelled = response.ok && result?.cancelled === true;
+                if (!cancelled && !snapshot && response.status !== 410) {
+                  const state = await fetch(sessionUrl + '/state');
+                  if (state.ok) snapshot = await state.json().catch(() => null);
+                }
+                if (window.chatSessionId !== leaseSessionId) {
+                  resolve('');
+                  return;
+                }
+                if (cancelled || response.status === 410 || (snapshot && snapshot.active_run_id !== leaseRunId)) {
+                  if (pendingDownloadCancellation?.runId === leaseRunId) pendingDownloadCancellation = null;
+                  rollbackTurnToPreFlight();
+                  if (snapshot) hydrateGitStateFromServer(snapshot);
+                  if (nodeCard) nodeCard.classList.remove('is-downloading', 'running');
+                  nodeCard?.querySelector('.dag-card-progress-bar')?.remove();
+                  hideCancelDownload();
+                  const message = cancelled
+                    ? (isEn ? 'Download cancelled' : '已取消下载')
+                    : (isEn ? 'Download stopped. This run is no longer active.' : '下载已停止，本次运行已结束。');
+                  if (status) status.textContent = message;
+                  if (meta?.isConnected) meta.textContent = message;
+                  if (respEl) respEl.textContent = message;
+                  setWorkflowExecutionLocked(false);
+                  resolve('');
+                  return;
+                }
+              } catch (err) {
+                console.warn('[LocalRunner] Could not confirm download cancellation:', err);
+              }
+              if (window.chatSessionId !== leaseSessionId) {
+                resolve('');
+                return;
+              }
+              const retryText = isEn ? 'Download stopped. Cancellation not confirmed.' : '下载已停止，取消待确认。';
+              if (status) status.textContent = retryText;
+              if (meta) meta.textContent = retryText;
+              cancelDownload.textContent = isEn ? 'Retry cancellation' : '重试取消';
+              cancelDownload.disabled = false;
+            };
+          }
+
           worker.onerror = (err) => {
             if (workerCrashed || (err.currentTarget && err.currentTarget !== worker)) return;
             workerCrashed = true;
+            hideCancelDownload();
             if (watchdogTimer) { clearTimeout(watchdogTimer); watchdogTimer = null; }
             if (window._localWorker === worker) {
               worker.terminate();
@@ -5742,13 +5845,23 @@ document.addEventListener('DOMContentLoaded', async () => {
                 worker.terminate();
                 window._localWorker = worker = replacement;
                 resetWatchdog();
+                if (cancelDownload) {
+                  canCancelDownload = true;
+                  downloadPanel.appendChild(cancelDownload);
+                }
                 worker.postMessage({ type: 'GENERATE', payload: { ...generationPayload, forceDevice: 'wasm' } });
               } catch (err) {
                 worker.onerror(err);
               }
               return;
             }
+            if (msg.type === 'MODEL_READY') {
+              resetWatchdog();
+              hideCancelDownload();
+              return;
+            }
             if (msg.type === 'IMAGE_GENERATION_PROGRESS') {
+              if (msg.total) hideCancelDownload();
               resetWatchdog();
               if (meta) meta.textContent = msg.total
                 ? (isEn ? 'Generating image ' : '正在生成图像 ') + msg.completed + '/' + msg.total
@@ -5757,18 +5870,15 @@ document.addEventListener('DOMContentLoaded', async () => {
             }
             if (msg.type === 'DOWNLOAD_PROGRESS') {
               resetWatchdog();
-              if (meta) {
-                meta.textContent = `📥 拉取权重 ${msg.loadedMB}/${msg.totalMB}MB (${msg.speedMBps} MB/s)`;
-              }
-              const pBar = nodeCard?.querySelector('.dag-card-progress-bar');
-              if (pBar) {
-                pBar.classList.remove('is-compiling');
-                pBar.style.width = `${msg.percent}%`;
-              }
-              if (workerDiag) {
-                workerDiag.textContent = `📥 ${isEn ? 'Pulling Weights' : '拉取权重'}: ${msg.loadedMB}/${msg.totalMB}MB (${msg.percent}%) @ ${msg.speedMBps} MB/s`;
-              }
+              const amount = formatFileSize(msg.loadedBytes);
+              const count = Number(msg.readyFiles) || 0;
+              const status = isEn
+                ? `📥 Preparing model · ${amount} loaded · ${count} files ready`
+                : `📥 准备模型 · 已加载 ${amount} · ${count} 个文件就绪`;
+              if (meta) meta.textContent = status;
+              if (workerDiag) workerDiag.textContent = status;
             } else if (msg.type === 'COMPILING_PIPELINE') {
+              hideCancelDownload();
               resetWatchdog();
               const devName = msg.device === 'webgpu' ? 'WebGPU' : 'Wasm CPU';
               if (meta) {
@@ -5783,6 +5893,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                 workerDiag.textContent = `⚙️ ${isEn ? `Compiling ${devName} Pipeline...` : `正在编译 ${devName} 计算管线...`} (${msg.duration_ms || 32}ms)`;
               }
             } else if (msg.type === 'TEXT_CHUNK') {
+              hideCancelDownload();
               resetWatchdog();
               // Transition to Local running
               if (nodeCard) {
@@ -5811,6 +5922,7 @@ document.addEventListener('DOMContentLoaded', async () => {
               }
 
             } else if (msg.type === 'GENERATE_COMPLETE') {
+              hideCancelDownload();
               if (watchdogTimer) { clearTimeout(watchdogTimer); watchdogTimer = null; }
               let outputAssetId;
               if (msg.outputBlob) {
@@ -5937,6 +6049,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                 const baseRunId = window._currentRoundFrozenInput?.baseRunId || serverRunId;
 
                 const finalizeCommittedClientTail = (serverSnap) => {
+                  const generatedImageIds = currentGeneratedImageIds();
                   if (window._currentRoundFrozenInput) {
                     if (window._currentRoundFrozenInput.candidateRevision) {
                       window._currentRoundFrozenInput.committedRevision = window._currentRoundFrozenInput.candidateRevision;
@@ -5989,6 +6102,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                       targetLanguage: window._currentRoundFrozenInput?.targetLanguage || window._lastChatEnvelope?.constraint_context?.target_language || (localStorage.getItem('nanomesh_lang') || 'auto'),
                       outputStyle: window._currentRoundFrozenInput?.outputStyle || window._lastChatEnvelope?.constraint_context?.output_style || (localStorage.getItem('nanomesh_style') || 'concise'),
                       assistantOutput: fullText,
+                      generatedImageIds,
                       template: window.currentRunningTemplateObj || null,
                       candidateTemplates: currentCandidateTemplates || [],
                       nodes: JSON.parse(JSON.stringify(activeDagNodes || [])),
@@ -6150,6 +6264,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                 }
               }
             } else if (msg.type === 'ERROR') {
+              hideCancelDownload();
               workerCrashed = true;
               worker.terminate();
               if (window._localWorker === worker) window._localWorker = null;
@@ -6215,7 +6330,7 @@ document.addEventListener('DOMContentLoaded', async () => {
               if (media.length !== 1) throw new Error('此本地模型每步需要一份媒体');
               const asset = media[0];
               if (!asset.r2_key) throw new Error('缺少本步骤的原始附件');
-              const response = await fetch('/api/asset?key=' + encodeURIComponent(asset.r2_key), {signal: window.activeChatAbortController?.signal});
+              const response = await fetch('/api/asset?key=' + encodeURIComponent(asset.r2_key), {signal: attachmentAbort.signal});
               if (!response.ok) throw new Error('读取本步骤的附件失败');
               const blob = await response.blob();
               if (asset.modality === 'audio') {
@@ -6241,7 +6356,10 @@ document.addEventListener('DOMContentLoaded', async () => {
         } catch (workerErr) {
           reject(workerErr);
         }
-      }).finally(stopLease);
+      }).finally(() => {
+        stopLease();
+        leaseSignal?.removeEventListener('abort', abortAttachment);
+      });
     } else if (event === 'asset_chunk') {
       const isEn = getLocale() === 'en';
       const roleId = data.role_id;
@@ -6302,20 +6420,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         }
 
         if (modality === 'image') {
-          const imgCard = document.createElement('div');
-          imgCard.className = 'generated-image-card';
-          imgCard.style.maxWidth = '360px';
-          imgCard.style.borderRadius = '8px';
-          imgCard.style.overflow = 'hidden';
-          imgCard.style.border = '1px solid var(--border-color, #e2e8f0)';
-          imgCard.innerHTML = `
-            <img src="${escapeHtml(previewUrl)}" alt="Generated Image" style="width:100%;height:auto;display:block;" loading="lazy" />
-            <div style="padding:6px 10px;font-size:11px;color:var(--text-secondary,#64748b);background:var(--bg-secondary,#f8fafc);display:flex;justify-content:space-between;align-items:center;">
-              <span>🖼️ ${escapeHtml(data.role_name || (isEn ? 'AI Image' : 'AI 生成图片'))}</span>
-              <a href="${escapeHtml(previewUrl)}" target="_blank" download="generated-${assetId.slice(0, 8)}.png" style="color:var(--color-primary,#3b82f6);text-decoration:none;">${isEn ? 'Download' : '下载'}</a>
-            </div>
-          `;
-          mediaGallery.appendChild(imgCard);
+          appendGeneratedImage(mediaGallery, { url: previewUrl, id: assetId, name: data.role_name });
         } else if (modality === 'audio') {
           const audioEl = document.createElement('audio');
           audioEl.controls = true;
@@ -6596,6 +6701,13 @@ document.addEventListener('DOMContentLoaded', async () => {
       const isFastFailed = !!(data.is_security_violation || data.is_unreachable);
       const commitFailed = !isFastFailed && data.state_committed === false;
       const awaitsRetryResolution = commitFailed && !!data.can_retry_commit;
+      const generatedImageIds = currentGeneratedImageIds();
+      const retryCanvas = awaitsRetryResolution && window._stagedCanvasDraft ? {
+        template: window.currentRunningTemplateObj,
+        candidates: currentCandidateTemplates,
+        nodes: activeDagNodes,
+        intentState: window.currentRoundIntentState
+      } : null;
       if (awaitsRetryResolution) {
         setAwaitingCommitResolutionState(true, {
           run_id: data.run_id || window._activeServerRunId || currentActiveRunId,
@@ -6686,6 +6798,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         targetLanguage: window._currentRoundFrozenInput?.targetLanguage || window._lastChatEnvelope?.constraint_context?.target_language || (localStorage.getItem('nanomesh_lang') || 'auto'),
         outputStyle: window._currentRoundFrozenInput?.outputStyle || window._lastChatEnvelope?.constraint_context?.output_style || (localStorage.getItem('nanomesh_style') || 'concise'),
         assistantOutput: finalAssistantOutput,
+        generatedImageIds: isFastFailed ? [] : generatedImageIds,
         template: window.currentRunningTemplateObj || (currentCandidateTemplates.find(t => t.template_id === window.currentRunningTemplateId)) || null,
         candidateTemplates: currentCandidateTemplates || [],
         nodes: JSON.parse(JSON.stringify(activeDagNodes || [])),
@@ -6739,6 +6852,23 @@ document.addEventListener('DOMContentLoaded', async () => {
                   window._currentRoundFrozenInput.candidateRevision = null;
                 }
                 if (snap) hydrateGitStateFromServer(snap);
+                if (retryCanvas) {
+                  window.currentRunningTemplateObj = retryCanvas.template;
+                  window.currentRunningTemplateId = retryCanvas.template?.template_id || null;
+                  currentCandidateTemplates = retryCanvas.candidates;
+                  activeDagNodes = retryCanvas.nodes;
+                  window.currentRoundIntentState = retryCanvas.intentState;
+                  macroRouteSnapshot = false;
+                  macroRouteStatus = null;
+                  renderMacroRoute();
+                  renderDagNodesWithAnchors(activeDagNodes, {
+                    prompt: promptText,
+                    assets: window.activeRoundPayload?.files || [],
+                    intentState: retryCanvas.intentState,
+                    isHistory: false
+                  });
+                  commitStagedCanvasDraft(activeDagNodes);
+                }
                 if (Array.isArray(window.currentRoundAssets)) {
                   window.currentRoundAssets.forEach(a => { a.isNew = false; });
                 }

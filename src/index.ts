@@ -239,6 +239,17 @@ export default {
           res = await handleCommitRetrySessionTurn(request, env, sessionId);
         } else if (
           cleanPath.startsWith("/api/session/") &&
+          cleanPath.endsWith("/cancel-browser-download") &&
+          request.method === "POST"
+        ) {
+          const sessionId = cleanPath.slice(
+            "/api/session/".length,
+            -"/cancel-browser-download".length
+          );
+          const { handleCancelBrowserDownload } = await import("./api/session");
+          res = await handleCancelBrowserDownload(request, env, sessionId);
+        } else if (
+          cleanPath.startsWith("/api/session/") &&
           cleanPath.endsWith("/abandon") &&
           request.method === "POST"
         ) {
