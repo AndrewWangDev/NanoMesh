@@ -1084,6 +1084,7 @@ button.top-pill {
 }
 .toast.error { background-color: var(--error-color); }
 .toast.success { background-color: var(--success-color); }
+.toast.warning { background-color: #854d0e; }
 
 /* Modal */
 .modal-overlay {

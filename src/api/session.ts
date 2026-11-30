@@ -134,6 +134,7 @@ export async function computePlanHash(
     (dag.nodes || []).map(async (n) => ({
       node_id: n.node_id || n.role.role_id,
       role_id: n.role.role_id,
+      ...(n.role.original_media ? { original_media: n.role.original_media } : {}),
       stage_group: n.stage_group || "synthesis_output",
       depends_on: n.depends_on || [],
       selected_model_id: n.selected_model?.model_id || "",
@@ -330,44 +331,54 @@ export async function acquireSessionExecutionLock(
   };
 }
 
-export async function renewSessionExecutionLock(
+// A late browser heartbeat cannot resurrect a run or reset an awaiting commit.
+export async function renewActiveRunLease(
   env: Env,
-  params: {
-    userId: string;
-    sessionId: string;
-    runId: string;
-    leaseSeconds?: number;
-  }
-): Promise<{ ok: true } | { ok: false; reason: "session_deleted" | "session_busy" }> {
-  if (!env?.DB || !params.userId || !params.sessionId || !params.runId) {
-    throw new StorageUnavailableError();
-  }
-  const leaseSec = Math.max(30, params.leaseSeconds ?? DEFAULT_EXECUTING_LEASE_SECONDS);
-  const lockExpiresAt = new Date(Date.now() + leaseSec * 1000).toISOString();
-
-  const res = await env.DB.prepare(
-    `UPDATE chat_session_states
-     SET active_run_id = ?,
-         occupancy_phase = 'EXECUTING',
-         lock_expires_at = ?,
-         updated_at = CURRENT_TIMESTAMP
-     WHERE user_id = ? AND session_id = ?
-       AND deleted_at IS NULL
-       AND (active_run_id = ? OR active_run_id IS NULL)`
+  userId: string,
+  sessionId: string,
+  runId: string
+): Promise<boolean> {
+  const expiresAt = new Date(Date.now() + DEFAULT_EXECUTING_LEASE_SECONDS * 1000).toISOString();
+  const result = await env.DB.prepare(
+    `UPDATE chat_session_states SET lock_expires_at = ?, updated_at = CURRENT_TIMESTAMP
+     WHERE user_id = ? AND session_id = ? AND active_run_id = ?
+       AND deleted_at IS NULL AND occupancy_phase = 'EXECUTING'
+       AND datetime(lock_expires_at) > datetime('now')
+       AND EXISTS (
+         SELECT 1 FROM dag_run_plans
+         WHERE user_id = ? AND session_id = ? AND run_id = ? AND commit_state = 'PENDING'
+       )`
   )
-    .bind(params.runId, lockExpiresAt, params.userId, params.sessionId, params.runId)
+    .bind(expiresAt, userId, sessionId, runId, userId, sessionId, runId)
     .run();
+  return !!result.meta.changes;
+}
 
-  if (res.meta?.changes && res.meta.changes > 0) {
-    return { ok: true };
+export async function handleRenewSessionRun(
+  request: Request,
+  env: Env,
+  sessionId: string
+): Promise<Response> {
+  const session = await getSession(request, env);
+  if (!session) return Response.json({ error: "unauthorized" }, { status: 401 });
+  try {
+    const body = await request.json<{ run_id?: string }>();
+    if (typeof body?.run_id !== "string" || !body.run_id || body.run_id.length > 128) {
+      return Response.json({ error: "invalid_run_id" }, { status: 400 });
+    }
+    const id = decodeURIComponent(sessionId);
+    if (!id || id.length > 128)
+      return Response.json({ error: "invalid_session_id" }, { status: 400 });
+    const renewed = await renewActiveRunLease(env, session.userId, id, body.run_id);
+    return renewed
+      ? new Response(null, { status: 204 })
+      : Response.json({ error: "run_not_executing" }, { status: 409 });
+  } catch (error) {
+    if (error instanceof SyntaxError || error instanceof URIError)
+      return Response.json({ error: "invalid_request" }, { status: 400 });
+    console.warn("[Session] Execution lease renewal unavailable:", error);
+    return Response.json({ error: "storage_unavailable" }, { status: 503 });
   }
-  const row = await env.DB.prepare(
-    "SELECT deleted_at FROM chat_session_states WHERE user_id = ? AND session_id = ?"
-  )
-    .bind(params.userId, params.sessionId)
-    .first<{ deleted_at: string | null }>();
-  if (row?.deleted_at) return { ok: false, reason: "session_deleted" };
-  return { ok: false, reason: "session_busy" };
 }
 
 export async function markSessionAwaitingCommit(
@@ -1222,6 +1233,86 @@ export async function verifySessionAssetR2Access(
   }
 }
 
+export async function claimBrowserMedia(
+  env: Env,
+  userId: string,
+  sessionId: string,
+  runId: string,
+  step: number,
+  ticket: unknown,
+  modality: "image" | "audio"
+): Promise<MediaArtifact | null> {
+  if (typeof ticket !== "string" || ticket.length > 128) return null;
+  const row = await env.DB.prepare(
+    "SELECT r2_key, modality, session_id, browser_run_id, browser_step, status, file_size FROM session_assets WHERE user_id=? AND asset_id=?"
+  )
+    .bind(userId, ticket)
+    .first<{
+      r2_key: string;
+      modality: string;
+      session_id: string;
+      browser_run_id: string | null;
+      browser_step: number | null;
+      status: string;
+      file_size: number;
+    }>();
+  const replay =
+    row?.session_id === sessionId && row.browser_run_id === runId && row.browser_step === step;
+  if (
+    !row ||
+    (!replay && (row.session_id !== "__UNBOUND__" || row.status !== "UPLOADED")) ||
+    row.modality !== modality ||
+    !row.r2_key.startsWith("tmp/" + userId + "/") ||
+    row.file_size <= 0 ||
+    row.file_size > 25 * 1024 * 1024
+  )
+    return null;
+  const object = await env.R2.get(row.r2_key);
+  if (!object || object.size !== row.file_size) return null;
+  const bytes = await object.arrayBuffer();
+  const head = new Uint8Array(bytes);
+  const png = [137, 80, 78, 71, 13, 10, 26, 10];
+  if (
+    modality === "image"
+      ? !png.every((v, i) => head[i] === v)
+      : String.fromCharCode(...head.slice(0, 4)) !== "RIFF" ||
+        String.fromCharCode(...head.slice(8, 12)) !== "WAVE"
+  )
+    return null;
+  const source_digest = Array.from(
+    new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)),
+    (v) => v.toString(16).padStart(2, "0")
+  ).join("");
+  const mime_type = modality === "image" ? "image/png" : "audio/wav";
+  if (!replay) {
+    const claim = await env.DB.prepare(
+      "UPDATE OR IGNORE session_assets SET session_id=?,browser_run_id=?,browser_step=?,origin='generated',status='STAGING',mime_type=?,source_digest=? WHERE user_id=? AND asset_id=? AND session_id='__UNBOUND__' AND status='UPLOADED' AND EXISTS (SELECT 1 FROM dag_run_plans WHERE user_id=? AND session_id=? AND run_id=? AND commit_state='PENDING')"
+    )
+      .bind(
+        sessionId,
+        runId,
+        step,
+        mime_type,
+        source_digest,
+        userId,
+        ticket,
+        userId,
+        sessionId,
+        runId
+      )
+      .run();
+    if (!claim.meta.changes) return null;
+  }
+  return {
+    asset_id: ticket,
+    r2_key: row.r2_key,
+    file_size: row.file_size,
+    modality,
+    mime_type,
+    source_digest
+  };
+}
+
 export async function registerStagingGeneratedAsset(
   env: Env,
   params: {
@@ -1561,6 +1652,49 @@ export async function claimCloudFailoverOwnership(
 /**
  * Records per-stage idempotent compute billing settlement inside a D1 batch (REV-03).
  */
+export async function reservePhaseCredits(
+  env: Env,
+  userId: string,
+  runId: string,
+  phase: string,
+  operationId: string,
+  amount: number,
+  handshakeId?: string,
+  takeoverSessionId?: string,
+  resumeSessionId?: string
+): Promise<"reserved" | "insufficient_quota" | "conflict"> {
+  try {
+    const result = await env.DB.prepare(
+      "INSERT INTO phase_reservations (user_id, run_id, phase, operation_id, amount, handshake_id, takeover_session_id, resume_session_id, resume_lock_expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(user_id, run_id, phase, operation_id) DO NOTHING"
+    )
+      .bind(
+        userId,
+        runId,
+        phase,
+        operationId,
+        amount,
+        handshakeId ?? null,
+        takeoverSessionId ?? null,
+        resumeSessionId ?? null,
+        resumeSessionId
+          ? new Date(Date.now() + DEFAULT_EXECUTING_LEASE_SECONDS * 1000).toISOString()
+          : null
+      )
+      .run();
+    return result.meta.changes ? "reserved" : "conflict";
+  } catch (err) {
+    const message = String(err) + String((err as Error)?.cause);
+    if (message.includes("insufficient_quota")) return "insufficient_quota";
+    if (
+      /handshake_unavailable|ownership_unavailable|phase_closed|continuation_unavailable/.test(
+        message
+      )
+    )
+      return "conflict";
+    throw err;
+  }
+}
+
 interface BillingPhaseParams {
   userId: string;
   runId: string;
@@ -1680,6 +1814,25 @@ export async function settleOrQueueBillingPhase(
 }
 
 export async function retryPendingBillingSettlements(env: Env): Promise<void> {
+  // Fence abandoned runs before releasing their reservations. Allow a full day
+  // for active inference, handoff, and result submission before sweeping.
+  await env.DB.prepare(
+    `UPDATE dag_run_plans AS p SET commit_state='ABORTED', status='ABORTED',
+       failure_code='session_lock_expired', failure_status=409, client_commit_nonce_hash=NULL
+     WHERE p.commit_state='PENDING'
+       AND EXISTS (SELECT 1 FROM phase_reservations r WHERE r.user_id=p.user_id AND r.run_id=p.run_id
+          GROUP BY r.run_id HAVING datetime(MAX(r.created_at))<datetime('now','-1 day'))
+       AND NOT EXISTS (SELECT 1 FROM chat_session_states s WHERE s.user_id=p.user_id AND s.session_id=p.session_id
+         AND s.active_run_id=p.run_id AND datetime(s.lock_expires_at)>datetime('now'))`
+  ).run();
+  await env.DB.prepare(
+    `INSERT INTO pending_billing_settlements (user_id,run_id,phase,actual_cost,reserved_credits,detail_label)
+    SELECT r.user_id,r.run_id,r.phase,0,SUM(r.amount),'未完成的运行'
+    FROM phase_reservations r LEFT JOIN dag_run_plans p ON p.user_id=r.user_id AND p.run_id=r.run_id
+    WHERE p.commit_state IN ('FAILED','ABORTED','COMMITTED') OR
+      (p.run_id IS NULL AND (r.run_id NOT LIKE 'legacy:%' OR datetime(r.created_at)<datetime('now','-1 day')))
+    GROUP BY r.user_id,r.run_id,r.phase ON CONFLICT(user_id,run_id,phase) DO NOTHING`
+  ).run();
   const rows = await env.DB.prepare(
     `SELECT user_id, run_id, phase, actual_cost, reserved_credits, detail_label
      FROM pending_billing_settlements ORDER BY created_at LIMIT 50`
@@ -2714,6 +2867,29 @@ export async function handleCommitSessionTurn(
     // Browser tail commits strictly use frozen plan metadata & reject client-forged media/cache entries;
     // promote ONLY server-persisted Phase 1 cloud generated media & perceptual cache from plan.stepOutputs.
     const phase1Bundle = extractHandoverBundleFromStepOutputs(plan.stepOutputs);
+    let tailMedia: MediaArtifact | undefined;
+    const tail = plan.dag.nodes.at(-1);
+    const expected = tail?.role.out_modalities.find((m) => m === "image" || m === "audio");
+    if (expected && (body.output_asset_id || plan.dag.browser_media_version)) {
+      if (
+        plan.commitState !== "COMMITTED" &&
+        (plan.execOwner !== "BROWSER_TAIL" ||
+          plan.clientCommitNonceHash !== (await sha256Hex(clientCommitToken)))
+      )
+        return Response.json({ error: "invalid_credentials" }, { status: 409 });
+      tailMedia =
+        (await claimBrowserMedia(
+          env,
+          session.userId,
+          cleanId,
+          runId,
+          plan.dag.nodes.length - 1,
+          body.output_asset_id,
+          expected
+        )) ?? undefined;
+      if (!tailMedia) return Response.json({ error: "invalid_browser_media" }, { status: 422 });
+      phase1Bundle.generatedMedia.push(tailMedia);
+    }
     const result = await commitAuthoritativeSessionTurn(env, {
       userId: session.userId,
       sessionId: cleanId,
@@ -2721,7 +2897,7 @@ export async function handleCommitSessionTurn(
       envelope: plan.resolvedEnvelope,
       dag: plan.dag,
       finalOutput,
-      generatedMedia: [],
+      generatedMedia: tailMedia ? [tailMedia] : [],
       perceptualCacheUpdates: [],
       serverTrustedGeneratedMedia: phase1Bundle.generatedMedia,
       serverTrustedPerceptualUpdates: phase1Bundle.perceptualUpdates,

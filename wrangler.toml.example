@@ -24,6 +24,7 @@
 
 name = "nanomesh-frontend"
 main = "src/index.ts"
+# Set workers_dev = false after configuring your own custom domain.
 compatibility_date = "2024-09-23"
 compatibility_flags = ["nodejs_compat"]
 

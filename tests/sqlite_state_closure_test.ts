@@ -2,14 +2,21 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
+import { runInNewContext } from "node:vm";
 import { DatabaseSync } from "node:sqlite";
-import { signJWT } from "../src/auth/jwt";
+import { signJWT, verifyJWT } from "../src/auth/jwt";
+import {
+  getAdminSigningSecret,
+  handleAdminCreateGiftCodes,
+  handleAdminListGiftCodes
+} from "../src/api/admin";
 import { handleChat, handleChatContinue } from "../src/api/chat";
 import worker from "../src/index";
 import {
   acquireBrowserTailCredential,
   acquireSessionExecutionLock,
   claimCloudFailoverOwnership,
+  claimBrowserMedia,
   commitAuthoritativeSessionTurn,
   computeClientOpRequestDigest,
   computePlanHash,
@@ -18,6 +25,8 @@ import {
   handleCommitRetrySessionTurn,
   handleCommitSessionTurn,
   handleGetSessionState,
+  loadAuthoritativeSessionState,
+  persistDagStepOutputs,
   hydrateDocumentTextBodies,
   markSessionAwaitingCommit,
   registerAndFreezeDagRunPlan,
@@ -27,12 +36,14 @@ import {
   settleRunBillingPhase,
   settleOrQueueBillingPhase,
   retryPendingBillingSettlements,
+  reservePhaseCredits,
   sweepPendingR2Cleanups,
   tombstoneAndPurgeSession,
   verifySessionAssetR2Access
 } from "../src/api/session";
 import { handleDeleteHistoryItem, handleSaveHistory } from "../src/api/history";
 import { handleDeleteAccount } from "../src/api/user";
+import { handleChatUpload } from "../src/api/presign";
 import {
   computeDeterministicSignature,
   lookupDeterministicCache,
@@ -43,7 +54,10 @@ import { runOrchestrationPipeline } from "../src/orchestration/orchestrator";
 import type { Env } from "../src/types";
 import type { InstantiatedDAG, UnifiedProtocolEnvelope } from "../src/orchestration/types";
 
-function createRealSqliteD1(db: DatabaseSync): D1Database {
+function createRealSqliteD1(
+  db: DatabaseSync,
+  beforeRun?: (sql: string) => Promise<void>
+): D1Database {
   const makePrepared = (sql: string) => {
     let bound: any[] = [];
     const prepObj = {
@@ -63,6 +77,7 @@ function createRealSqliteD1(db: DatabaseSync): D1Database {
       },
       async run(): Promise<{ meta: { changes: number } }> {
         const stmt = db.prepare(sql);
+        if (beforeRun) await beforeRun(sql);
         const info = stmt.run(...bound);
         return { meta: { changes: Number(info.changes || 0) } };
       },
@@ -114,6 +129,7 @@ function createSqliteR2(opts?: { failDelete?: boolean }) {
       const hit = objects.get(key);
       if (!hit) return null;
       return {
+        size: hit.body.byteLength,
         async arrayBuffer() {
           return hit.body.slice().buffer;
         },
@@ -239,6 +255,454 @@ function buildEnvelope(
     },
     ...extra
   };
+}
+
+async function verifyAdminRegressions(db: DatabaseSync, env: Env, userId: string) {
+  env = { ...env, PERSISTENT_DATA_SALT: "admin-regression-test-salt" };
+  const token = await signJWT(
+    { role: "admin", typ: "admin_session", jti: crypto.randomUUID() },
+    await getAdminSigningSecret(env),
+    300
+  );
+  const request = (route: string, body?: object, method = body ? "POST" : "GET") =>
+    new Request(`https://nanomesh.local/api/admin/${route}`, {
+      method,
+      headers: { Cookie: `admin_session=${token}`, "Content-Type": "application/json" },
+      body: body && JSON.stringify(body)
+    });
+  const call = (route: string, body: object, method?: string) =>
+    worker.fetch(request(route, body, method), env, {} as ExecutionContext);
+  const role = { role_id: "role-vision-extractor", name_zh: "验收识图工" };
+  const conflict = await call("roles", { ...role, in_modalities: ["audio"] });
+  assert.equal(conflict.status, 409);
+  assert.ok((await conflict.json<any>()).affected_templates.includes("tpl-vision-ocr-summary"));
+  assert.equal((await call("roles", role)).status, 200);
+  assert.deepEqual(
+    JSON.parse(
+      String(
+        db.prepare("SELECT in_modalities FROM dag_roles WHERE role_id = ?").get(role.role_id)
+          ?.in_modalities
+      )
+    ),
+    ["image"]
+  );
+  console.log("  ✓ ADM-07 role edit guard: PASSED");
+
+  db.exec(`CREATE TRIGGER fail_late_gift_code BEFORE INSERT ON gift_codes
+    WHEN NEW.note = 'adm-08-rollback' AND
+      (SELECT count(*) FROM gift_codes WHERE batch_id = NEW.batch_id) = 50
+    BEGIN SELECT RAISE(ABORT, 'test rejected 51st gift code'); END`);
+  await assert.rejects(
+    handleAdminCreateGiftCodes(
+      request("gift-codes", { amount: 1, count: 51, note: "adm-08-rollback" }),
+      env
+    ),
+    /test rejected 51st/
+  );
+  assert.equal(
+    db.prepare("SELECT count(*) AS total FROM gift_codes WHERE note = 'adm-08-rollback'").get()
+      ?.total,
+    0
+  );
+  db.exec("DROP TRIGGER fail_late_gift_code");
+  const giftBatch = await (
+    await handleAdminCreateGiftCodes(request("gift-codes", { amount: 1, count: 500 }), env)
+  ).json<any>();
+  assert.equal(giftBatch.codes.length, 500);
+  assert.equal(
+    db
+      .prepare("SELECT count(*) AS total FROM gift_codes WHERE batch_id = ?")
+      .get(giftBatch.batch_id)?.total,
+    500
+  );
+  console.log("  ✓ ADM-08 51st row rollback and 500-code batch: PASSED");
+
+  const notice = { titleZh: "回归通知", contentZh: "仅在本地测试库写入" };
+  for (const target of [undefined, "unknown", "user"]) {
+    assert.equal((await call("notifications", { ...notice, target })).status, 400);
+  }
+  assert.equal(
+    db.prepare("SELECT count(*) AS total FROM notifications WHERE title_zh = ?").get(notice.titleZh)
+      ?.total,
+    0
+  );
+  for (const config of [{ target: "all" }, { target: "user", targetUser: userId }]) {
+    const response = await call("notifications", { ...notice, ...config });
+    assert.equal(response.status, 200);
+    const { notificationId } = await response.json<any>();
+    assert.equal(
+      db.prepare("SELECT user_id FROM notifications WHERE notification_id = ?").get(notificationId)
+        ?.user_id,
+      config.targetUser ?? null
+    );
+  }
+  console.log("  ✓ ADM-09 explicit notification targets: PASSED");
+
+  const html = fs.readFileSync(path.resolve("public/admin.html"), "utf8");
+  const script = (start: string, end: string) => {
+    const from = html.indexOf(start);
+    const to = html.indexOf(end, from);
+    assert.ok(from >= 0 && to > from);
+    return html.slice(from, to);
+  };
+  const listeners = new Map<string, () => Promise<void> | void>();
+  const elements = new Map<string, any>();
+  const getElement = (id: string) => {
+    if (!elements.has(id)) {
+      elements.set(id, {
+        value: "",
+        style: {},
+        disabled: false,
+        addEventListener(_event: string, listener: () => Promise<void> | void) {
+          listeners.set(id, listener);
+        }
+      });
+    }
+    return elements.get(id);
+  };
+  const toasts: string[] = [];
+  const context = {
+    document: { getElementById: getElement },
+    showToast: (message: string) => toasts.push(message)
+  };
+  const pages: number[] = [];
+  getElement("filter-batch-select").value = giftBatch.batch_id;
+  runInNewContext(script("async function loadGiftCodes()", "    // Filter pills for codes"), {
+    ...context,
+    currentCodePage: 1,
+    currentCodeFilter: "all",
+    giftCodeListRequest: 0,
+    URLSearchParams,
+    escapeHtml: String,
+    formatLocalDate: String,
+    async fetch(url: string) {
+      const query = new URL(url, "https://nanomesh.local").searchParams;
+      pages.push(Number(query.get("page")));
+      return handleAdminListGiftCodes(request(`gift-codes?${query}`), env);
+    }
+  });
+  await listeners.get("codes-next-page")!();
+  assert.deepEqual(pages, [2]);
+  assert.match(getElement("codes-page-info").textContent, /第 2 \/ 10 页/);
+  await listeners.get("codes-prev-page")!();
+  assert.deepEqual(pages, [2, 1]);
+  assert.equal(getElement("codes-prev-page").disabled, true);
+  assert.equal(getElement("codes-next-page").disabled, false);
+  console.log("  ✓ ADM-10 gift list page navigation: PASSED");
+
+  let clipboardFailure = true;
+  getElement("btn-close-result-modal").disabled = true;
+  runInNewContext(
+    script(
+      "document.getElementById('btn-copy-all-codes').addEventListener",
+      "document.getElementById('btn-download-csv').addEventListener"
+    ),
+    {
+      ...context,
+      generatedDataForModal: { codes: ["fixture"] },
+      navigator: {
+        clipboard: {
+          async writeText(value: string) {
+            if (clipboardFailure) throw new Error("Denied");
+            assert.equal(value, "fixture");
+          }
+        }
+      }
+    }
+  );
+  await listeners.get("btn-copy-all-codes")!();
+  assert.equal(getElement("btn-close-result-modal").disabled, true);
+  assert.match(toasts.at(-1)!, /复制失败/);
+  clipboardFailure = false;
+  await listeners.get("btn-copy-all-codes")!();
+  assert.equal(getElement("btn-close-result-modal").disabled, false);
+  console.log("  ✓ ADM-11 clipboard rejection and retry: PASSED");
+
+  let logoutFailure = true;
+  getElement("admin-section").style.display = "flex";
+  runInNewContext(
+    script(
+      "document.getElementById('btn-logout').addEventListener",
+      "// ----------------- Notification Console"
+    ),
+    {
+      ...context,
+      async fetch() {
+        if (logoutFailure) return new Response(null, { status: 503 });
+        return call("logout", {});
+      }
+    }
+  );
+  await listeners.get("btn-logout")!();
+  assert.equal(getElement("admin-section").style.display, "flex");
+  assert.equal(getElement("btn-logout").disabled, false);
+  assert.match(toasts.at(-1)!, /退出失败/);
+  db.exec(`CREATE TRIGGER fail_admin_logout BEFORE INSERT ON system_counters
+    WHEN NEW.key LIKE 'admin_revoked_%' BEGIN SELECT RAISE(ABORT, 'test revocation failure'); END`);
+  assert.equal((await call("logout", {})).status, 503);
+  assert.equal((await handleAdminListGiftCodes(request("gift-codes"), env)).status, 200);
+  db.exec("DROP TRIGGER fail_admin_logout");
+
+  const templateResponse = await call("templates", {
+    template_id: "tpl-vision-ocr-summary",
+    name_zh: "验收视觉模板",
+    name_en: "Vision fixture",
+    desc_zh: "验收视觉说明",
+    role_sequence: ["role-vision-extractor", "role-synthesis-polish"]
+  });
+  assert.equal(templateResponse.status, 200);
+  const envelope = buildEnvelope("admin-template-regression", userId, "分析图片");
+  envelope.assets_manifest = [
+    {
+      asset_id: "fixture-image",
+      modality: "image",
+      mime_type: "image/png",
+      file_size: 10,
+      consumed: false,
+      source_digest: "fixture"
+    }
+  ];
+  const dag = await runOrchestrationPipeline(env, envelope, {
+    reRouteMode: "switch_template",
+    chosenTemplateId: "tpl-vision-ocr-summary"
+  });
+  assert.equal(dag.template.name_zh, "验收视觉模板");
+  assert.equal(dag.template.name_en, "Vision fixture");
+  assert.equal(dag.template.desc_zh, "验收视觉说明");
+  console.log("  ✓ ADM-13 saved template copy reaches orchestration: PASSED");
+
+  const repeatedId = "adm14-repeat-template";
+  const repeatedRoles = ["role-direct-chat", "role-direct-chat"];
+  assert.equal(
+    (
+      await call("templates", {
+        template_id: repeatedId,
+        name_zh: "重复岗位",
+        role_sequence: repeatedRoles
+      })
+    ).status,
+    400
+  );
+  assert.equal(
+    db.prepare("SELECT 1 FROM dag_templates WHERE template_id = ?").get(repeatedId),
+    undefined
+  );
+  const visionTemplate = "tpl-vision-ocr-summary";
+  assert.equal(
+    (
+      await call("templates", {
+        template_id: visionTemplate,
+        name_zh: "无效改动",
+        role_sequence: ["role-vision-extractor", "role-synthesis-polish", "role-vision-extractor"]
+      })
+    ).status,
+    400
+  );
+  assert.equal(
+    db.prepare("SELECT name_zh FROM dag_templates WHERE template_id = ?").get(visionTemplate)
+      ?.name_zh,
+    "验收视觉模板"
+  );
+  db.prepare(
+    "UPDATE dag_templates SET status = 'disabled', role_sequence = ? WHERE template_id = ?"
+  ).run(JSON.stringify(repeatedRoles), visionTemplate);
+  assert.equal(
+    (await call(`templates/${visionTemplate}/toggle`, { status: "active" })).status,
+    400
+  );
+  console.log("  ✓ ADM-14 duplicate roles rejected on create, edit and activation: PASSED");
+
+  const endpoints: string[] = [];
+  const modelId = "cf-gemma-4-26b-a4b";
+  const originalEndpoint = "@cf/google/gemma-4-26b-a4b-it";
+  const newEndpoint = "@cf/qwen/qwen3.8-27b";
+  const inferenceEnv = {
+    ...env,
+    AI: {
+      async run(endpoint: string, payload: { stream?: boolean }) {
+        if (payload?.stream) endpoints.push(endpoint);
+        return { response: `Regression response from model endpoint ${endpoint}` };
+      }
+    } as Env["AI"]
+  };
+  const cacheEnvelope = buildEnvelope("adm15-cache-fixture", userId, "为测试写一句完整的说明。");
+  const options = {
+    reRouteMode: "switch_model" as const,
+    chosenTemplateId: "tpl-direct-chat",
+    chosenRoleModels: { "role-direct-chat": modelId },
+    disableBrowserInference: true
+  };
+  const legacyDag = await runOrchestrationPipeline(
+    inferenceEnv,
+    structuredClone(cacheEnvelope),
+    options
+  );
+  const runCachedDag = async (plan: InstantiatedDAG, resolvedEnvelope = cacheEnvelope) =>
+    new Response(
+      await executeDAGStream(inferenceEnv, plan, structuredClone(resolvedEnvelope), {
+        userId,
+        sessionId: cacheEnvelope.session_id,
+        onSettlePhaseBilling: async () => "settled"
+      })
+    ).text();
+  assert.equal(legacyDag.nodes[0].selected_model.endpoint, originalEndpoint);
+  assert.match(await runCachedDag(legacyDag), /"cache_hit":false/);
+  assert.match(await runCachedDag(legacyDag), /"cache_hit":true/);
+  assert.match(await runCachedDag({ ...legacyDag, node_cache_version: 2 }), /"cache_hit":false/);
+  assert.equal((await call(`nodes/${modelId}`, { endpoint: newEndpoint }, "PATCH")).status, 200);
+  const userToken = await signJWT({ userId, tokenVersion: 1 }, env.JWT_SECRET, 3600);
+  const fresh = await handleChat(
+    new Request("https://nanomesh.local/api/chat", {
+      method: "POST",
+      headers: { Cookie: `session=${userToken}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        ...options,
+        disableBrowserInference: true,
+        clientOpId: crypto.randomUUID(),
+        envelope: cacheEnvelope,
+        isReRun: false
+      })
+    }),
+    inferenceEnv
+  );
+  assert.equal(fresh.status, 200);
+  const freshSse = await fresh.text();
+  assert.match(freshSse, /"state_committed":true/);
+  assert.match(freshSse, /"cache_hit":false/);
+  assert.match(freshSse, /Regression response from model endpoint @cf\/qwen\/qwen3.8-27b/);
+  const frozenRow = db
+    .prepare(
+      "SELECT dag_json, resolved_envelope_json FROM dag_run_plans WHERE user_id = ? AND session_id = ?"
+    )
+    .get(userId, cacheEnvelope.session_id);
+  const freshDag = JSON.parse(String(frozenRow?.dag_json)) as InstantiatedDAG;
+  assert.equal(freshDag.node_cache_version, 2);
+  assert.equal(freshDag.nodes[0].selected_model.endpoint, newEndpoint);
+  const resolvedCacheEnvelope = JSON.parse(
+    String(frozenRow?.resolved_envelope_json)
+  ) as UnifiedProtocolEnvelope;
+  assert.match(await runCachedDag(freshDag, resolvedCacheEnvelope), /"cache_hit":true/);
+  assert.deepEqual(endpoints, [originalEndpoint, originalEndpoint, newEndpoint]);
+  console.log(
+    "  ✓ ADM-15 new chat bypasses old endpoint cache and populates a distinct cache: PASSED"
+  );
+
+  const browserNode = {
+    model_id: "adm16-browser",
+    display_name: "验收浏览器节点",
+    provider: "fixture",
+    inference_target: "browser",
+    api_format: "workers_ai",
+    auth_mode: "none"
+  };
+  for (const endpoint of [originalEndpoint, "/models/fixture.onnx"]) {
+    assert.equal((await call("nodes", { ...browserNode, endpoint })).status, 400);
+  }
+  assert.equal(
+    (
+      await call("nodes", {
+        ...browserNode,
+        endpoint: "onnx-community/SmolLM2-135M-Instruct-ONNX-GQA"
+      })
+    ).status,
+    200
+  );
+  assert.equal(
+    (await call("nodes/adm16-browser", { endpoint: originalEndpoint }, "PATCH")).status,
+    400
+  );
+  assert.equal((await call("nodes/adm16-browser", { status: "disabled" }, "PATCH")).status, 200);
+  db.prepare("UPDATE models SET endpoint = ? WHERE model_id = 'adm16-browser'").run(
+    originalEndpoint
+  );
+  assert.equal((await call("nodes/adm16-browser", { status: "active" }, "PATCH")).status, 400);
+  assert.equal(
+    (
+      await call("nodes", {
+        ...browserNode,
+        model_id: "adm16-vps",
+        inference_target: "heavy",
+        api_format: "openai_compat",
+        auth_mode: "bearer_static",
+        auth_secret: "fixture-secret",
+        endpoint: "https://example.com/v1/chat/completions"
+      })
+    ).status,
+    200
+  );
+  console.log("  ✓ ADM-16 runtime/endpoint compatibility and legacy cleanup path: PASSED");
+
+  const fusion = "tpl-multimodal-fusion";
+  const loadTemplate = () =>
+    db.prepare("SELECT * FROM dag_templates WHERE template_id = ?").get(fusion)!;
+  const beforeRename = loadTemplate();
+  const fusionRoleSequence = JSON.parse(String(beforeRename.role_sequence));
+  assert.equal(
+    (
+      await call("templates", {
+        template_id: fusion,
+        name_zh: "新融合名称",
+        role_sequence: fusionRoleSequence
+      })
+    ).status,
+    200
+  );
+  const renamed = loadTemplate();
+  assert.equal(renamed.name_zh, "新融合名称");
+  for (const field of [
+    "head_modalities",
+    "tail_modalities",
+    "roles",
+    "role_sequence",
+    "priority"
+  ]) {
+    assert.equal(renamed[field], beforeRename[field]);
+  }
+  assert.equal(
+    (
+      await call("templates", {
+        template_id: fusion,
+        name_zh: "新融合名称",
+        role_sequence: ["role-direct-chat"]
+      })
+    ).status,
+    200
+  );
+  assert.deepEqual(JSON.parse(String(loadTemplate().head_modalities)), ["text"]);
+  console.log(
+    "  ✓ ADM-17 metadata edits preserve the boundary; topology edits recompute it: PASSED"
+  );
+
+  const insertCode = db.prepare(
+    "INSERT INTO gift_codes (code_id,code_hash,code_hint,amount,status,expires_at,batch_id) VALUES (?,?,?,1,?,?,'adm18')"
+  );
+  for (const [name, status, expiry] of [
+    ["valid", "active", "2999-01-01 00:00:00"],
+    ["forever", "active", null],
+    ["expired", "active", "2000-01-01 00:00:00"],
+    ["redeemed", "redeemed", null],
+    ["revoked", "revoked", null]
+  ])
+    insertCode.run(`adm18-${name}`, `hash-${name}`, name, status, expiry);
+  assert.equal((await call("gift-codes/adm18-expired/revoke", {})).status, 400);
+  const revokeBatch = () => call("gift-codes/revoke-batch", { batch_id: "adm18" });
+  assert.equal((await (await revokeBatch()).json<any>()).revokedCount, 2);
+  assert.equal((await (await revokeBatch()).json<any>()).revokedCount, 0);
+  const expiredCodes = await (
+    await handleAdminListGiftCodes(request("gift-codes?batch=adm18&status=expired"), env)
+  ).json<any>();
+  assert.equal(expiredCodes.items[0].code_id, "adm18-expired");
+  assert.equal(
+    db.prepare("SELECT status FROM gift_codes WHERE code_id='adm18-redeemed'").get()?.status,
+    "redeemed"
+  );
+  console.log("  ✓ ADM-18 only currently redeemable gift codes are revoked and counted: PASSED");
+
+  logoutFailure = false;
+  await listeners.get("btn-logout")!();
+  assert.equal(getElement("admin-section").style.display, "none");
+  assert.equal((await handleAdminListGiftCodes(request("gift-codes"), env)).status, 401);
+  console.log("  ✓ ADM-12 failed logout preserves UI; successful retry revokes session: PASSED");
 }
 
 async function runRealSqliteClosureSuite() {
@@ -2167,6 +2631,551 @@ async function runRealSqliteClosureSuite() {
   console.log(
     "  ✓ NM-STATE-R01 ~ R05 (Occupancy Mutex, Busy Delete Reject, 403 Lock Release, Abandon & R05 Baseline Restore): PASSED"
   );
+  await verifyAdminRegressions(db, env, userB);
+
+  const billingUser = "reservation-regression";
+  db.prepare(
+    "INSERT INTO users(user_id,email,username,credits,token_version) VALUES (?,?,?,10,1)"
+  ).run(billingUser, "reservations@example.test", "reservations");
+  const balance = () =>
+    Number(db.prepare("SELECT credits FROM users WHERE user_id=?").get(billingUser)?.credits);
+  assert.equal(
+    await reservePhaseCredits(env, billingUser, "crashed-run", "initial_stream", "initial", 4),
+    "reserved"
+  );
+  assert.equal(
+    await reservePhaseCredits(env, billingUser, "crashed-run", "initial_stream", "initial", 4),
+    "conflict"
+  );
+  assert.equal(
+    await reservePhaseCredits(env, billingUser, "crashed-run", "initial_stream", "standby", 2),
+    "reserved"
+  );
+  assert.equal(
+    await reservePhaseCredits(env, billingUser, "crashed-run", "initial_stream", "expensive", 8),
+    "insufficient_quota"
+  );
+  assert.equal(balance(), 4);
+  await retryPendingBillingSettlements(env);
+  await retryPendingBillingSettlements(env);
+  assert.equal(balance(), 10);
+  const mediaSession = "browser-media-regression";
+  const mediaEnvelope = buildEnvelope(mediaSession, billingUser, "Process image");
+  const originalImage = {
+    asset_id: "orch02-original",
+    modality: "image" as const,
+    mime_type: "image/png",
+    file_size: 68,
+    consumed: false,
+    source_digest: "orch02",
+    is_new: true
+  };
+  const templateId = "tpl-orch02-reread";
+  const roles = [
+    {
+      role_id: "orch02-read",
+      name_zh: "识图",
+      name_en: "Vision",
+      in_modalities: ["image"],
+      out_modalities: ["text"],
+      in_degree: 0,
+      out_degree: 1,
+      requisition_tags: []
+    },
+    {
+      role_id: "orch02-check",
+      name_zh: "复核",
+      name_en: "Check",
+      in_modalities: ["image", "text"],
+      out_modalities: ["text"],
+      in_degree: 1,
+      out_degree: 0,
+      requisition_tags: []
+    }
+  ];
+  db.prepare(
+    "INSERT INTO dag_templates (template_id,name_zh,name_en,desc_zh,desc_en,head_modalities,tail_modalities,roles,status) VALUES (?,?,?,'','','[\"image\"]','[\"text\"]',?,'active')"
+  ).run(templateId, "原图复核", "Original review", JSON.stringify(roles));
+  const runOriginalReview = () =>
+    runOrchestrationPipeline(
+      env,
+      { ...mediaEnvelope, assets_manifest: [{ ...originalImage }] },
+      { chosenTemplateId: templateId, reRouteMode: "switch_template" }
+    );
+  await assert.rejects(runOriginalReview, /第 2 步.*缺少原图/);
+  db.prepare("UPDATE dag_templates SET roles=? WHERE template_id=?").run(
+    JSON.stringify([roles[0], { ...roles[1], original_media: "image" }]),
+    templateId
+  );
+  const originalReview = await runOriginalReview();
+  assert.equal(originalReview.template.template_id, templateId);
+  assert.equal(originalReview.nodes[1].claimed_assets[0].asset_id, originalImage.asset_id);
+  console.log("  [PASS] ORCH-02 rejects exhausted input and freezes an explicit original re-read");
+  for (const modality of ["image", "audio"] as const) {
+    const image = modality === "image";
+    const mediaSession = "browser-media-regression-" + modality;
+    const mediaRun = "browser-media-run-" + modality;
+    const mediaEnvelope = buildEnvelope(mediaSession, billingUser, "Process " + modality);
+    const mediaDag = buildSampleDag({ browser_media_version: 1 });
+    const sample = mediaDag.nodes[0];
+    const oldEndpoint = "@cf/test/frozen-vision";
+    const visionModelId = "cf-gemma-4-26b-a4b";
+    mediaDag.nodes = [
+      {
+        ...sample,
+        node_id: "browser-media-output",
+        role: {
+          ...sample.role,
+          role_id: "browser-media-output",
+          out_degree: 1,
+          out_modalities: [modality]
+        },
+        selected_model: {
+          ...sample.selected_model,
+          model_id: image ? "browser-janus-pro-1b" : "browser-test-audio",
+          inference_target: "browser",
+          endpoint: "onnx-community/fixture"
+        }
+      },
+      {
+        ...sample,
+        node_id: "review-produced-media",
+        role: {
+          ...sample.role,
+          role_id: "review-produced-media",
+          in_degree: 1,
+          in_modalities: [modality, "text"]
+        },
+        selected_model: {
+          ...sample.selected_model,
+          model_id: visionModelId,
+          endpoint: oldEndpoint,
+          in_modalities: [modality, "text"]
+        }
+      }
+    ];
+    const mediaPlanHash = await computePlanHash(mediaDag);
+    await acquireSessionExecutionLock(env, {
+      userId: billingUser,
+      sessionId: mediaSession,
+      runId: mediaRun,
+      clientOpId: mediaRun
+    });
+    await registerAndFreezeDagRunPlan(env, {
+      userId: billingUser,
+      sessionId: mediaSession,
+      runId: mediaRun,
+      clientOpId: mediaRun,
+      requestDigest: mediaRun,
+      planHash: mediaPlanHash,
+      dag: mediaDag,
+      originalEnvelope: mediaEnvelope,
+      resolvedEnvelope: mediaEnvelope,
+      isReRun: false,
+      expectedParentCommitId: null,
+      expectedBaseRevision: null
+    });
+    const firstStream = await executeDAGStream(env, mediaDag, mediaEnvelope, {
+      userId: billingUser,
+      sessionId: mediaSession,
+      runId: mediaRun,
+      planHash: mediaPlanHash,
+      onStepOutputsPersist: (outputs) => persistDagStepOutputs(env, mediaRun, billingUser, outputs)
+    });
+    const firstSse = await new Response(firstStream).text();
+    const handoverFrame = firstSse
+      .split(String.fromCharCode(10, 10))
+      .find((frame) => frame.startsWith("event: dag_handover"));
+    assert.ok(handoverFrame, firstSse);
+    const handover = JSON.parse(handoverFrame.slice(handoverFrame.indexOf("data: ") + 6));
+    assert.ok(handover?.continuation_token);
+    const handoverClaims = await verifyJWT(handover.continuation_token, env.JWT_SECRET);
+    const expectedHandoverSeconds = image ? 900 : 300;
+    assert.equal(handover.expires_in, expectedHandoverSeconds);
+    assert.equal(
+      Number(handoverClaims?.exp) - Number(handoverClaims?.iat),
+      expectedHandoverSeconds
+    );
+    const auth = await signJWT(
+      { userId: billingUser, role: "user", tokenVersion: 1 },
+      env.JWT_SECRET,
+      3600
+    );
+    const samplePath = image
+      ? process.env.NANOMESH_BROWSER_TEST_PNG
+      : process.env.NANOMESH_BROWSER_TEST_WAV;
+    const mediaBytes = samplePath
+      ? fs.readFileSync(samplePath)
+      : image
+        ? Buffer.from(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+            "base64"
+          )
+        : Buffer.from(
+            "524946462600000057415645666d74201000000001000100803e0000007d00000200100064617461020000000000",
+            "hex"
+          );
+    const form = new FormData();
+    form.append("modality", modality);
+    form.append(
+      "file",
+      new Blob([new Uint8Array(mediaBytes)], { type: image ? "image/png" : "audio/wav" }),
+      image ? "result.png" : "result.wav"
+    );
+    const uploaded = await handleChatUpload(
+      new Request("https://nanomesh.local/api/upload/file", {
+        method: "POST",
+        headers: { Authorization: "Bearer " + auth },
+        body: form
+      }),
+      env
+    );
+    assert.equal(uploaded.status, 200);
+    const { assetId: mediaTicket, r2Key: mediaKey } = (await uploaded.json()) as {
+      assetId: string;
+      r2Key: string;
+    };
+    assert.equal(
+      await claimBrowserMedia(env, userB, mediaSession, mediaRun, 0, mediaTicket, modality),
+      null
+    );
+    const browserMedia = await claimBrowserMedia(
+      env,
+      billingUser,
+      mediaSession,
+      mediaRun,
+      0,
+      mediaTicket,
+      modality
+    );
+    assert.equal(browserMedia?.r2_key, mediaKey);
+    assert.deepEqual(
+      await claimBrowserMedia(env, billingUser, mediaSession, mediaRun, 0, mediaTicket, modality),
+      browserMedia
+    );
+    assert.equal(
+      await claimBrowserMedia(env, billingUser, mediaSession, mediaRun, 1, mediaTicket, modality),
+      null
+    );
+    const seen: Array<{ endpoint: string; inputs: unknown }> = [];
+    const resumedEnv = {
+      ...env,
+      AI: {
+        run: async (endpoint: string, inputs: unknown) => {
+          seen.push({ endpoint, inputs });
+          return { response: "The resumed node received the browser media." };
+        }
+      } as unknown as Env["AI"]
+    };
+    const updatedEndpoint = "@cf/test/new-vision";
+    const changedEndpoint = db
+      .prepare("UPDATE models SET endpoint=? WHERE model_id=?")
+      .run(updatedEndpoint, visionModelId);
+    assert.equal(changedEndpoint.changes, 1);
+    const continuationRequest = () =>
+      new Request("https://nanomesh.local/api/chat/continue", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer " + auth },
+        body: JSON.stringify({
+          continuation_token: handover.continuation_token,
+          status: "success",
+          output_asset_id: mediaTicket,
+          client_step_output: "Browser produced media",
+          envelope: mediaEnvelope
+        })
+      });
+    const reservationReached = Promise.withResolvers<void>();
+    const allowReservation = Promise.withResolvers<void>();
+    const delayedContinuation = handleChatContinue(continuationRequest(), {
+      ...resumedEnv,
+      DB: createRealSqliteD1(db, async (sql) => {
+        if (!sql.startsWith("INSERT INTO phase_reservations")) return;
+        reservationReached.resolve();
+        await allowReservation.promise;
+      })
+    });
+    await Promise.race([
+      reservationReached.promise,
+      delayedContinuation.then((response) => {
+        throw new Error(`Delayed continuation exited early: ${response.status}`);
+      })
+    ]);
+    const continued = await handleChatContinue(continuationRequest(), resumedEnv);
+    assert.equal(continued.status, 200);
+    const continuationSse = await continued.text();
+    assert.ok(continuationSse.includes('"state_committed":true'), continuationSse);
+    const settledBalance = balance();
+    allowReservation.resolve();
+    const staleContinuation = await delayedContinuation;
+    assert.equal(staleContinuation.status, 409);
+    assert.equal(balance(), settledBalance);
+    const occupancy = db
+      .prepare(
+        "SELECT active_run_id, occupancy_phase FROM chat_session_states WHERE user_id=? AND session_id=?"
+      )
+      .get(billingUser, mediaSession);
+    assert.equal(occupancy?.active_run_id, null);
+    assert.equal(occupancy?.occupancy_phase, null);
+    console.log("  [PASS] NM-REL-01 late duplicate continuation leaves occupancy released");
+    assert.deepEqual(
+      seen.map((call) => call.endpoint),
+      [oldEndpoint]
+    );
+    assert.deepEqual((seen[0].inputs as Record<string, number[]>)[modality], [...mediaBytes]);
+    assert.equal(
+      db
+        .prepare("SELECT status FROM session_assets WHERE user_id=? AND asset_id=?")
+        .get(billingUser, mediaTicket)?.status,
+      "COMMITTED"
+    );
+    console.log(
+      "  [PASS] ORCH-06 uploaded browser " +
+        modality +
+        " reached the frozen endpoint and was committed (" +
+        mediaBytes.length +
+        " bytes)"
+    );
+  }
+  const ocrSession = "rel03-image-cache";
+  const ocrAsset = {
+    asset_id: "rel03-image",
+    modality: "image" as const,
+    mime_type: "image/png",
+    file_size: 4,
+    source_digest: "rel03-same-image-digest",
+    r2_key: `tmp/${billingUser}/${ocrSession}/image.png`,
+    consumed: false,
+    bind_mode: "RAW_MEDIA" as const
+  };
+  await r2.put(ocrAsset.r2_key, new Uint8Array([137, 80, 78, 71]));
+  const ocrEnvelope = buildEnvelope(ocrSession, billingUser, "Read this image");
+  ocrEnvelope.assets_manifest = [ocrAsset];
+  const generalOcr = "Generic OCR output from all regions of the same test image.";
+  const focusedOcr = "Focused OCR output for the total field only.";
+  for (const [idx, output] of [generalOcr, focusedOcr].entries()) {
+    const ocrRun = `rel03-ocr-run-${idx}`;
+    const ocrDag = buildSampleDag();
+    const ocrNode = ocrDag.nodes[0];
+    ocrNode.role.in_modalities = ["image"];
+    ocrNode.selected_model = {
+      ...ocrNode.selected_model,
+      endpoint: "@cf/test/llava",
+      modalities: ["image", "text"],
+      in_modalities: ["image"]
+    };
+    ocrNode.claimed_assets = [ocrAsset];
+    ocrNode.task_scope = "objective_full"; // Existing frozen plans can still carry this scope.
+    if (idx) ocrNode.custom_prompt = "Read only the total field.";
+    await acquireSessionExecutionLock(env, {
+      userId: billingUser,
+      sessionId: ocrSession,
+      runId: ocrRun,
+      clientOpId: ocrRun
+    });
+    await registerAndFreezeDagRunPlan(env, {
+      userId: billingUser,
+      sessionId: ocrSession,
+      runId: ocrRun,
+      clientOpId: ocrRun,
+      requestDigest: ocrRun,
+      planHash: await computePlanHash(ocrDag),
+      dag: ocrDag,
+      originalEnvelope: ocrEnvelope,
+      resolvedEnvelope: ocrEnvelope,
+      isReRun: idx > 0,
+      baseCommitId: idx ? "rel03-ocr-run-0" : undefined,
+      expectedParentCommitId: null,
+      expectedBaseRevision: idx ? 1 : null
+    });
+    const ocrStream = await executeDAGStream(
+      {
+        ...env,
+        AI: {
+          run: async (_endpoint: string, inputs: { image?: number[]; prompt?: string }) => {
+            assert.deepEqual(inputs.image, [137, 80, 78, 71]);
+            if (idx) assert.match(inputs.prompt || "", /Read only the total field/);
+            return { response: output };
+          }
+        } as unknown as Env["AI"]
+      },
+      ocrDag,
+      ocrEnvelope,
+      {
+        userId: billingUser,
+        runId: ocrRun,
+        sessionId: ocrSession,
+        onCompleteStateCommit: ({ dag, finalOutput, generatedMedia, perceptualCacheUpdates }) =>
+          commitAuthoritativeSessionTurn(env, {
+            userId: billingUser,
+            sessionId: ocrSession,
+            runId: ocrRun,
+            envelope: ocrEnvelope,
+            dag,
+            finalOutput,
+            generatedMedia,
+            perceptualCacheUpdates,
+            authMode: "cloud"
+          })
+      }
+    );
+    const ocrEvents = await new Response(ocrStream).text();
+    assert.ok(ocrEvents.includes('"state_committed":true'), ocrEvents);
+  }
+  const ocrState = await loadAuthoritativeSessionState(env, billingUser, ocrSession);
+  assert.equal(ocrState.branches.main.last_summary, focusedOcr);
+  assert.equal(ocrState.perceptual_cache[ocrAsset.source_digest].extracted_text, generalOcr);
+  const ocrRows = db
+    .prepare(
+      "SELECT task_scope, prompt_digest, extracted_text FROM asset_perceptual_cache WHERE user_id=? AND session_id=? ORDER BY task_scope"
+    )
+    .all(billingUser, ocrSession);
+  assert.deepEqual(
+    ocrRows.map((row) => [row.task_scope, row.extracted_text]),
+    [
+      ["focused_or_custom", focusedOcr],
+      ["objective_full", generalOcr]
+    ]
+  );
+  assert.notEqual(ocrRows[0].prompt_digest, ocrRows[1].prompt_digest);
+  console.log(
+    "  [PASS] NM-REL-03 custom OCR becomes the latest summary without overwriting generic OCR"
+  );
+
+  const creditsBeforeJanus = balance();
+  const janusSession = "browser-janus-text-image";
+  const janusEnvelope = buildEnvelope(
+    janusSession,
+    billingUser,
+    "Draw a red apple on a blue plate."
+  );
+  const janusToken = await signJWT(
+    { userId: billingUser, role: "user", tokenVersion: 1 },
+    env.JWT_SECRET,
+    3600
+  );
+  const janusHeaders = {
+    Authorization: "Bearer " + janusToken,
+    "Content-Type": "application/json"
+  };
+  const janusRequest = await handleChat(
+    new Request("https://nanomesh.local/api/chat", {
+      method: "POST",
+      headers: janusHeaders,
+      body: JSON.stringify({
+        clientOpId: janusSession,
+        envelope: janusEnvelope,
+        reRouteMode: "switch_model",
+        chosenTemplateId: "tpl-text-to-image",
+        chosenRoleModels: { role_flux_draw: "browser-janus-pro-1b" },
+        capabilities: { webgpu_handover_v3: true }
+      })
+    }),
+    env
+  );
+  assert.equal(janusRequest.status, 200);
+  const janusEvents = await janusRequest.text();
+  const janusDispatch = janusEvents
+    .split(String.fromCharCode(10, 10))
+    .find((frame) => frame.startsWith("event: client_exec_request"));
+  assert.ok(janusDispatch, janusEvents);
+  const janus = JSON.parse(janusDispatch.slice(janusDispatch.indexOf("data: ") + 6));
+  assert.equal(janus.endpoint, "onnx-community/Janus-Pro-1B-ONNX");
+  assert.deepEqual(janus.input_modalities, ["text"]);
+  assert.deepEqual(janus.output_modalities, ["image"]);
+  assert.ok(
+    !janus.claimed_assets.some((asset: { modality: string }) => asset.modality === "image")
+  );
+  // Set the original expiry to just ahead of wall time. Refresh it, then
+  // let that original deadline pass while the other tab tries both operations.
+  db.prepare(
+    "UPDATE chat_session_states SET lock_expires_at=datetime('now','+2 seconds') WHERE session_id=? AND user_id=?"
+  ).run(janusSession, billingUser);
+  const verifyLease = () =>
+    new Request("https://nanomesh.local/api/session/" + janusSession + "/renew", {
+      method: "POST",
+      headers: janusHeaders,
+      body: JSON.stringify({ run_id: janus.run_id })
+    });
+  const staleDeadline = Date.parse(
+    String(
+      db
+        .prepare("SELECT lock_expires_at FROM chat_session_states WHERE session_id=? AND user_id=?")
+        .get(janusSession, billingUser)?.lock_expires_at
+    ) + "Z"
+  );
+  const leaseResponse = await worker.fetch(verifyLease(), env, {} as ExecutionContext);
+  assert.equal(leaseResponse.status, 204);
+  await new Promise((resolve) => setTimeout(resolve, Math.max(0, staleDeadline - Date.now()) + 25));
+  const otherTabClaim = await acquireSessionExecutionLock(env, {
+    userId: billingUser,
+    sessionId: janusSession,
+    runId: "other-tab",
+    clientOpId: "other-tab"
+  });
+  assert.equal(otherTabClaim.ok, false);
+  const otherTabDelete = await tombstoneAndPurgeSession(env, billingUser, janusSession);
+  assert.equal(otherTabDelete.busy, true);
+  const rejectedRenewal = await worker.fetch(
+    new Request(verifyLease().url, {
+      method: "POST",
+      headers: janusHeaders,
+      body: JSON.stringify({ run_id: "other-tab" })
+    }),
+    env,
+    {} as ExecutionContext
+  );
+  assert.equal(rejectedRenewal.status, 409);
+  console.log("  [PASS] Slow Janus lease survives the prior deadline and blocks another tab");
+  const janusPng = process.env.NANOMESH_BROWSER_TEST_PNG
+    ? fs.readFileSync(process.env.NANOMESH_BROWSER_TEST_PNG)
+    : Buffer.from(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+        "base64"
+      );
+  const janusForm = new FormData();
+  janusForm.append(
+    "file",
+    new Blob([new Uint8Array(janusPng)], { type: "image/png" }),
+    "janus.png"
+  );
+  janusForm.append("modality", "image");
+  const janusUpload = await handleChatUpload(
+    new Request("https://nanomesh.local/api/upload/file", {
+      method: "POST",
+      body: janusForm,
+      headers: { Authorization: "Bearer " + janusToken }
+    }),
+    env
+  );
+  assert.equal(janusUpload.status, 200);
+  const { assetId: janusAssetId } = (await janusUpload.json()) as { assetId: string };
+  const janusCommit = await handleCommitSessionTurn(
+    new Request("https://nanomesh.local/api/session/" + janusSession + "/commit", {
+      method: "POST",
+      headers: janusHeaders,
+      body: JSON.stringify({
+        run_id: janus.run_id,
+        client_commit_token: janus.client_commit_token,
+        final_output: "生成图像",
+        output_asset_id: janusAssetId
+      })
+    }),
+    env,
+    janusSession
+  );
+  assert.equal(janusCommit.status, 200, await janusCommit.clone().text());
+  assert.equal(
+    db
+      .prepare("SELECT status FROM session_assets WHERE user_id=? AND asset_id=?")
+      .get(billingUser, janusAssetId)?.status,
+    "COMMITTED"
+  );
+  assert.equal((await worker.fetch(verifyLease(), env, {} as ExecutionContext)).status, 409);
+  assert.equal(balance(), creditsBeforeJanus, "Browser image generation must not debit credits");
+  console.log(
+    "  [PASS] Janus plan selects the browser model and commits a PNG without image input"
+  );
+  console.log("  ✓ NM-A05 durable reservation, supplement, duplicate and crash refund: PASSED");
   console.log("\n==================================================");
   console.log("   🎉 REAL SQLITE STATE CLOSURE SUITE PASSED!     ");
   console.log("==================================================");

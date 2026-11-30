@@ -25,6 +25,8 @@ import {
   UnifiedProtocolEnvelope
 } from "./types";
 
+export class TemplateMediaError extends Error {}
+
 export interface OrchestrationOptions {
   reRouteMode?: "normal" | "switch_template" | "switch_model";
   continuationMode?: boolean;
@@ -377,6 +379,9 @@ async function instantiateNodeWithCompetence(
       role,
       selected_model: primaryModel,
       standby_models: standbyModels,
+      ...(chosenModelId && chosenModelId !== primaryModel.model_id
+        ? { unavailable_chosen_model_id: chosenModelId }
+        : {}),
       score_details: {
         model: primaryModel,
         score: 1.0,
@@ -818,15 +823,17 @@ export async function runOrchestrationPipeline(
 
   const allTemplates: DAGTemplate[] = (rawTemplates.results || []).map((r) => {
     const roleSequence = safeJsonParse<string[]>(r.role_sequence, []);
+    const savedRoles = safeJsonParse<DAGRole[]>(r.roles, []);
     let resolvedRoles: DAGRole[] = [];
 
     if (roleSequence.length > 0 && roleMap.size > 0) {
       resolvedRoles = roleSequence
-        .map((roleId, idx) => {
+        .map((roleId, idx): DAGRole | null => {
           const baseRole = roleMap.get(roleId);
           if (!baseRole) return null;
           return {
             ...baseRole,
+            original_media: savedRoles.find((role) => role.role_id === roleId)?.original_media,
             in_degree: idx === 0 ? 0 : 1,
             out_degree: idx === roleSequence.length - 1 ? 0 : 1
           };
@@ -840,13 +847,9 @@ export async function runOrchestrationPipeline(
 
     return {
       template_id: r.template_id,
-      name_zh: r.template_id === "tpl-vision-ocr-summary" ? "视觉多模态全景分析" : r.name_zh,
-      name_en:
-        r.template_id === "tpl-vision-ocr-summary" ? "Multimodal Vision Analysis" : r.name_en,
-      desc_zh:
-        r.template_id === "tpl-vision-ocr-summary"
-          ? "两阶段图像综合分析：第一阶段进行高精度视觉主体理解、艺术排版与风格解析及OCR提取，第二阶段由语言模型进行结构化梳理与润色"
-          : r.desc_zh,
+      name_zh: r.name_zh,
+      name_en: r.name_en,
+      desc_zh: r.desc_zh,
       desc_en:
         r.template_id === "tpl-vision-ocr-summary"
           ? "Two-stage visual analysis pipeline: high-precision visual understanding, style/layout analysis, and OCR extraction followed by structured synthesis"
@@ -907,7 +910,41 @@ export async function runOrchestrationPipeline(
     !!options.disableBrowserInference
   );
 
-  const directSubsistenceTemplates = filterTemplatesBySubsistence(allTemplates, {
+  function mediaProblem(tpl: DAGTemplate): string | undefined {
+    const claimed = new Set<string>();
+    const produced = new Set<string>();
+    for (const [index, role] of tpl.roles.entries()) {
+      for (const modality of role.in_modalities) {
+        if (modality !== "image" && modality !== "audio") continue;
+        const count = rawSensoryAssets.filter((a) => a.modality === modality).length;
+        const description = modality === "image" ? "原图" : "原音频";
+        if (role.original_media === modality && count !== 1) {
+          return (
+            tpl.name_zh + " 第 " + (index + 1) + " 步 " + role.name_zh + " 需要唯一的" + description
+          );
+        }
+        if (
+          !produced.has(modality) &&
+          count === 1 &&
+          claimed.has(modality) &&
+          role.original_media !== modality
+        ) {
+          return tpl.name_zh + " 第 " + (index + 1) + " 步 " + role.name_zh + " 缺少" + description;
+        }
+        claimed.add(modality);
+      }
+      for (const output of role.out_modalities) produced.add(output);
+    }
+  }
+  const eligibleTemplates = options.continuationMode
+    ? allTemplates
+    : allTemplates.filter((t) => {
+        const problem = mediaProblem(t);
+        if (problem && options.chosenTemplateId === t.template_id && isReRoute)
+          throw new TemplateMediaError(problem);
+        return !problem;
+      });
+  const directSubsistenceTemplates = filterTemplatesBySubsistence(eligibleTemplates, {
     mediaModalities,
     hasUserText
   });
@@ -936,10 +973,13 @@ export async function runOrchestrationPipeline(
   // Path A: Compositional Two-Phase Subgraph Synthesis (Map-Reduce for Arbitrary Multimodal Inputs)
   // ----------------------------------------------------
   if (needsCompositionalDag) {
-    const textSynthesisPool = filterTemplatesBySubsistence(allTemplates, {
-      mediaModalities: [],
-      hasUserText: true
-    });
+    const textSynthesisPool = filterTemplatesBySubsistence(
+      eligibleTemplates.filter((t) => !t.roles.some((r) => r.original_media)),
+      {
+        mediaModalities: [],
+        hasUserText: true
+      }
+    );
     if (textSynthesisPool.length === 0) {
       throw new Error(`当前没有适合处理综合推理与生成的可用文本/创作尾模板。`);
     }
@@ -974,10 +1014,6 @@ export async function runOrchestrationPipeline(
 
     // Phase I: Evidence Preparation Group (1 sensory asset = 1 small-model subgraph node, or L1 cache hit)
     // Keep compositional evidence preparation on server/edge targets so a multi-branch prep step never fragments across browser WebGPU handovers.
-    const cloudEdgePrepModels = candidateModels.filter((m) => m.inference_target !== "browser");
-    const prepCandidateModels =
-      cloudEdgePrepModels.length > 0 ? cloudEdgePrepModels : candidateModels;
-
     const sensoryPrepAssets = [...rawSensoryAssets, ...cachedSensoryAssets];
     for (let i = 0; i < sensoryPrepAssets.length; i++) {
       const asset = sensoryPrepAssets[i];
@@ -990,7 +1026,7 @@ export async function runOrchestrationPipeline(
 
       const prepNode = await instantiateNodeWithCompetence(
         role,
-        prepCandidateModels,
+        candidateModels,
         env,
         promptEmbedding,
         pureDirective,
@@ -1004,7 +1040,6 @@ export async function runOrchestrationPipeline(
         {
           perceptual_cache_hit: isL1Cached,
           cached_output: isL1Cached ? asset.cached_perceptual_text : undefined,
-          task_scope: "objective_full",
           parallel_group:
             !isL1Cached && rawSensoryAssets.length > 1 ? "prep_parallel_batch" : undefined
         }
@@ -1208,7 +1243,8 @@ export async function runOrchestrationPipeline(
       downgradeEvents,
       role.role_id,
       stageGroup,
-      [depId]
+      [depId],
+      role.original_media ? rawSensoryAssets.filter((a) => a.modality === role.original_media) : []
     );
     instantiatedNodes.push(node);
   }

@@ -158,6 +158,7 @@ export function sliceEnvelopeForNode(
   ) {
     for (let i = previousBundle.generated_media.length - 1; i >= 0; i--) {
       const media = previousBundle.generated_media[i];
+      if (node.role.original_media === media.modality) continue;
       if (requiredInModalities.has(media.modality) && modelInModalities.has(media.modality)) {
         claimedAssets.push({
           asset_id: media.asset_id,
@@ -191,8 +192,10 @@ export function sliceEnvelopeForNode(
         claimedAssets.push({ ...preBound, consumed: true });
       }
     }
-  } else {
+  }
+  if (!node.claimed_assets?.length || node.role.original_media) {
     for (const asset of envelope.assets_manifest) {
+      if (asset.modality === node.role.original_media) continue;
       if (asset.consumed) continue;
 
       const isSensoryModality = asset.modality === "image" || asset.modality === "audio";

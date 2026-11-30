@@ -185,10 +185,14 @@ export async function handleAdminLogout(request: Request, env: Env): Promise<Res
       typeof adminSession.exp === "number"
         ? adminSession.exp
         : Math.floor(Date.now() / 1000) + 2 * 3600;
-    await env.DB.prepare("INSERT OR IGNORE INTO system_counters (key, value) VALUES (?, ?)")
-      .bind(`admin_revoked_${adminSession.jti}`, expEpoch)
-      .run()
-      .catch((err) => console.warn("[Admin] Failed to revoke admin session jti:", err));
+    try {
+      await env.DB.prepare("INSERT OR IGNORE INTO system_counters (key, value) VALUES (?, ?)")
+        .bind(`admin_revoked_${adminSession.jti}`, expEpoch)
+        .run();
+    } catch (err) {
+      console.warn("[Admin] Failed to revoke admin session jti:", err);
+      return Response.json({ error: "Failed to revoke admin session" }, { status: 503 });
+    }
   }
   const headers = new Headers();
   headers.set("Set-Cookie", "admin_session=; HttpOnly; Path=/; Max-Age=0; SameSite=Lax; Secure");
@@ -199,6 +203,315 @@ export async function handleAdminLogout(request: Request, env: Env): Promise<Res
 // =========================================================================
 // Compute Topology & Node Registry (Light / Medium / Heavy)
 // =========================================================================
+
+const RETIRED_MODEL_ENDPOINTS = new Set<string>([
+  "@cf/meta/llama-3.1-8b-instruct-fp8",
+  "@cf/qwen/qwq-32b",
+  "@cf/meta/llama-3.2-3b-instruct",
+  "@cf/llava-hf/llava-1.5-7b-hf"
+]);
+
+const VALID_MODALITIES = new Set<string>(["text", "image", "audio"]);
+const EXAMPLE_PLACEHOLDER_ENDPOINTS = new Set<string>([
+  "https://vps.example.com/v1/chat/completions",
+  "https://vps.example.com/v1"
+]);
+
+function isRetiredEndpoint(endpoint: string): boolean {
+  return RETIRED_MODEL_ENDPOINTS.has(String(endpoint || "").trim());
+}
+
+function parseModalityInput(raw: any): string[] | undefined {
+  if (raw === undefined) return undefined;
+  let items: string[] = [];
+  if (Array.isArray(raw)) {
+    items = raw.map((s) =>
+      String(s || "")
+        .trim()
+        .toLowerCase()
+    );
+  } else if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (trimmed.startsWith("[")) {
+      const parsed = safeJsonParse<any[]>(trimmed, []);
+      items = Array.isArray(parsed)
+        ? parsed.map((s) =>
+            String(s || "")
+              .trim()
+              .toLowerCase()
+          )
+        : [];
+    } else {
+      items = trimmed.split(",").map((s) => s.trim().toLowerCase());
+    }
+  }
+  const unique: string[] = [];
+  for (const item of items) {
+    if (VALID_MODALITIES.has(item) && !unique.includes(item)) {
+      unique.push(item);
+    }
+  }
+  return unique;
+}
+
+function resolveModalitiesForCreate(
+  body: any
+):
+  | { ok: true; modalities: string[]; inModalities: string[]; outModalities: string[] }
+  | { ok: false; error: string } {
+  const parsedUnion = parseModalityInput(body.modalities);
+  const parsedIn = parseModalityInput(body.in_modalities);
+  const parsedOut = parseModalityInput(body.out_modalities);
+  const fallback = parsedUnion ?? ["text"];
+
+  if (parsedUnion !== undefined && parsedUnion.length === 0) {
+    return { ok: false, error: "节点支持模态不能为空，至少需包含 text、image 或 audio" };
+  }
+  if (parsedIn !== undefined && parsedIn.length === 0) {
+    return { ok: false, error: "输入模态 (in_modalities) 不能为空" };
+  }
+  if (parsedOut !== undefined && parsedOut.length === 0) {
+    return { ok: false, error: "输出模态 (out_modalities) 不能为空" };
+  }
+
+  const inModalities = parsedIn ?? fallback;
+  const outModalities = parsedOut ?? fallback;
+  const modalities = Array.from(new Set([...inModalities, ...outModalities]));
+  return { ok: true, modalities, inModalities, outModalities };
+}
+
+function resolveModalitiesForUpdate(
+  body: any,
+  existing: any
+):
+  | { ok: true; modalities: string[]; inModalities: string[]; outModalities: string[] }
+  | { ok: false; error: string } {
+  const existingUnion = parseModalityInput(existing.modalities) || ["text"];
+  const existingIn = parseModalityInput(existing.in_modalities) || existingUnion;
+  const existingOut = parseModalityInput(existing.out_modalities) || existingUnion;
+
+  const parsedUnion = parseModalityInput(body.modalities);
+  const parsedIn = parseModalityInput(body.in_modalities);
+  const parsedOut = parseModalityInput(body.out_modalities);
+
+  if (parsedUnion !== undefined && parsedUnion.length === 0) {
+    return { ok: false, error: "节点支持模态不能为空，至少需包含 text、image 或 audio" };
+  }
+  if (parsedIn !== undefined && parsedIn.length === 0) {
+    return { ok: false, error: "输入模态 (in_modalities) 不能为空" };
+  }
+  if (parsedOut !== undefined && parsedOut.length === 0) {
+    return { ok: false, error: "输出模态 (out_modalities) 不能为空" };
+  }
+
+  const inModalities =
+    parsedIn !== undefined
+      ? parsedIn
+      : parsedUnion !== undefined && body.out_modalities === undefined
+        ? parsedUnion
+        : existingIn;
+  const outModalities =
+    parsedOut !== undefined
+      ? parsedOut
+      : parsedUnion !== undefined && body.in_modalities === undefined
+        ? parsedUnion
+        : existingOut;
+  const modalities = Array.from(new Set([...inModalities, ...outModalities]));
+
+  return { ok: true, modalities, inModalities, outModalities };
+}
+
+function validateNodeEndpoint(
+  endpoint: string,
+  inferenceTarget: string,
+  apiFormat: string,
+  authMode: string,
+  env: Env,
+  requireLiveEndpoint: boolean,
+  enforceRetiredCheck: boolean = requireLiveEndpoint
+): string | null {
+  if (inferenceTarget === "browser") {
+    if (!/^[\w][\w.-]*\/[\w][\w.-]*$/.test(endpoint) || /\.onnx$/i.test(endpoint)) {
+      return "浏览器算力节点需要 Hugging Face 模型仓库 ID，例如 onnx-community/SmolLM2-135M-Instruct-ONNX-GQA";
+    }
+    if (authMode !== "none" || apiFormat !== "workers_ai") {
+      return "浏览器算力节点使用本地加载器，不能配置外部 API 协议或鉴权";
+    }
+    return null;
+  }
+  if (endpoint.startsWith("http://") || endpoint.startsWith("https://")) {
+    if (EXAMPLE_PLACEHOLDER_ENDPOINTS.has(endpoint.toLowerCase())) {
+      return "请将示例 VPS 地址替换为真实的算力服务地址";
+    }
+    if (!isSafeExternalUrl(endpoint, env.ENVIRONMENT === "production")) {
+      return "非法算力终端地址：生产环境强制要求 HTTPS，禁止绑定本地回环、内网私有地址（RFC1918）或受保护的网络接口";
+    }
+  } else if (!endpoint.startsWith("@cf/")) {
+    return requireLiveEndpoint
+      ? "无法启用节点：必须具备合法的 HTTP(S) 地址或 Workers AI 标识符（如 @cf/...）"
+      : "未知节点协议：必须为合法 HTTP(S) 地址或 Workers AI 标识符（如 @cf/...）";
+  } else if (apiFormat !== "workers_ai" || authMode !== "none") {
+    return "Workers AI 端点由 Worker 绑定调用，请选择 Workers AI 协议和无外部鉴权";
+  }
+
+  if (requireLiveEndpoint) {
+    if (!endpoint || endpoint === "/api/infer") {
+      return "无法启用节点：端点无效或为已废弃的占位符 (/api/infer)";
+    }
+    if (enforceRetiredCheck && isRetiredEndpoint(endpoint)) {
+      return `无法启用节点：端点 [${endpoint}] 已由供应商退役下线，请先在编辑中更换为可用端点后再启用`;
+    }
+  }
+
+  return null;
+}
+
+function validateNodeActivationCredentials(params: {
+  status: string;
+  authMode: string;
+  authSecret: string | null;
+  env: Env;
+}): string | null {
+  if (params.status !== "active") return null;
+  if (params.authMode === "bearer_static" && !params.authSecret) {
+    return "无法启用节点：静态 API Key (bearer_static) 模式必须配置有效的 auth_secret，或先保存为已下线 (disabled) 状态";
+  }
+  if (params.authMode === "jwt_ephemeral" && !params.authSecret && !params.env.HEAVY_JWT_SECRET) {
+    return "无法启用节点：短效 JWT (jwt_ephemeral) 模式需要配置节点密钥 auth_secret 或系统环境变量 HEAVY_JWT_SECRET，请补全密钥或先保存为已下线 (disabled) 状态";
+  }
+  return null;
+}
+
+function hydrateModelMetadata(r: any): ModelMetadata {
+  const modalities = safeJsonParse<string[]>(r.modalities, ["text"]);
+  const inModalities = r.in_modalities
+    ? safeJsonParse<string[]>(r.in_modalities, modalities)
+    : undefined;
+  const outModalities = r.out_modalities
+    ? safeJsonParse<string[]>(r.out_modalities, modalities)
+    : undefined;
+  return {
+    model_id: r.model_id,
+    display_name: r.display_name,
+    provider: r.provider,
+    endpoint: r.endpoint,
+    modalities,
+    in_modalities: inModalities,
+    out_modalities: outModalities,
+    tags: safeJsonParse<string[]>(r.tags, []),
+    context_window: r.context_window || 4096,
+    max_concurrency: r.max_concurrency || 10,
+    active_connections: r.active_connections || 0,
+    precision: r.precision || 0.8,
+    user_rating: r.user_rating || 5.0,
+    usage_count: r.usage_count || 0,
+    cost_per_1k_tokens:
+      r.cost_per_1k_tokens !== undefined && r.cost_per_1k_tokens !== null
+        ? Number(r.cost_per_1k_tokens)
+        : 1.0,
+    cost_per_invocation:
+      r.cost_per_invocation !== undefined && r.cost_per_invocation !== null
+        ? Number(r.cost_per_invocation)
+        : 0.0,
+    status: r.status,
+    is_generalist: r.is_generalist || 0,
+    prior_score: r.prior_score || 0.0,
+    scenario_anchors: safeJsonParse<string[]>(r.scenario_anchors, []),
+    inference_target: r.inference_target || "edge",
+    auth_mode: r.auth_mode || "none",
+    api_format: r.api_format || "workers_ai"
+  };
+}
+
+async function loadActiveModelsForAdmin(
+  env: Env,
+  excludeModelId?: string
+): Promise<ModelMetadata[]> {
+  const modelsRes = await env.DB.prepare("SELECT * FROM models WHERE status = 'active'").all<any>();
+  return (modelsRes.results || [])
+    .filter((r) => r.status === "active" && (!excludeModelId || r.model_id !== excludeModelId))
+    .map(hydrateModelMetadata);
+}
+
+interface ImpactedTemplateSummary {
+  template_id: string;
+  name_zh: string;
+  name_en: string;
+  orphaned_roles: Array<{ role_id: string; name_zh: string }>;
+}
+
+function roleHasCompetentCandidate(role: DAGRole, models: ModelMetadata[]): boolean {
+  if (models.length === 0) return false;
+  try {
+    const res = resolveRoleCompetence(role, models);
+    return res.selectedModels.length > 0;
+  } catch {
+    return false;
+  }
+}
+
+async function findImpactedActiveTemplates(
+  env: Env,
+  targetModelId: string,
+  nextNodeMetadata: ModelMetadata | null = null
+): Promise<ImpactedTemplateSummary[]> {
+  const [beforeModels, rolesRes, templatesRes] = await Promise.all([
+    loadActiveModelsForAdmin(env),
+    env.DB.prepare("SELECT * FROM dag_roles").all<any>(),
+    env.DB.prepare("SELECT * FROM dag_templates").all<any>()
+  ]);
+
+  const afterModels = beforeModels.filter((m) => m.model_id !== targetModelId);
+  if (nextNodeMetadata && nextNodeMetadata.status === "active") {
+    afterModels.push(nextNodeMetadata);
+  }
+
+  const rolesMap = new Map<string, DAGRole>();
+  for (const r of rolesRes.results || []) {
+    rolesMap.set(r.role_id, {
+      role_id: r.role_id,
+      name_zh: r.name_zh,
+      name_en: r.name_en,
+      in_modalities: safeJsonParse<string[]>(r.in_modalities, ["text"]),
+      out_modalities: safeJsonParse<string[]>(r.out_modalities, ["text"]),
+      in_degree: 0,
+      out_degree: 0,
+      requisition_tags: safeJsonParse<string[]>(r.requisition_tags, ["#general"]),
+      compensation_prompts: safeJsonParse<Record<string, string>>(r.compensation_prompts, {})
+    });
+  }
+
+  const impacted: ImpactedTemplateSummary[] = [];
+  for (const tpl of templatesRes.results || []) {
+    const tplStatus =
+      tpl.status === "disabled" || tpl.status === "inactive" ? tpl.status : "active";
+    if (tplStatus !== "active") continue;
+    const roleSequence = safeJsonParse<string[]>(tpl.role_sequence, []);
+    const newlyOrphanedRoles: Array<{ role_id: string; name_zh: string }> = [];
+
+    for (const rid of roleSequence) {
+      const role = rolesMap.get(rid);
+      if (!role) continue;
+      // Only attribute templates that had a valid candidate before this mutation and lose all candidates after it
+      const hadBefore = roleHasCompetentCandidate(role, beforeModels);
+      const hasAfter = roleHasCompetentCandidate(role, afterModels);
+      if (hadBefore && !hasAfter) {
+        newlyOrphanedRoles.push({ role_id: rid, name_zh: role.name_zh || rid });
+      }
+    }
+
+    if (newlyOrphanedRoles.length > 0) {
+      impacted.push({
+        template_id: tpl.template_id,
+        name_zh: tpl.name_zh || tpl.name || tpl.template_id,
+        name_en: tpl.name_en || tpl.name || tpl.template_id,
+        orphaned_roles: newlyOrphanedRoles
+      });
+    }
+  }
+
+  return impacted;
+}
 
 export async function handleAdminListNodes(request: Request, env: Env): Promise<Response> {
   const session = await getAdminSession(request, env);
@@ -212,7 +525,7 @@ export async function handleAdminListNodes(request: Request, env: Env): Promise<
   if (filter === "active") {
     whereClause = "WHERE status = 'active'";
   } else if (filter === "disabled") {
-    whereClause = "WHERE status = 'disabled'";
+    whereClause = "WHERE status IN ('disabled', 'inactive')";
   } else if (filter === "browser") {
     whereClause = "WHERE inference_target = 'browser'";
   } else if (filter === "edge") {
@@ -226,33 +539,43 @@ export async function handleAdminListNodes(request: Request, env: Env): Promise<
     .bind(...params)
     .all<any>();
 
-  const nodes = (rows.results || []).map((r) => ({
-    model_id: r.model_id,
-    display_name: r.display_name,
-    provider: r.provider,
-    endpoint: r.endpoint,
-    modalities: safeJsonParse<string[]>(r.modalities, ["text"]),
-    in_modalities: safeJsonParse<string[]>(r.in_modalities || r.modalities, ["text"]),
-    out_modalities: safeJsonParse<string[]>(r.out_modalities, ["text"]),
-    tags: safeJsonParse<string[]>(r.tags, []),
-    context_window: r.context_window ?? 4096,
-    max_concurrency: r.max_concurrency ?? 10,
-    active_connections: r.active_connections ?? 0,
-    precision: r.precision ?? 0.8,
-    user_rating: r.user_rating ?? 5.0,
-    usage_count: r.usage_count ?? 0,
-    cost_per_1k_tokens: r.cost_per_1k_tokens ?? 1.0,
-    cost_per_invocation: r.cost_per_invocation ?? 0.0,
-    status: r.status,
-    inference_target: r.inference_target || "edge",
-    auth_mode: r.auth_mode || "none",
-    // Mask secret credentials before response serialization
-    auth_secret: r.auth_secret ? "••••••••" : "",
-    has_secret: !!r.auth_secret,
-    api_format: r.api_format || "workers_ai",
-    created_at: r.created_at,
-    updated_at: r.updated_at
-  }));
+  const nodes = (rows.results || []).map((r) => {
+    const modalities = safeJsonParse<string[]>(r.modalities, ["text"]);
+    const inModalities = r.in_modalities
+      ? safeJsonParse<string[]>(r.in_modalities, modalities)
+      : modalities;
+    const outModalities = r.out_modalities
+      ? safeJsonParse<string[]>(r.out_modalities, modalities)
+      : modalities;
+    return {
+      model_id: r.model_id,
+      display_name: r.display_name,
+      provider: r.provider,
+      endpoint: r.endpoint,
+      modalities: Array.from(new Set([...inModalities, ...outModalities])),
+      in_modalities: inModalities,
+      out_modalities: outModalities,
+      tags: safeJsonParse<string[]>(r.tags, []),
+      context_window: r.context_window ?? 4096,
+      max_concurrency: r.max_concurrency ?? 10,
+      active_connections: r.active_connections ?? 0,
+      precision: r.precision ?? 0.8,
+      user_rating: r.user_rating ?? 5.0,
+      usage_count: r.usage_count ?? 0,
+      cost_per_1k_tokens: r.cost_per_1k_tokens ?? 1.0,
+      cost_per_invocation: r.cost_per_invocation ?? 0.0,
+      status: r.status,
+      is_retired: isRetiredEndpoint(r.endpoint),
+      inference_target: r.inference_target || "edge",
+      auth_mode: r.auth_mode || "none",
+      // Mask secret credentials before response serialization
+      auth_secret: r.auth_secret ? "••••••••" : "",
+      has_secret: !!r.auth_secret,
+      api_format: r.api_format || "workers_ai",
+      created_at: r.created_at,
+      updated_at: r.updated_at
+    };
+  });
 
   return Response.json({ success: true, nodes });
 }
@@ -283,49 +606,59 @@ export async function handleAdminCreateNode(request: Request, env: Env): Promise
     );
   }
 
-  if (endpoint.startsWith("http://") || endpoint.startsWith("https://")) {
-    if (!isSafeExternalUrl(endpoint, env.ENVIRONMENT === "production")) {
-      return Response.json(
-        {
-          error:
-            "非法算力终端地址：生产环境强制要求 HTTPS，禁止绑定本地回环、内网私有地址（RFC1918）或受保护的网络接口"
-        },
-        { status: 400 }
-      );
-    }
-  } else if (!endpoint.startsWith("@cf/") && body.inference_target !== "browser") {
+  const existingNode = await env.DB.prepare("SELECT model_id FROM models WHERE model_id = ?")
+    .bind(modelId)
+    .first<{ model_id: string }>();
+  if (existingNode) {
     return Response.json(
       {
-        error: "未知节点协议：必须为合法 HTTP(S) 地址或 Workers AI 标识符（如 @cf/...）"
+        error: `节点 ID「${modelId}」已存在，新增操作不允许覆盖现有节点，请更换唯一 ID 或使用「编辑」修改原节点`
       },
-      { status: 400 }
+      { status: 409 }
     );
   }
 
-  const modalities = Array.isArray(body.modalities)
-    ? body.modalities
-    : typeof body.modalities === "string"
-      ? body.modalities
-          .split(",")
-          .map((s: string) => s.trim())
-          .filter(Boolean)
-      : ["text"];
-  const inModalities = Array.isArray(body.in_modalities)
-    ? body.in_modalities
-    : typeof body.in_modalities === "string"
-      ? body.in_modalities
-          .split(",")
-          .map((s: string) => s.trim())
-          .filter(Boolean)
-      : modalities;
-  const outModalities = Array.isArray(body.out_modalities)
-    ? body.out_modalities
-    : typeof body.out_modalities === "string"
-      ? body.out_modalities
-          .split(",")
-          .map((s: string) => s.trim())
-          .filter(Boolean)
-      : modalities;
+  const inferenceTarget = ["browser", "edge", "cloud", "heavy"].includes(body.inference_target)
+    ? body.inference_target
+    : "edge";
+  const status = body.status === "disabled" ? "disabled" : "active";
+  const authMode = ["none", "bearer_static", "jwt_ephemeral"].includes(body.auth_mode)
+    ? body.auth_mode
+    : "none";
+  const apiFormat = ["workers_ai", "openai_compat", "google_ai"].includes(body.api_format)
+    ? body.api_format
+    : "workers_ai";
+  const authSecret =
+    typeof body.auth_secret === "string" &&
+    body.auth_secret !== "••••••••" &&
+    body.auth_secret !== "******" &&
+    body.auth_secret.trim().length > 0
+      ? body.auth_secret.trim()
+      : null;
+
+  const endpointErr = validateNodeEndpoint(
+    endpoint,
+    inferenceTarget,
+    apiFormat,
+    authMode,
+    env,
+    status === "active"
+  );
+  if (endpointErr) {
+    return Response.json({ error: endpointErr }, { status: 400 });
+  }
+
+  const credErr = validateNodeActivationCredentials({ status, authMode, authSecret, env });
+  if (credErr) {
+    return Response.json({ error: credErr }, { status: 400 });
+  }
+
+  const modResult = resolveModalitiesForCreate(body);
+  if (!modResult.ok) {
+    return Response.json({ error: modResult.error }, { status: 400 });
+  }
+  const { modalities, inModalities, outModalities } = modResult;
+
   const rawCostPerInvocation = Number(body.cost_per_invocation);
   const costPerInvocation = Number.isFinite(rawCostPerInvocation)
     ? Math.max(0, rawCostPerInvocation)
@@ -350,20 +683,6 @@ export async function handleAdminCreateNode(request: Request, env: Env): Promise
   const cost = Number.isFinite(Number(body.cost_per_1k_tokens))
     ? Math.max(0, Number(body.cost_per_1k_tokens))
     : 0.0;
-  const status = body.status === "disabled" ? "disabled" : "active";
-  const authMode = ["none", "bearer_static", "jwt_ephemeral"].includes(body.auth_mode)
-    ? body.auth_mode
-    : "none";
-  const apiFormat = ["workers_ai", "openai_compat", "google_ai"].includes(body.api_format)
-    ? body.api_format
-    : "workers_ai";
-  const inferenceTarget = ["browser", "edge", "cloud", "heavy"].includes(body.inference_target)
-    ? body.inference_target
-    : "edge";
-  const authSecret =
-    body.auth_secret && body.auth_secret !== "••••••••" && body.auth_secret !== "******"
-      ? body.auth_secret.trim()
-      : null;
 
   await env.DB.prepare(
     `
@@ -374,25 +693,6 @@ export async function handleAdminCreateNode(request: Request, env: Env): Promise
       status, auth_mode, auth_secret, api_format, inference_target,
       created_at, updated_at
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))
-    ON CONFLICT(model_id) DO UPDATE SET
-      display_name = excluded.display_name,
-      provider = excluded.provider,
-      endpoint = excluded.endpoint,
-      modalities = excluded.modalities,
-      tags = excluded.tags,
-      in_modalities = excluded.in_modalities,
-      out_modalities = excluded.out_modalities,
-      cost_per_invocation = excluded.cost_per_invocation,
-      context_window = excluded.context_window,
-      max_concurrency = excluded.max_concurrency,
-      precision = excluded.precision,
-      cost_per_1k_tokens = excluded.cost_per_1k_tokens,
-      status = excluded.status,
-      auth_mode = excluded.auth_mode,
-      auth_secret = COALESCE(excluded.auth_secret, models.auth_secret),
-      api_format = excluded.api_format,
-      inference_target = excluded.inference_target,
-      updated_at = datetime('now')
   `
   )
     .bind(
@@ -417,7 +717,7 @@ export async function handleAdminCreateNode(request: Request, env: Env): Promise
     )
     .run();
 
-  return Response.json({ success: true, model_id: modelId });
+  return Response.json({ success: true, model_id: modelId, status });
 }
 
 export async function handleAdminUpdateNode(
@@ -441,49 +741,80 @@ export async function handleAdminUpdateNode(
     typeof body.display_name === "string" ? body.display_name.trim() : existing.display_name;
   const provider = typeof body.provider === "string" ? body.provider.trim() : existing.provider;
   const endpoint = typeof body.endpoint === "string" ? body.endpoint.trim() : existing.endpoint;
+  const inferenceTarget =
+    body.inference_target !== undefined
+      ? ["browser", "edge", "cloud", "heavy"].includes(body.inference_target)
+        ? body.inference_target
+        : existing.inference_target
+      : existing.inference_target;
+  const status =
+    body.status !== undefined
+      ? body.status === "disabled" || body.status === "offline"
+        ? "disabled"
+        : "active"
+      : existing.status;
+  const authMode =
+    body.auth_mode !== undefined
+      ? ["none", "bearer_static", "jwt_ephemeral"].includes(body.auth_mode)
+        ? body.auth_mode
+        : existing.auth_mode
+      : existing.auth_mode;
+  const apiFormat =
+    body.api_format !== undefined
+      ? ["workers_ai", "openai_compat", "google_ai"].includes(body.api_format)
+        ? body.api_format
+        : existing.api_format
+      : existing.api_format;
 
-  if (body.endpoint !== undefined) {
-    if (endpoint.startsWith("http://") || endpoint.startsWith("https://")) {
-      if (!isSafeExternalUrl(endpoint, env.ENVIRONMENT === "production")) {
-        return Response.json(
-          {
-            error:
-              "非法算力终端地址：生产环境强制要求 HTTPS，禁止绑定本地回环、内网私有地址（RFC1918）或受保护的网络接口"
-          },
-          { status: 400 }
-        );
-      }
-    } else if (!endpoint.startsWith("@cf/") && existing.inference_target !== "browser") {
-      return Response.json(
-        {
-          error: "未知节点协议：必须为合法 HTTP(S) 地址或 Workers AI 标识符（如 @cf/...）"
-        },
-        { status: 400 }
-      );
+  let authSecret: string | null = existing.auth_secret ?? null;
+  if (body.clear_auth_secret === true || body.auth_secret === null) {
+    authSecret = null;
+  } else if (
+    typeof body.auth_secret === "string" &&
+    body.auth_secret !== "••••••••" &&
+    body.auth_secret !== "******"
+  ) {
+    const trimmed = body.auth_secret.trim();
+    if (trimmed.length > 0) {
+      authSecret = trimmed;
     }
   }
-  const modalities =
-    body.modalities !== undefined
-      ? Array.isArray(body.modalities)
-        ? JSON.stringify(body.modalities)
-        : body.modalities
-      : existing.modalities;
-  const inModalities =
-    body.in_modalities !== undefined
-      ? Array.isArray(body.in_modalities)
-        ? JSON.stringify(body.in_modalities)
-        : typeof body.in_modalities === "string"
-          ? body.in_modalities
-          : existing.in_modalities
-      : existing.in_modalities;
-  const outModalities =
-    body.out_modalities !== undefined
-      ? Array.isArray(body.out_modalities)
-        ? JSON.stringify(body.out_modalities)
-        : typeof body.out_modalities === "string"
-          ? body.out_modalities
-          : existing.out_modalities
-      : existing.out_modalities;
+
+  const executionConfigChanged =
+    endpoint !== existing.endpoint ||
+    inferenceTarget !== existing.inference_target ||
+    apiFormat !== existing.api_format ||
+    authMode !== existing.auth_mode;
+  if (executionConfigChanged || (status === "active" && existing.status !== "active")) {
+    const enforceRetiredCheck =
+      status === "active" && (existing.status !== "active" || body.endpoint !== undefined);
+    const endpointErr = validateNodeEndpoint(
+      endpoint,
+      inferenceTarget,
+      apiFormat || "workers_ai",
+      authMode || "none",
+      env,
+      status === "active",
+      enforceRetiredCheck
+    );
+    if (endpointErr) {
+      return Response.json({ error: endpointErr }, { status: 400 });
+    }
+  }
+
+  const credErr = validateNodeActivationCredentials({ status, authMode, authSecret, env });
+  if (credErr) {
+    return Response.json({ error: credErr }, { status: 400 });
+  }
+
+  const modResult = resolveModalitiesForUpdate(body, existing);
+  if (!modResult.ok) {
+    return Response.json({ error: modResult.error }, { status: 400 });
+  }
+  const modalities = JSON.stringify(modResult.modalities);
+  const inModalities = JSON.stringify(modResult.inModalities);
+  const outModalities = JSON.stringify(modResult.outModalities);
+
   const rawCostPerInvocation =
     body.cost_per_invocation !== undefined ? Number(body.cost_per_invocation) : NaN;
   const costPerInvocation = Number.isFinite(rawCostPerInvocation)
@@ -493,7 +824,14 @@ export async function handleAdminUpdateNode(
     body.tags !== undefined
       ? Array.isArray(body.tags)
         ? JSON.stringify(body.tags)
-        : body.tags
+        : typeof body.tags === "string" && !body.tags.trim().startsWith("[")
+          ? JSON.stringify(
+              body.tags
+                .split(",")
+                .map((s: string) => s.trim())
+                .filter(Boolean)
+            )
+          : body.tags
       : existing.tags;
   const contextWindow =
     body.context_window !== undefined &&
@@ -515,66 +853,46 @@ export async function handleAdminUpdateNode(
     body.cost_per_1k_tokens !== undefined && Number.isFinite(Number(body.cost_per_1k_tokens))
       ? Math.max(0, Number(body.cost_per_1k_tokens))
       : existing.cost_per_1k_tokens;
-  const status =
-    body.status !== undefined
-      ? body.status === "disabled" || body.status === "offline"
-        ? "disabled"
-        : "active"
-      : existing.status;
-  const authMode =
-    body.auth_mode !== undefined
-      ? ["none", "bearer_static", "jwt_ephemeral"].includes(body.auth_mode)
-        ? body.auth_mode
-        : existing.auth_mode
-      : existing.auth_mode;
-  const apiFormat =
-    body.api_format !== undefined
-      ? ["workers_ai", "openai_compat", "google_ai"].includes(body.api_format)
-        ? body.api_format
-        : existing.api_format
-      : existing.api_format;
-  const inferenceTarget =
-    body.inference_target !== undefined
-      ? ["browser", "edge", "cloud", "heavy"].includes(body.inference_target)
-        ? body.inference_target
-        : existing.inference_target
-      : existing.inference_target;
 
-  // Validate compute node endpoint accessibility and SSRF safety before activation
-  if (status === "active") {
-    if (!endpoint || endpoint === "/api/infer") {
+  let affectedTemplates: ImpactedTemplateSummary[] = [];
+  if (existing.status === "active") {
+    const nextModelMetadata =
+      status === "active"
+        ? hydrateModelMetadata({
+            ...existing,
+            display_name: displayName,
+            provider,
+            endpoint,
+            modalities,
+            tags,
+            in_modalities: inModalities,
+            out_modalities: outModalities,
+            cost_per_invocation: costPerInvocation,
+            context_window: contextWindow,
+            max_concurrency: maxConcurrency,
+            precision,
+            cost_per_1k_tokens: cost,
+            status,
+            auth_mode: authMode,
+            api_format: apiFormat,
+            inference_target: inferenceTarget
+          })
+        : null;
+    affectedTemplates = await findImpactedActiveTemplates(env, nodeId, nextModelMetadata);
+    if (affectedTemplates.length > 0 && body.cascade_disable_templates !== true) {
+      const names = affectedTemplates.map((t) => `${t.name_zh}(${t.template_id})`).join("、");
       return Response.json(
         {
-          error: "无法启用节点：端点无效或为已废弃的占位符 (/api/infer)"
+          error: `变更或下线节点「${nodeId}」将导致以下已启用工作流模板失去唯一胜任节点而无法执行：${names}。请先配置替代节点，或确认同时停用受影响模板`,
+          code: "DEPENDENT_TEMPLATES_AFFECTED",
+          affected_templates: affectedTemplates
         },
-        { status: 400 }
-      );
-    }
-    if (
-      !endpoint.startsWith("https://") &&
-      !endpoint.startsWith("http://") &&
-      !endpoint.startsWith("@cf/") &&
-      inferenceTarget !== "browser"
-    ) {
-      return Response.json(
-        {
-          error: "无法启用节点：必须具备合法的 HTTP(S) 地址或 Workers AI 标识符（如 @cf/...）"
-        },
-        { status: 400 }
+        { status: 409 }
       );
     }
   }
 
-  let authSecret = existing.auth_secret;
-  if (
-    body.auth_secret !== undefined &&
-    body.auth_secret !== "••••••••" &&
-    body.auth_secret !== "******"
-  ) {
-    authSecret = body.auth_secret ? body.auth_secret.trim() : null;
-  }
-
-  await env.DB.prepare(
+  const updateModelStmt = env.DB.prepare(
     `
     UPDATE models SET
       display_name = ?,
@@ -597,30 +915,44 @@ export async function handleAdminUpdateNode(
       updated_at = datetime('now')
     WHERE model_id = ?
   `
-  )
-    .bind(
-      displayName,
-      provider,
-      endpoint,
-      modalities,
-      tags,
-      inModalities,
-      outModalities,
-      costPerInvocation,
-      contextWindow,
-      maxConcurrency,
-      precision,
-      cost,
-      status,
-      authMode,
-      authSecret,
-      apiFormat,
-      inferenceTarget,
-      nodeId
-    )
-    .run();
+  ).bind(
+    displayName,
+    provider,
+    endpoint,
+    modalities,
+    tags,
+    inModalities,
+    outModalities,
+    costPerInvocation,
+    contextWindow,
+    maxConcurrency,
+    precision,
+    cost,
+    status,
+    authMode,
+    authSecret,
+    apiFormat,
+    inferenceTarget,
+    nodeId
+  );
 
-  return Response.json({ success: true, model_id: nodeId });
+  if (affectedTemplates.length > 0 && body.cascade_disable_templates === true) {
+    const cascadeStmts = affectedTemplates.map((t) =>
+      env.DB.prepare("UPDATE dag_templates SET status = 'disabled' WHERE template_id = ?").bind(
+        t.template_id
+      )
+    );
+    await env.DB.batch([updateModelStmt, ...cascadeStmts]);
+  } else {
+    await updateModelStmt.run();
+  }
+
+  return Response.json({
+    success: true,
+    model_id: nodeId,
+    status,
+    disabled_templates: affectedTemplates.map((t) => t.template_id)
+  });
 }
 
 export async function handleAdminDeleteNode(
@@ -635,18 +967,51 @@ export async function handleAdminDeleteNode(
 
   const url = new URL(request.url);
   const permanent = url.searchParams.get("permanent") === "true";
+  const cascadeDisable = url.searchParams.get("cascade_disable") === "true";
 
-  if (permanent) {
-    await env.DB.prepare("DELETE FROM models WHERE model_id = ?").bind(nodeId).run();
-  } else {
-    await env.DB.prepare(
-      "UPDATE models SET status = 'disabled', updated_at = datetime('now') WHERE model_id = ?"
-    )
-      .bind(nodeId)
-      .run();
+  const existing = await env.DB.prepare("SELECT model_id, status FROM models WHERE model_id = ?")
+    .bind(nodeId)
+    .first<{ model_id: string; status: string }>();
+
+  let affectedTemplates: ImpactedTemplateSummary[] = [];
+  if (existing && existing.status === "active") {
+    affectedTemplates = await findImpactedActiveTemplates(env, nodeId);
+    if (affectedTemplates.length > 0 && !cascadeDisable) {
+      const names = affectedTemplates.map((t) => `${t.name_zh}(${t.template_id})`).join("、");
+      return Response.json(
+        {
+          error: `删除/下线节点「${nodeId}」将导致以下已启用工作流模板失去唯一胜任节点而无法执行：${names}。请先配置替代节点，或确认同时停用受影响模板`,
+          code: "DEPENDENT_TEMPLATES_AFFECTED",
+          affected_templates: affectedTemplates
+        },
+        { status: 409 }
+      );
+    }
   }
 
-  return Response.json({ success: true, model_id: nodeId, permanent });
+  const nodeStmt = permanent
+    ? env.DB.prepare("DELETE FROM models WHERE model_id = ?").bind(nodeId)
+    : env.DB.prepare(
+        "UPDATE models SET status = 'disabled', updated_at = datetime('now') WHERE model_id = ?"
+      ).bind(nodeId);
+
+  if (affectedTemplates.length > 0 && cascadeDisable) {
+    const cascadeStmts = affectedTemplates.map((t) =>
+      env.DB.prepare("UPDATE dag_templates SET status = 'disabled' WHERE template_id = ?").bind(
+        t.template_id
+      )
+    );
+    await env.DB.batch([nodeStmt, ...cascadeStmts]);
+  } else {
+    await nodeStmt.run();
+  }
+
+  return Response.json({
+    success: true,
+    model_id: nodeId,
+    permanent,
+    disabled_templates: affectedTemplates.map((t) => t.template_id)
+  });
 }
 
 export async function handleAdminUploadLightNode(request: Request, env: Env): Promise<Response> {
@@ -705,6 +1070,10 @@ export async function handleAdminListRoles(request: Request, env: Env): Promise<
   return Response.json({ success: true, roles });
 }
 
+function sameModalities(before: string[], after: string[]): boolean {
+  return before.length === after.length && before.every((modality) => after.includes(modality));
+}
+
 export async function handleAdminCreateOrUpdateRole(request: Request, env: Env): Promise<Response> {
   const session = await getAdminSession(request, env);
   if (!session) return new Response("Unauthorized", { status: 401 });
@@ -718,15 +1087,110 @@ export async function handleAdminCreateOrUpdateRole(request: Request, env: Env):
     return Response.json({ error: "Missing required fields: role_id, name_zh" }, { status: 400 });
   }
 
-  const inModalities = Array.isArray(body.in_modalities) ? body.in_modalities : ["text"];
-  const outModalities = Array.isArray(body.out_modalities) ? body.out_modalities : ["text"];
-  const tags = Array.isArray(body.requisition_tags) ? body.requisition_tags : ["#general"];
+  const roleRows = await env.DB.prepare("SELECT * FROM dag_roles").all<any>();
+  const roles = new Map<string, DAGRole>(
+    (roleRows.results || []).map((row) => [
+      row.role_id,
+      {
+        role_id: row.role_id,
+        name_zh: row.name_zh,
+        name_en: row.name_en,
+        in_modalities: safeJsonParse<string[]>(row.in_modalities, ["text"]),
+        out_modalities: safeJsonParse<string[]>(row.out_modalities, ["text"]),
+        requisition_tags: safeJsonParse<string[]>(row.requisition_tags, ["#general"]),
+        compensation_prompts: safeJsonParse<Record<string, string>>(row.compensation_prompts, {}),
+        in_degree: 0,
+        out_degree: 0
+      }
+    ])
+  );
+  const previous = roles.get(roleId);
+  const inModalities = parseModalityInput(body.in_modalities) ??
+    previous?.in_modalities ?? ["text"];
+  const outModalities = parseModalityInput(body.out_modalities) ??
+    previous?.out_modalities ?? ["text"];
+  if (!inModalities.length || !outModalities.length) {
+    return Response.json(
+      { error: "Role input and output modalities must be non-empty" },
+      { status: 400 }
+    );
+  }
+  const tags = Array.isArray(body.requisition_tags)
+    ? body.requisition_tags
+    : (previous?.requisition_tags ?? ["#general"]);
   const compensationPrompts =
     typeof body.compensation_prompts === "object" && body.compensation_prompts !== null
       ? body.compensation_prompts
-      : {};
+      : (previous?.compensation_prompts ?? {});
 
-  await env.DB.prepare(
+  const templateUpdates: D1PreparedStatement[] = [];
+  if (previous) {
+    const next = {
+      ...previous,
+      in_modalities: inModalities,
+      out_modalities: outModalities,
+      requisition_tags: tags
+    };
+    const nextRoles = new Map(roles).set(roleId, next);
+    const [models, templates] = await Promise.all([
+      loadActiveModelsForAdmin(env),
+      env.DB.prepare("SELECT * FROM dag_templates").all<any>()
+    ]);
+    const lostCandidate =
+      roleHasCompetentCandidate(previous, models) && !roleHasCompetentCandidate(next, models);
+    const affectedTemplates: string[] = [];
+
+    for (const template of templates.results || []) {
+      const sequence = safeJsonParse<string[]>(template.role_sequence, []);
+      if (!sequence.includes(roleId)) continue;
+      const changesHead =
+        sequence[0] === roleId && !sameModalities(previous.in_modalities, inModalities);
+      const changesTail =
+        sequence.at(-1) === roleId && !sameModalities(previous.out_modalities, outModalities);
+      const breaksConnection = sequence.slice(1).some((rightId, index) => {
+        const leftId = sequence[index];
+        if (leftId !== roleId && rightId !== roleId) return false;
+        const left = roles.get(leftId);
+        const right = roles.get(rightId);
+        if (!left || !right) return false;
+        return (
+          right.in_modalities.some((m) => left.out_modalities.includes(m)) &&
+          !nextRoles
+            .get(rightId)!
+            .in_modalities.some((m) => nextRoles.get(leftId)!.out_modalities.includes(m))
+        );
+      });
+
+      if (
+        template.status === "active" &&
+        (changesHead || changesTail || breaksConnection || lostCandidate)
+      ) {
+        affectedTemplates.push(template.template_id);
+      } else if (changesHead || changesTail) {
+        templateUpdates.push(
+          env.DB.prepare(
+            "UPDATE dag_templates SET head_modalities = ?, tail_modalities = ? WHERE template_id = ?"
+          ).bind(
+            changesHead ? JSON.stringify(inModalities) : template.head_modalities,
+            changesTail ? JSON.stringify(outModalities) : template.tail_modalities,
+            template.template_id
+          )
+        );
+      }
+    }
+    if (affectedTemplates.length) {
+      return Response.json(
+        {
+          error: `此岗位修改影响已启用模板：${affectedTemplates.join("、")}。请先停用这些模板，再修改岗位并验证模板后重新启用。`,
+          code: "DEPENDENT_TEMPLATES_AFFECTED",
+          affected_templates: affectedTemplates
+        },
+        { status: 409 }
+      );
+    }
+  }
+
+  const updateRole = env.DB.prepare(
     `
     INSERT INTO dag_roles (role_id, name_zh, name_en, in_modalities, out_modalities, requisition_tags, compensation_prompts)
     VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -738,17 +1202,20 @@ export async function handleAdminCreateOrUpdateRole(request: Request, env: Env):
       requisition_tags = excluded.requisition_tags,
       compensation_prompts = excluded.compensation_prompts
   `
-  )
-    .bind(
-      roleId,
-      nameZh,
-      nameEn,
-      JSON.stringify(inModalities),
-      JSON.stringify(outModalities),
-      JSON.stringify(tags),
-      JSON.stringify(compensationPrompts)
-    )
-    .run();
+  ).bind(
+    roleId,
+    nameZh,
+    nameEn,
+    JSON.stringify(inModalities),
+    JSON.stringify(outModalities),
+    JSON.stringify(tags),
+    JSON.stringify(compensationPrompts)
+  );
+  if (templateUpdates.length) {
+    await env.DB.batch([updateRole, ...templateUpdates]);
+  } else {
+    await updateRole.run();
+  }
 
   return Response.json({ success: true, role_id: roleId });
 }
@@ -757,42 +1224,10 @@ export async function handleAdminCompetenceMatrix(request: Request, env: Env): P
   const session = await getAdminSession(request, env);
   if (!session) return new Response("Unauthorized", { status: 401 });
 
-  const rolesRes = await env.DB.prepare("SELECT * FROM dag_roles ORDER BY role_id ASC").all<any>();
-  const modelsRes = await env.DB.prepare("SELECT * FROM models WHERE status = 'active'").all<any>();
-
-  const activeModels: ModelMetadata[] = (modelsRes.results || []).map((r) => ({
-    model_id: r.model_id,
-    display_name: r.display_name,
-    provider: r.provider,
-    endpoint: r.endpoint,
-    modalities: safeJsonParse<string[]>(r.modalities, ["text"]),
-    in_modalities: r.in_modalities ? safeJsonParse<string[]>(r.in_modalities, ["text"]) : undefined,
-    out_modalities: r.out_modalities
-      ? safeJsonParse<string[]>(r.out_modalities, ["text"])
-      : undefined,
-    tags: safeJsonParse<string[]>(r.tags, []),
-    context_window: r.context_window || 4096,
-    max_concurrency: r.max_concurrency || 10,
-    active_connections: r.active_connections || 0,
-    precision: r.precision || 0.8,
-    user_rating: r.user_rating || 5.0,
-    usage_count: r.usage_count || 0,
-    cost_per_1k_tokens:
-      r.cost_per_1k_tokens !== undefined && r.cost_per_1k_tokens !== null
-        ? Number(r.cost_per_1k_tokens)
-        : 1.0,
-    cost_per_invocation:
-      r.cost_per_invocation !== undefined && r.cost_per_invocation !== null
-        ? Number(r.cost_per_invocation)
-        : 0.0,
-    status: r.status,
-    is_generalist: r.is_generalist || 0,
-    prior_score: r.prior_score || 0.0,
-    scenario_anchors: safeJsonParse<string[]>(r.scenario_anchors, []),
-    inference_target: r.inference_target || "edge",
-    auth_mode: r.auth_mode || "none",
-    api_format: r.api_format || "workers_ai"
-  }));
+  const [rolesRes, activeModels] = await Promise.all([
+    env.DB.prepare("SELECT * FROM dag_roles ORDER BY role_id ASC").all<any>(),
+    loadActiveModelsForAdmin(env)
+  ]);
 
   const matrix = (rolesRes.results || []).map((r) => {
     const role: DAGRole = {
@@ -860,34 +1295,46 @@ export async function handleAdminListTemplates(request: Request, env: Env): Prom
   const rows = await env.DB.prepare(
     "SELECT * FROM dag_templates ORDER BY created_at DESC"
   ).all<any>();
-  const templates = (rows.results || []).map((r) => ({
-    template_id: r.template_id,
-    name: r.name_zh || r.name || "",
-    name_zh: r.name_zh || r.name || "",
-    name_en: r.name_en || r.name || "",
-    description: r.desc_zh || r.description || "",
-    desc_zh: r.desc_zh || r.description || "",
-    desc_en: r.desc_en || r.description || "",
-    role_sequence: safeJsonParse<string[]>(r.role_sequence, []),
-    in_modalities: safeJsonParse<string[]>(r.head_modalities || r.in_modalities, []),
-    out_modalities: safeJsonParse<string[]>(r.tail_modalities || r.out_modalities, []),
-    status: r.status || (r.is_active !== 0 ? "active" : "disabled"),
-    is_active: r.status === "active" || r.is_active !== 0,
-    created_at: r.created_at
-  }));
+  const templates = (rows.results || []).map((r) => {
+    const tplStatus = r.status === "disabled" || r.status === "inactive" ? r.status : "active";
+    return {
+      template_id: r.template_id,
+      name: r.name_zh || r.name || "",
+      name_zh: r.name_zh || r.name || "",
+      name_en: r.name_en || r.name || "",
+      description: r.desc_zh || r.description || "",
+      desc_zh: r.desc_zh || r.description || "",
+      desc_en: r.desc_en || r.description || "",
+      original_media: Object.fromEntries(
+        safeJsonParse<DAGRole[]>(r.roles, [])
+          .filter((r) => r.original_media)
+          .map((r) => [r.role_id, r.original_media])
+      ),
+      role_sequence: safeJsonParse<string[]>(r.role_sequence, []),
+      in_modalities: safeJsonParse<string[]>(r.head_modalities || r.in_modalities, []),
+      out_modalities: safeJsonParse<string[]>(r.tail_modalities || r.out_modalities, []),
+      status: tplStatus,
+      is_active: tplStatus === "active",
+      created_at: r.created_at
+    };
+  });
 
   return Response.json({ success: true, templates });
 }
 
 async function validateTemplatePipeline(
   env: Env,
-  roleSequence: string[]
+  roleSequence: string[],
+  requireActiveModels: boolean = true
 ): Promise<
   | { ok: true; rolesMap: Map<string, DAGRole>; inModalities: string[]; outModalities: string[] }
   | { ok: false; error: string }
 > {
   if (!roleSequence || roleSequence.length === 0) {
     return { ok: false, error: "Pipeline role_sequence cannot be empty" };
+  }
+  if (new Set(roleSequence).size !== roleSequence.length) {
+    return { ok: false, error: "同一模板内不能重复使用同一个岗位，请移除重复工序" };
   }
 
   const rolesRows = await env.DB.prepare("SELECT * FROM dag_roles").all<any>();
@@ -927,56 +1374,25 @@ async function validateTemplatePipeline(
     }
   }
 
-  // Role Subsistence Check (Active compute node availability)
-  const modelsRes = await env.DB.prepare("SELECT * FROM models WHERE status = 'active'").all<any>();
-  const activeModels: ModelMetadata[] = (modelsRes.results || []).map((r) => ({
-    model_id: r.model_id,
-    display_name: r.display_name,
-    provider: r.provider,
-    endpoint: r.endpoint,
-    modalities: safeJsonParse<string[]>(r.modalities, ["text"]),
-    in_modalities: r.in_modalities ? safeJsonParse<string[]>(r.in_modalities, ["text"]) : undefined,
-    out_modalities: r.out_modalities
-      ? safeJsonParse<string[]>(r.out_modalities, ["text"])
-      : undefined,
-    tags: safeJsonParse<string[]>(r.tags, []),
-    context_window: r.context_window || 4096,
-    max_concurrency: r.max_concurrency || 10,
-    active_connections: r.active_connections || 0,
-    precision: r.precision || 0.8,
-    user_rating: r.user_rating || 5.0,
-    usage_count: r.usage_count || 0,
-    cost_per_1k_tokens:
-      r.cost_per_1k_tokens !== undefined && r.cost_per_1k_tokens !== null
-        ? Number(r.cost_per_1k_tokens)
-        : 1.0,
-    cost_per_invocation:
-      r.cost_per_invocation !== undefined && r.cost_per_invocation !== null
-        ? Number(r.cost_per_invocation)
-        : 0.0,
-    status: r.status,
-    is_generalist: r.is_generalist || 0,
-    prior_score: r.prior_score || 0.0,
-    scenario_anchors: safeJsonParse<string[]>(r.scenario_anchors, []),
-    inference_target: r.inference_target || "edge",
-    auth_mode: r.auth_mode || "none",
-    api_format: r.api_format || "workers_ai"
-  }));
+  // Role Subsistence Check (Active compute node availability for active templates)
+  if (requireActiveModels) {
+    const activeModels = await loadActiveModelsForAdmin(env);
 
-  for (let i = 0; i < roleSequence.length; i++) {
-    const role = rolesMap.get(roleSequence[i])!;
-    let hasModels = false;
-    try {
-      const res = resolveRoleCompetence(role, activeModels);
-      hasModels = res.selectedModels.length > 0;
-    } catch {
-      hasModels = false;
-    }
-    if (!hasModels) {
-      return {
-        ok: false,
-        error: `Subsistence Check Failed: Step ${i + 1} Role '${role.name_zh || role.role_id}' currently has 0 active models in the compute pool. An un-executable pipeline cannot be saved.`
-      };
+    for (let i = 0; i < roleSequence.length; i++) {
+      const role = rolesMap.get(roleSequence[i])!;
+      let hasModels = false;
+      try {
+        const res = resolveRoleCompetence(role, activeModels);
+        hasModels = res.selectedModels.length > 0;
+      } catch {
+        hasModels = false;
+      }
+      if (!hasModels) {
+        return {
+          ok: false,
+          error: `Subsistence Check Failed: Step ${i + 1} Role '${role.name_zh || role.role_id}' currently has 0 active models in the compute pool. An un-executable pipeline cannot be saved.`
+        };
+      }
     }
   }
 
@@ -1014,12 +1430,62 @@ export async function handleAdminCreateOrUpdateTemplate(
     );
   }
 
-  const validation = await validateTemplatePipeline(env, roleSequence);
+  const existingTpl = templateId
+    ? await env.DB.prepare("SELECT * FROM dag_templates WHERE template_id = ?")
+        .bind(templateId)
+        .first<{
+          status: string;
+          role_sequence: string;
+          head_modalities: string;
+          tail_modalities: string;
+          roles: string;
+          priority: number;
+        }>()
+    : null;
+  const previousSequence = safeJsonParse<string[]>(existingTpl?.role_sequence, []);
+  const sameSequence =
+    !!existingTpl &&
+    previousSequence.length === roleSequence.length &&
+    previousSequence.every((id, idx) => id === roleSequence[idx]);
+
+  let status: string;
+  if (typeof body.status === "string" && body.status.trim().length > 0) {
+    status = body.status.trim() === "active" ? "active" : "disabled";
+  } else if (body.is_active !== undefined) {
+    status =
+      body.is_active === false || body.is_active === 0 || body.is_active === "false"
+        ? "disabled"
+        : "active";
+  } else if (existingTpl?.status === "disabled" || existingTpl?.status === "inactive") {
+    status = existingTpl.status;
+  } else {
+    status = "active";
+  }
+
+  const validation = await validateTemplatePipeline(env, roleSequence, status === "active");
   if (!validation.ok) {
     return Response.json({ error: validation.error }, { status: 400 });
   }
   const { rolesMap, inModalities, outModalities } = validation;
 
+  const previousMedia = Object.fromEntries(
+    safeJsonParse<DAGRole[]>(existingTpl?.roles, [])
+      .filter((r) => r.original_media && roleSequence.includes(r.role_id))
+      .map((r) => [r.role_id, r.original_media])
+  );
+  const originalMedia = body.original_media ?? previousMedia;
+  if (typeof originalMedia !== "object" || Array.isArray(originalMedia))
+    return Response.json({ error: "原件配置无效" }, { status: 400 });
+  for (const [id, modality] of Object.entries(originalMedia)) {
+    const role = rolesMap.get(id);
+    if (
+      !roleSequence.includes(id) ||
+      (modality !== "image" && modality !== "audio") ||
+      !role?.in_modalities.includes(modality)
+    ) {
+      return Response.json({ error: "岗位 " + id + " 无法读取指定的原件类型" }, { status: 400 });
+    }
+  }
   if (!templateId) {
     templateId = `tpl-custom-${Date.now().toString(36)}`;
   }
@@ -1036,18 +1502,11 @@ export async function handleAdminCreateOrUpdateTemplate(
         out_modalities: ["text"],
         requisition_tags: ["#general"]
       }),
+      ...(originalMedia[rid] ? { original_media: originalMedia[rid] } : {}),
       in_degree: idx === 0 ? 0 : 1,
       out_degree: idx === roleSequence.length - 1 ? 0 : 1
     };
   });
-
-  const status = body.status
-    ? body.status === "active"
-      ? "active"
-      : "disabled"
-    : body.is_active === false || body.is_active === 0
-      ? "disabled"
-      : "active";
 
   await env.DB.prepare(
     `
@@ -1074,11 +1533,13 @@ export async function handleAdminCreateOrUpdateTemplate(
       nameEn,
       descZh,
       descEn,
-      JSON.stringify(inModalities),
-      JSON.stringify(outModalities),
-      JSON.stringify(fullRoles),
+      sameSequence && existingTpl ? existingTpl.head_modalities : JSON.stringify(inModalities),
+      sameSequence && existingTpl ? existingTpl.tail_modalities : JSON.stringify(outModalities),
+      sameSequence && existingTpl && JSON.stringify(previousMedia) === JSON.stringify(originalMedia)
+        ? existingTpl.roles
+        : JSON.stringify(fullRoles),
       JSON.stringify(roleSequence),
-      body.priority || 1,
+      body.priority ?? existingTpl?.priority ?? 1,
       status
     )
     .run();
@@ -1525,20 +1986,15 @@ export async function handleAdminCreateGiftCodes(request: Request, env: Env): Pr
     });
   }
 
-  // Insert in chunks of 50 to stay well within D1 batch boundaries
-  const CHUNK_SIZE = 50;
-  for (let i = 0; i < generatedCodes.length; i += CHUNK_SIZE) {
-    const chunk = generatedCodes.slice(i, i + CHUNK_SIZE);
-    const statements = chunk.map((c) =>
-      env.DB.prepare(
-        `
-        INSERT INTO gift_codes (code_id, code_hash, code_hint, amount, status, expires_at, batch_id, note)
-        VALUES (?, ?, ?, ?, 'active', ?, ?, ?)
-      `
-      ).bind(c.id, c.hash, c.hint, amount, expiresAtDb, batchId, note || null)
-    );
-    await env.DB.batch(statements);
-  }
+  // One statement commits the whole batch atomically and binds only hashed code rows.
+  const codeRows = generatedCodes.map(({ id, hash, hint }) => [id, hash, hint]);
+  await env.DB.prepare(
+    `INSERT INTO gift_codes (code_id, code_hash, code_hint, amount, status, expires_at, batch_id, note)
+     SELECT value ->> 0, value ->> 1, value ->> 2, ?, 'active', ?, ?, ?
+     FROM json_each(?)`
+  )
+    .bind(amount, expiresAtDb, batchId, note || null, JSON.stringify(codeRows))
+    .run();
 
   return Response.json({
     success: true,
@@ -1642,7 +2098,7 @@ export async function handleAdminListGiftCodes(request: Request, env: Env): Prom
     FROM gift_codes g
     LEFT JOIN users u ON g.redeemed_by = u.user_id
     ${whereStr}
-    ORDER BY g.created_at DESC
+    ORDER BY g.created_at DESC, g.code_id DESC
     LIMIT ? OFFSET ?
   `;
   const listParams = [...params, limit, offset];
@@ -1693,6 +2149,7 @@ export async function handleAdminRevokeGiftCode(request: Request, env: Env): Pro
     UPDATE gift_codes 
     SET status = 'revoked', revoked_at = datetime('now') 
     WHERE code_id = ? AND status = 'active'
+      AND (expires_at IS NULL OR expires_at > datetime('now'))
   `
   )
     .bind(codeId)
@@ -1700,7 +2157,7 @@ export async function handleAdminRevokeGiftCode(request: Request, env: Env): Pro
 
   if (res.meta.changes === 0) {
     return Response.json(
-      { error: "Code not found, already redeemed, or already revoked" },
+      { error: "Code is missing, expired, already redeemed, or already revoked" },
       { status: 400 }
     );
   }
@@ -1722,6 +2179,7 @@ export async function handleAdminRevokeBatch(request: Request, env: Env): Promis
     UPDATE gift_codes 
     SET status = 'revoked', revoked_at = datetime('now') 
     WHERE batch_id = ? AND status = 'active'
+      AND (expires_at IS NULL OR expires_at > datetime('now'))
   `
   )
     .bind(body.batch_id)

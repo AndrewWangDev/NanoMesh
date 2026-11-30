@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Noto+Sans+SC:wght@400;500;700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/style.css?v=1791660000000">
+  <link rel="stylesheet" href="/style.css?v=20261130-release1">
   <link rel="icon" href="/favicon.ico" sizes="any">
   <link rel="shortcut icon" href="/favicon.ico">
   <link rel="icon" type="image/png" sizes="96x96" href="/favicon-96x96.png">
@@ -1086,6 +1086,11 @@
             </thead>
             <tbody id="codes-tbody"></tbody>
           </table>
+          <div class="action-buttons-wrap" style="padding:12px; justify-content:flex-end; align-items:center;">
+            <button type="button" class="btn btn-outline btn-sm" id="codes-prev-page" disabled>上一页</button>
+            <span class="admin-meta-text" id="codes-page-info" aria-live="polite"></span>
+            <button type="button" class="btn btn-outline btn-sm" id="codes-next-page" disabled>下一页</button>
+          </div>
         </div>
       </div>
 
@@ -1279,9 +1284,21 @@
           </div>
         </div>
 
-        <div style="margin-bottom:12px;">
-          <label class="form-label" style="display:block; margin-bottom:4px; font-size:0.82rem;">密钥凭据 (auth_secret) - 脱敏保护</label>
-          <input type="password" id="node-secret-input" class="input-field" placeholder="若未修改请留空；输入新密钥将覆盖保存">
+        <div class="form-grid-2">
+          <div style="margin-bottom:12px;">
+            <label class="form-label" style="display:block; margin-bottom:4px; font-size:0.82rem;">密钥凭据 (auth_secret) - 脱敏保护</label>
+            <input type="password" id="node-secret-input" class="input-field" placeholder="若未修改请留空；输入新密钥将覆盖保存">
+            <label id="node-clear-secret-wrap" style="display:none; align-items:center; gap:6px; margin-top:6px; font-size:0.78rem; color:#f87171; cursor:pointer;">
+              <input type="checkbox" id="node-clear-secret"> <span>清除已存节点密钥 (Clear stored secret)</span>
+            </label>
+          </div>
+          <div style="margin-bottom:12px;">
+            <label class="form-label" style="display:block; margin-bottom:4px; font-size:0.82rem;">节点状态 (status)</label>
+            <select id="node-status-select" class="input-field" style="background:#11131f;">
+              <option value="active">活跃启用 (active)</option>
+              <option value="disabled">停用下线 / 待配置凭据 (disabled)</option>
+            </select>
+          </div>
         </div>
 
         <div class="form-grid-2">
@@ -1296,11 +1313,20 @@
         </div>
 
         <div style="margin-bottom:12px;">
-          <label class="form-label" style="display:block; margin-bottom:6px; font-size:0.82rem;">支持模态 (Modalities)</label>
+          <label class="form-label" style="display:block; margin-bottom:6px; font-size:0.82rem;">输入模态 (in_modalities)</label>
           <div class="modality-chip-group">
-            <label class="modality-chip active" id="chip-modality-text"><input type="checkbox" id="modality-text" checked> <span>📝 文本 (text)</span></label>
-            <label class="modality-chip" id="chip-modality-image"><input type="checkbox" id="modality-image"> <span>🖼️ 图像 (image)</span></label>
-            <label class="modality-chip" id="chip-modality-audio"><input type="checkbox" id="modality-audio"> <span>🎙️ 语音 (audio)</span></label>
+            <label class="modality-chip active" id="chip-in-modality-text"><input type="checkbox" id="in-modality-text" checked> <span>📝 文本 (text)</span></label>
+            <label class="modality-chip" id="chip-in-modality-image"><input type="checkbox" id="in-modality-image"> <span>🖼️ 图像 (image)</span></label>
+            <label class="modality-chip" id="chip-in-modality-audio"><input type="checkbox" id="in-modality-audio"> <span>🎙️ 语音 (audio)</span></label>
+          </div>
+        </div>
+
+        <div style="margin-bottom:12px;">
+          <label class="form-label" style="display:block; margin-bottom:6px; font-size:0.82rem;">输出模态 (out_modalities)</label>
+          <div class="modality-chip-group">
+            <label class="modality-chip active" id="chip-out-modality-text"><input type="checkbox" id="out-modality-text" checked> <span>📝 文本 (text)</span></label>
+            <label class="modality-chip" id="chip-out-modality-image"><input type="checkbox" id="out-modality-image"> <span>🖼️ 图像 (image)</span></label>
+            <label class="modality-chip" id="chip-out-modality-audio"><input type="checkbox" id="out-modality-audio"> <span>🎙️ 语音 (audio)</span></label>
           </div>
         </div>
 
@@ -1553,12 +1579,15 @@
     let currentTab = 'nodes';
     let currentNodeFilter = 'all';
     let currentCodeFilter = 'all';
+    let currentCodePage = 1;
+    let giftCodeListRequest = 0;
     let generatedDataForModal = null;
     let globalRoles = [];
     let globalNodes = [];
     let globalTemplates = [];
     let globalMatrix = [];
     let pipelineSteps = [];
+    let originalMedia = {};
 
     // Timezone setup
     const userTz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
@@ -1699,8 +1728,9 @@
               tierBadge = '<span class="badge-pill badge-tier-heavy">专用重节点 (VPS/API)</span>';
             }
 
+            const isRetired = !!n.is_retired || n.status === 'inactive';
             const statusClass = n.status === 'active' ? 'badge-active' : 'badge-revoked';
-            const statusText = n.status === 'active' ? '活跃' : '已下线';
+            const statusText = n.status === 'active' ? '活跃' : (isRetired ? '已退役' : '已下线');
 
             let authBadge = '<span style="color:var(--text-secondary); font-size:0.75rem;">无鉴权 (none)</span>';
             if (n.auth_mode === 'jwt_ephemeral') {
@@ -1710,17 +1740,23 @@
             }
 
             const secretDisplay = n.has_secret ? ' <span title="Secret Credential Masked" style="font-family:monospace; color:#34d399; font-size:0.75rem;">🔑 ••••••••</span>' : '';
+            const inModsText = (n.in_modalities && n.in_modalities.length ? n.in_modalities : (n.modalities || ['text'])).join(',');
+            const outModsText = (n.out_modalities && n.out_modalities.length ? n.out_modalities : (n.modalities || ['text'])).join(',');
+            const modSummaryHtml = `<div style="font-size:0.72rem; color:var(--text-secondary); margin-top:4px; font-family:'JetBrains Mono',monospace;">${escapeHtml(inModsText)} ➔ ${escapeHtml(outModsText)}</div>`;
 
-            const toggleActionText = n.status === 'active' ? '下线' : '启用';
+            const toggleActionText = n.status === 'active' ? '下线' : (isRetired ? '更换端点' : '启用');
             const toggleNewStatus = n.status === 'active' ? 'disabled' : 'active';
             const isDanger = n.status === 'active';
+            const toggleActionAttr = isRetired && n.status !== 'active'
+              ? `openEditNodeModal('${escapeHtml(n.model_id)}')`
+              : `toggleNodeStatus('${escapeHtml(n.model_id)}', '${toggleNewStatus}')`;
 
             html += `<tr>
               <td>
                 <div style="font-weight:600; color:#f8fafc;">${escapeHtml(n.display_name)}</div>
                 <span class="role-card-id">${escapeHtml(n.model_id)}</span>
               </td>
-              <td>${tierBadge}</td>
+              <td>${tierBadge}${modSummaryHtml}</td>
               <td>
                 <div style="font-family:'JetBrains Mono',monospace; font-size:0.8rem; max-width:240px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${escapeHtml(n.endpoint)}">${escapeHtml(n.endpoint)}</div>
                 <div style="display:flex; align-items:center; gap:6px; margin-top:3px;">
@@ -1736,7 +1772,7 @@
               <td style="text-align:right;">
                 <div class="action-buttons-wrap">
                   <button class="btn btn-outline btn-sm" onclick="openEditNodeModal('${escapeHtml(n.model_id)}')">编辑</button>
-                  <button class="btn ${isDanger ? 'btn-danger-outline' : 'btn-primary'} btn-sm" onclick="toggleNodeStatus('${escapeHtml(n.model_id)}', '${toggleNewStatus}')">${toggleActionText}</button>
+                  <button class="btn ${isDanger ? 'btn-danger-outline' : (isRetired ? 'btn-outline' : 'btn-primary')} btn-sm" onclick="${toggleActionAttr}">${toggleActionText}</button>
                   <button class="btn btn-danger-outline btn-sm" onclick="deleteNode('${escapeHtml(n.model_id)}')">删除</button>
                 </div>
               </td>
@@ -1760,33 +1796,52 @@
     });
     document.getElementById('btn-refresh-nodes')?.addEventListener('click', () => loadNodes(currentNodeFilter));
 
+    const MODALITY_NAMES = ['text', 'image', 'audio'];
     function updateModalityChips() {
-      const textChecked = !!document.getElementById('modality-text')?.checked;
-      const imageChecked = !!document.getElementById('modality-image')?.checked;
-      const audioChecked = !!document.getElementById('modality-audio')?.checked;
-      document.getElementById('chip-modality-text')?.classList.toggle('active', textChecked);
-      document.getElementById('chip-modality-image')?.classList.toggle('active', imageChecked);
-      document.getElementById('chip-modality-audio')?.classList.toggle('active', audioChecked);
+      ['in', 'out'].forEach(dir => {
+        MODALITY_NAMES.forEach(mod => {
+          const checked = !!document.getElementById(`${dir}-modality-${mod}`)?.checked;
+          document.getElementById(`chip-${dir}-modality-${mod}`)?.classList.toggle('active', checked);
+        });
+      });
     }
-    document.getElementById('modality-text')?.addEventListener('change', updateModalityChips);
-    document.getElementById('modality-image')?.addEventListener('change', updateModalityChips);
-    document.getElementById('modality-audio')?.addEventListener('change', updateModalityChips);
+    function setNodeModalities(inMods, outMods) {
+      const inSet = new Set(Array.isArray(inMods) && inMods.length ? inMods : ['text']);
+      const outSet = new Set(Array.isArray(outMods) && outMods.length ? outMods : ['text']);
+      MODALITY_NAMES.forEach(mod => {
+        const inEl = document.getElementById(`in-modality-${mod}`);
+        const outEl = document.getElementById(`out-modality-${mod}`);
+        if (inEl) inEl.checked = inSet.has(mod);
+        if (outEl) outEl.checked = outSet.has(mod);
+      });
+      updateModalityChips();
+    }
+    function readSelectedModalities(dir) {
+      return MODALITY_NAMES.filter(mod => !!document.getElementById(`${dir}-modality-${mod}`)?.checked);
+    }
+    ['in', 'out'].forEach(dir => {
+      MODALITY_NAMES.forEach(mod => {
+        document.getElementById(`${dir}-modality-${mod}`)?.addEventListener('change', updateModalityChips);
+      });
+    });
 
     // Open Add / Edit Node Modal
     document.getElementById('btn-add-node')?.addEventListener('click', () => {
       document.getElementById('node-modal-title').textContent = '声明算力节点 (Register Compute Node)';
       document.getElementById('node-is-edit').value = '0';
       document.getElementById('node-id-input').disabled = false;
+      document.getElementById('node-id-input').placeholder = '如 cf-llama-3.3-70b-custom';
+      document.getElementById('node-endpoint-input').placeholder = '如 @cf/meta/llama-3.3-70b-instruct 或 https://your-vps.com/v1/chat/completions';
       document.getElementById('node-form').reset();
       document.querySelectorAll('#node-presets .preset-btn').forEach(b => b.classList.remove('active'));
       document.getElementById('node-context-input').value = '4096';
       document.getElementById('node-cost-input').value = '1.0';
-      document.getElementById('modality-text').checked = true;
-      document.getElementById('modality-image').checked = false;
-      document.getElementById('modality-audio').checked = false;
-      updateModalityChips();
+      document.getElementById('node-status-select').value = 'active';
+      document.getElementById('node-clear-secret').checked = false;
+      document.getElementById('node-clear-secret-wrap').style.display = 'none';
+      setNodeModalities(['text'], ['text']);
       document.getElementById('node-tags-input').value = '#chat, #general';
-      document.getElementById('node-secret-input').placeholder = '输入密钥或 VPS Secret (可选)';
+      document.getElementById('node-secret-input').placeholder = '输入密钥或 VPS Secret (可选，留空可保存为 disabled)';
       document.getElementById('node-modal-overlay').style.display = 'flex';
     });
 
@@ -1804,16 +1859,18 @@
       document.getElementById('node-endpoint-input').value = node.endpoint;
       document.getElementById('node-format-select').value = node.api_format || 'workers_ai';
       document.getElementById('node-authmode-select').value = node.auth_mode || 'none';
+      document.getElementById('node-status-select').value = node.status === 'active' ? 'active' : 'disabled';
       document.getElementById('node-secret-input').value = '';
       document.getElementById('node-secret-input').placeholder = node.has_secret ? '已配置密钥 (留空保持现有密钥，输入新值覆盖)' : '输入密钥或 VPS Secret';
+      document.getElementById('node-clear-secret').checked = false;
+      document.getElementById('node-clear-secret-wrap').style.display = node.has_secret ? 'flex' : 'none';
       document.getElementById('node-context-input').value = node.context_window;
       document.getElementById('node-cost-input').value = node.cost_per_1k_tokens;
-      
-      const mods = node.modalities || [];
-      document.getElementById('modality-text').checked = mods.includes('text');
-      document.getElementById('modality-image').checked = mods.includes('image');
-      document.getElementById('modality-audio').checked = mods.includes('audio');
-      updateModalityChips();
+
+      const fallbackMods = node.modalities && node.modalities.length ? node.modalities : ['text'];
+      const inMods = node.in_modalities && node.in_modalities.length ? node.in_modalities : fallbackMods;
+      const outMods = node.out_modalities && node.out_modalities.length ? node.out_modalities : fallbackMods;
+      setNodeModalities(inMods, outMods);
 
       document.getElementById('node-tags-input').value = (node.tags || []).join(', ');
       document.getElementById('node-modal-overlay').style.display = 'flex';
@@ -1825,70 +1882,78 @@
     document.getElementById('btn-close-node-modal')?.addEventListener('click', closeNodeModal);
     document.getElementById('btn-cancel-node-modal')?.addEventListener('click', closeNodeModal);
 
-    // Presets Click Handlers
+    // Presets Click Handlers (for New Node creation without clobbering existing IDs)
     document.querySelectorAll('#node-presets .preset-btn').forEach(btn => {
       btn.addEventListener('click', () => {
         document.querySelectorAll('#node-presets .preset-btn').forEach(b => b.classList.remove('active'));
         btn.classList.add('active');
         const p = btn.dataset.preset;
+        const isEdit = document.getElementById('node-is-edit').value === '1';
         if (p === 'webgpu') {
-          document.getElementById('node-id-input').value = 'browser-smollm2-135m';
-          document.getElementById('node-name-input').value = 'SmolLM2 135M WebGPU';
-          document.getElementById('node-provider-input').value = 'local-webgpu';
+          if (!isEdit) {
+            document.getElementById('node-id-input').value = '';
+            document.getElementById('node-id-input').placeholder = '请输入新 ID，如 browser-custom-webgpu';
+          }
+          document.getElementById('node-name-input').value = 'SmolLM2 135M WebGPU (Custom)';
+          document.getElementById('node-provider-input').value = 'In-Browser (WebGPU)';
           document.getElementById('node-target-select').value = 'browser';
-          document.getElementById('node-endpoint-input').value = '/models/smollm2-135m-q4f16.onnx';
+          document.getElementById('node-endpoint-input').value = 'onnx-community/SmolLM2-135M-Instruct-ONNX-GQA';
+          document.getElementById('node-endpoint-input').placeholder = 'HuggingFace ONNX 模型仓库 ID，如 onnx-community/SmolLM2-135M-Instruct-ONNX-GQA';
           document.getElementById('node-format-select').value = 'workers_ai';
           document.getElementById('node-authmode-select').value = 'none';
-          document.getElementById('node-context-input').value = '4096';
+          document.getElementById('node-context-input').value = '2048';
           document.getElementById('node-cost-input').value = '0';
-          document.getElementById('modality-text').checked = true;
-          document.getElementById('modality-image').checked = false;
-          document.getElementById('modality-audio').checked = false;
+          setNodeModalities(['text'], ['text']);
           document.getElementById('node-tags-input').value = '#chat, #text_generation';
         } else if (p === 'workers_ai') {
-          document.getElementById('node-id-input').value = 'cf-llama-3.3-70b';
+          if (!isEdit) {
+            document.getElementById('node-id-input').value = '';
+            document.getElementById('node-id-input').placeholder = '请输入新 ID，如 cf-llama-3.3-70b';
+          }
           document.getElementById('node-name-input').value = 'Llama 3.3 70B Instruct';
           document.getElementById('node-provider-input').value = 'cloudflare';
           document.getElementById('node-target-select').value = 'edge';
-          document.getElementById('node-endpoint-input').value = '@cf/meta/llama-3.3-70b-instruct';
+          document.getElementById('node-endpoint-input').value = '@cf/meta/llama-3.3-70b-instruct-fp8-fast';
+          document.getElementById('node-endpoint-input').placeholder = '如 @cf/meta/llama-3.3-70b-instruct-fp8-fast';
           document.getElementById('node-format-select').value = 'workers_ai';
           document.getElementById('node-authmode-select').value = 'none';
           document.getElementById('node-context-input').value = '8192';
           document.getElementById('node-cost-input').value = '0.5';
-          document.getElementById('modality-text').checked = true;
-          document.getElementById('modality-image').checked = false;
-          document.getElementById('modality-audio').checked = false;
+          setNodeModalities(['text'], ['text']);
           document.getElementById('node-tags-input').value = '#chat, #reasoning, #general';
         } else if (p === 'vps') {
-          document.getElementById('node-id-input').value = 'heavy-llama-3.1-8b';
-          document.getElementById('node-name-input').value = 'Llama 3.1 8B (Dedicated VPS)';
+          if (!isEdit) {
+            document.getElementById('node-id-input').value = '';
+            document.getElementById('node-id-input').placeholder = '请输入新 ID，如 heavy-custom-vps';
+          }
+          document.getElementById('node-name-input').value = 'Custom Dedicated VPS Node';
           document.getElementById('node-provider-input').value = 'private-vps';
           document.getElementById('node-target-select').value = 'heavy';
-          document.getElementById('node-endpoint-input').value = 'https://vps.example.com/v1/chat/completions';
+          document.getElementById('node-endpoint-input').value = '';
+          document.getElementById('node-endpoint-input').placeholder = '请输入真实地址，如 https://vps.example.com/v1/chat/completions';
           document.getElementById('node-format-select').value = 'openai_compat';
           document.getElementById('node-authmode-select').value = 'jwt_ephemeral';
           document.getElementById('node-context-input').value = '4096';
           document.getElementById('node-cost-input').value = '1.5';
-          document.getElementById('modality-text').checked = true;
-          document.getElementById('modality-image').checked = false;
-          document.getElementById('modality-audio').checked = false;
+          setNodeModalities(['text'], ['text']);
           document.getElementById('node-tags-input').value = '#reasoning, #analysis, #text_generation';
         } else if (p === 'gemini') {
-          document.getElementById('node-id-input').value = 'heavy-gemini-2.5-flash';
+          if (!isEdit) {
+            document.getElementById('node-id-input').value = '';
+            document.getElementById('node-id-input').placeholder = '请输入新 ID，如 heavy-gemini-2.5-flash';
+          }
           document.getElementById('node-name-input').value = 'Gemini 2.5 Flash (Google AI)';
           document.getElementById('node-provider-input').value = 'google-ai';
           document.getElementById('node-target-select').value = 'heavy';
           document.getElementById('node-endpoint-input').value = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash';
+          document.getElementById('node-endpoint-input').placeholder = 'https://generativelanguage.googleapis.com/v1beta/models/...';
           document.getElementById('node-format-select').value = 'google_ai';
           document.getElementById('node-authmode-select').value = 'bearer_static';
           document.getElementById('node-context-input').value = '131072';
           document.getElementById('node-cost-input').value = '0.25';
-          document.getElementById('modality-text').checked = true;
-          document.getElementById('modality-image').checked = true;
-          document.getElementById('modality-audio').checked = false;
+          setNodeModalities(['text', 'image'], ['text']);
           document.getElementById('node-tags-input').value = '#chat, #reasoning, #ocr_precise, #multimodal_vision';
         }
-        updateModalityChips();
       });
     });
 
@@ -1899,6 +1964,19 @@
         warn.style.display = e.target.value.trim().toLowerCase().startsWith('http://') ? 'block' : 'none';
       }
     });
+
+    async function confirmCascadeTemplates(affectedTemplates, actionLabel) {
+      const details = (affectedTemplates || []).map(t => {
+        const rolesText = (t.orphaned_roles || []).map(r => r.name_zh || r.role_id).join('、');
+        return `• ${t.name_zh || t.template_id}（缺失岗位：${rolesText}）`;
+      }).join('\n');
+      return await showConfirmModal(
+        '依赖模板将失去唯一胜任节点',
+        `继续${actionLabel}将导致以下已启用工作流模板无法执行：\n${details}\n\n请选择先补充替代节点，或确认同时停用上述受影响模板。`,
+        `同时停用模板并${actionLabel}`,
+        true
+      );
+    }
 
     // Node Form Submit
     document.getElementById('node-form')?.addEventListener('submit', async (e) => {
@@ -1911,14 +1989,19 @@
       const endpoint = document.getElementById('node-endpoint-input').value.trim();
       const format = document.getElementById('node-format-select').value;
       const authMode = document.getElementById('node-authmode-select').value;
+      const status = document.getElementById('node-status-select').value;
       const secret = document.getElementById('node-secret-input').value.trim();
+      const clearSecret = isEdit && !!document.getElementById('node-clear-secret')?.checked;
       const contextWindow = Number(document.getElementById('node-context-input').value);
       const cost = Number(document.getElementById('node-cost-input').value);
 
-      const modalities = [];
-      if (document.getElementById('modality-text').checked) modalities.push('text');
-      if (document.getElementById('modality-image').checked) modalities.push('image');
-      if (document.getElementById('modality-audio').checked) modalities.push('audio');
+      const inModalities = readSelectedModalities('in');
+      const outModalities = readSelectedModalities('out');
+      if (inModalities.length === 0 || outModalities.length === 0) {
+        showToast('请至少各勾选一种输入模态与输出模态');
+        return;
+      }
+      const modalities = Array.from(new Set([...inModalities, ...outModalities]));
 
       const tags = document.getElementById('node-tags-input').value
         .split(',')
@@ -1933,13 +2016,18 @@
         endpoint,
         api_format: format,
         auth_mode: authMode,
+        status,
         context_window: contextWindow,
         cost_per_1k_tokens: cost,
         modalities,
+        in_modalities: inModalities,
+        out_modalities: outModalities,
         tags
       };
 
-      if (secret) {
+      if (clearSecret) {
+        payload.clear_auth_secret = true;
+      } else if (secret) {
         payload.auth_secret = secret;
       }
 
@@ -1950,17 +2038,35 @@
       try {
         const url = isEdit ? `/api/admin/nodes/${encodeURIComponent(modelId)}` : '/api/admin/nodes';
         const method = isEdit ? 'PATCH' : 'POST';
-        const res = await fetch(url, {
+        let res = await fetch(url, {
           method,
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload)
         });
-        const data = await res.json();
+        let data = await res.json();
+        if (res.status === 409 && data.code === 'DEPENDENT_TEMPLATES_AFFECTED' && isEdit) {
+          const confirmRes = await confirmCascadeTemplates(
+            data.affected_templates,
+            status === 'disabled' ? '保存下线' : '保存节点修改'
+          );
+          if (!confirmRes || !confirmRes.confirmed) {
+            return;
+          }
+          res = await fetch(url, {
+            method,
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ ...payload, cascade_disable_templates: true })
+          });
+          data = await res.json();
+        }
         if (!res.ok) throw new Error(data.error || '保存失败');
 
         showToast(isEdit ? '节点已成功更新' : '新节点声明成功！', 'success');
         closeNodeModal();
         loadNodes(currentNodeFilter);
+        if (data.disabled_templates && data.disabled_templates.length > 0) {
+          loadTemplates();
+        }
       } catch (err) {
         showToast(err.message);
       } finally {
@@ -1969,30 +2075,55 @@
       }
     });
 
-    window.toggleNodeStatus = async function(modelId, newStatus) {
+    window.toggleNodeStatus = async function(modelId, newStatus, cascade = false) {
       try {
         const res = await fetch(`/api/admin/nodes/${encodeURIComponent(modelId)}`, {
           method: 'PATCH',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ status: newStatus })
+          body: JSON.stringify({ status: newStatus, cascade_disable_templates: cascade })
         });
-        if (!res.ok) throw new Error('状态切换失败');
+        const data = await res.json().catch(() => ({}));
+        if (res.status === 409 && data.code === 'DEPENDENT_TEMPLATES_AFFECTED' && !cascade) {
+          const ok = await confirmCascadeTemplates(data.affected_templates, '下线节点');
+          if (ok && ok.confirmed) {
+            return await window.toggleNodeStatus(modelId, newStatus, true);
+          }
+          return;
+        }
+        if (!res.ok) throw new Error(data.error || '状态切换失败');
         showToast(`节点已变更为「${newStatus === 'active' ? '活跃' : '已下线'}」`, 'success');
         loadNodes(currentNodeFilter);
+        if (data.disabled_templates && data.disabled_templates.length > 0) {
+          loadTemplates();
+        }
       } catch (err) {
         showToast(err.message);
       }
     };
 
-    window.deleteNode = async function(modelId) {
-      const ok = await showConfirmModal('确认删除算力节点', `确定要彻底删除节点「${modelId}」吗？`, '删除', true);
-      if (!ok || !ok.confirmed) return;
+    window.deleteNode = async function(modelId, cascade = false) {
+      if (!cascade) {
+        const ok = await showConfirmModal('确认删除算力节点', `确定要彻底删除节点「${modelId}」吗？`, '删除', true);
+        if (!ok || !ok.confirmed) return;
+      }
 
       try {
-        const res = await fetch(`/api/admin/nodes/${encodeURIComponent(modelId)}?permanent=true`, { method: 'DELETE' });
-        if (!res.ok) throw new Error('删除失败');
+        const qs = cascade ? 'permanent=true&cascade_disable=true' : 'permanent=true';
+        const res = await fetch(`/api/admin/nodes/${encodeURIComponent(modelId)}?${qs}`, { method: 'DELETE' });
+        const data = await res.json().catch(() => ({}));
+        if (res.status === 409 && data.code === 'DEPENDENT_TEMPLATES_AFFECTED' && !cascade) {
+          const cascadeOk = await confirmCascadeTemplates(data.affected_templates, '删除节点');
+          if (cascadeOk && cascadeOk.confirmed) {
+            return await window.deleteNode(modelId, true);
+          }
+          return;
+        }
+        if (!res.ok) throw new Error(data.error || '删除失败');
         showToast('节点已彻底删除', 'success');
         loadNodes(currentNodeFilter);
+        if (data.disabled_templates && data.disabled_templates.length > 0) {
+          loadTemplates();
+        }
       } catch (err) {
         showToast(err.message);
       }
@@ -2108,12 +2239,7 @@
       document.getElementById('btn-add-node')?.click();
       document.getElementById('node-name-input').value = `${role.name_zh} 候选节点`;
       document.getElementById('node-tags-input').value = (role.requisition_tags || []).join(', ');
-      
-      const inOutMods = new Set([...(role.in_modalities || []), ...(role.out_modalities || [])]);
-      document.getElementById('modality-text').checked = inOutMods.has('text');
-      document.getElementById('modality-image').checked = inOutMods.has('image');
-      document.getElementById('modality-audio').checked = inOutMods.has('audio');
-      updateModalityChips();
+      setNodeModalities(role.in_modalities, role.out_modalities);
     };
 
     // =========================================================================
@@ -2153,9 +2279,10 @@
 
             const inOutDisplay = `<span class="badge-pill" style="background:rgba(255,255,255,0.06);">${escapeHtml((t.in_modalities || []).join(','))}</span> <span class="pipeline-arrow">➔</span> <span class="badge-pill" style="background:rgba(255,255,255,0.06);">${escapeHtml((t.out_modalities || []).join(','))}</span>`;
 
-            const statusClass = t.is_active ? 'badge-active' : 'badge-revoked';
-            const statusText = t.is_active ? '已启用' : '已停用';
-            const toggleActionText = t.is_active ? '停用' : '启用';
+            const isTplActive = t.status ? t.status === 'active' : !!t.is_active;
+            const statusClass = isTplActive ? 'badge-active' : 'badge-revoked';
+            const statusText = isTplActive ? '已启用' : '已停用';
+            const toggleActionText = isTplActive ? '停用' : '启用';
 
             html += `<tr>
               <td>
@@ -2169,7 +2296,7 @@
               <td style="text-align:right;">
                 <div class="action-buttons-wrap">
                   <button class="btn btn-outline btn-sm" onclick="openEditTemplateModal('${escapeHtml(t.template_id)}')">编辑</button>
-                  <button class="btn btn-outline btn-sm" onclick="toggleTemplateActive('${escapeHtml(t.template_id)}', ${t.is_active ? 1 : 0})">${toggleActionText}</button>
+                  <button class="btn btn-outline btn-sm" onclick="toggleTemplateActive('${escapeHtml(t.template_id)}', ${isTplActive ? 1 : 0})">${toggleActionText}</button>
                   <button class="btn btn-danger-outline btn-sm" onclick="deleteTemplate('${escapeHtml(t.template_id)}')">删除</button>
                 </div>
               </td>
@@ -2194,6 +2321,7 @@
       document.getElementById('tpl-id-input').value = '';
       document.getElementById('tpl-id-input').disabled = false;
       document.getElementById('tpl-priority-input').value = '100';
+      originalMedia = {};
       pipelineSteps = [globalRoles[0]?.role_id || '', globalRoles[1]?.role_id || ''];
       renderPipelineSteps();
       document.getElementById('template-modal-overlay').style.display = 'flex';
@@ -2215,6 +2343,7 @@
       document.getElementById('tpl-desc-zh-input').value = t.desc_zh || t.description || '';
       document.getElementById('tpl-desc-en-input').value = t.desc_en || '';
       document.getElementById('tpl-priority-input').value = t.priority || 100;
+      originalMedia = {...(t.original_media || {})};
       pipelineSteps = [...(t.role_sequence || [])];
       renderPipelineSteps();
       document.getElementById('template-modal-overlay').style.display = 'flex';
@@ -2260,6 +2389,16 @@
           </select>
           ${pipelineSteps.length > 1 ? `<button type="button" class="btn btn-danger-outline btn-sm" onclick="removePipelineStep(${idx})" style="padding:4px 8px !important;">✕</button>` : ''}
         `;
+        const mediaTypes = (globalRoles.find(r => r.role_id === selectedRoleId)?.in_modalities || []).filter(m => m === 'image' || m === 'audio');
+        if (mediaTypes.length) {
+          const select = document.createElement('select');
+          select.setAttribute('aria-label', '工序 ' + (idx + 1) + ' 媒体来源');
+          select.add(new Option('优先使用上游产物', ''));
+          for (const m of mediaTypes) select.add(new Option(m === 'image' ? '读取本轮原图' : '读取本轮原音频', m));
+          select.value = originalMedia[selectedRoleId] || '';
+          select.onchange = () => { if (select.value) originalMedia[selectedRoleId] = select.value; else delete originalMedia[selectedRoleId]; };
+          stepDiv.appendChild(select);
+        }
         container.appendChild(stepDiv);
       });
 
@@ -2268,7 +2407,7 @@
         sel.addEventListener('change', (e) => {
           const idx = parseInt(e.target.dataset.idx);
           pipelineSteps[idx] = e.target.value;
-          validatePipelineClient();
+          renderPipelineSteps();
         });
       });
 
@@ -2293,6 +2432,16 @@
 
       if (pipelineSteps.length === 0) {
         banner.style.display = 'none';
+        submitBtn.disabled = true;
+        return;
+      }
+
+      if (new Set(pipelineSteps).size !== pipelineSteps.length) {
+        banner.style.display = 'block';
+        banner.style.background = 'rgba(239,68,68,0.15)';
+        banner.style.border = '1px solid rgba(239,68,68,0.3)';
+        banner.style.color = '#f87171';
+        banner.textContent = '同一模板内不能重复使用同一个岗位，请移除重复工序。';
         submitBtn.disabled = true;
         return;
       }
@@ -2353,7 +2502,8 @@
             desc_zh: descZh,
             desc_en: descEn,
             priority: priority,
-            role_sequence: pipelineSteps
+            role_sequence: pipelineSteps,
+            original_media: Object.fromEntries(Object.entries(originalMedia).filter(([rid]) => pipelineSteps.includes(rid)))
           })
         });
         const data = await res.json();
@@ -2372,12 +2522,14 @@
 
     window.toggleTemplateActive = async function(templateId, currentActive) {
       try {
+        const nextStatus = currentActive ? 'disabled' : 'active';
         const res = await fetch(`/api/admin/templates/${encodeURIComponent(templateId)}/toggle`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ is_active: currentActive ? 0 : 1 })
+          body: JSON.stringify({ status: nextStatus, is_active: currentActive ? 0 : 1 })
         });
-        if (!res.ok) throw new Error('切换状态失败');
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.error || '切换状态失败');
         showToast('模板启用状态已更新', 'success');
         loadTemplates();
       } catch (err) {
@@ -2386,6 +2538,7 @@
     };
     // ----------------- Gift Codes Console -----------------
     async function loadGiftCodes() {
+      const requestId = ++giftCodeListRequest;
       try {
         const batchVal = document.getElementById('filter-batch-select').value;
         const qVal = document.getElementById('filter-search-input').value.trim();
@@ -2393,17 +2546,29 @@
         const params = new URLSearchParams({
           status: currentCodeFilter,
           batch: batchVal,
-          q: qVal
+          q: qVal,
+          page: String(currentCodePage)
         });
 
         const res = await fetch(`/api/admin/gift-codes?${params.toString()}`);
+        if (requestId !== giftCodeListRequest) return;
         if (res.status === 401) {
           document.getElementById('login-section').style.display = 'flex';
           document.getElementById('admin-section').style.display = 'none';
           return;
         }
 
+        if (!res.ok) throw new Error('加载兑换码失败');
         const data = await res.json();
+        if (requestId !== giftCodeListRequest) return;
+        const pageCount = Math.max(1, Math.ceil(data.total / data.limit));
+        if (data.page > pageCount) {
+          currentCodePage = pageCount;
+          return loadGiftCodes();
+        }
+        document.getElementById('codes-prev-page').disabled = data.page <= 1;
+        document.getElementById('codes-next-page').disabled = data.page >= pageCount;
+        document.getElementById('codes-page-info').textContent = `第 ${data.page} / ${pageCount} 页 · 共 ${data.total} 个`;
         
         // Update Stats
         const s = data.stats || {};
@@ -2486,9 +2651,19 @@
         }
         document.getElementById('codes-tbody').innerHTML = html;
       } catch (err) {
+        if (requestId !== giftCodeListRequest) return;
         showToast('加载兑换码失败: ' + err.message);
       }
     }
+
+    document.getElementById('codes-prev-page').addEventListener('click', () => {
+      currentCodePage = Math.max(1, currentCodePage - 1);
+      return loadGiftCodes();
+    });
+    document.getElementById('codes-next-page').addEventListener('click', () => {
+      currentCodePage += 1;
+      return loadGiftCodes();
+    });
 
     // Filter pills for codes
     document.querySelectorAll('#code-filter-pills .filter-pill').forEach(btn => {
@@ -2496,17 +2671,21 @@
         document.querySelectorAll('#code-filter-pills .filter-pill').forEach(b => b.classList.remove('active'));
         btn.classList.add('active');
         currentCodeFilter = btn.dataset.status;
+        currentCodePage = 1;
         loadGiftCodes();
       });
     });
 
     document.getElementById('filter-batch-select').addEventListener('change', () => {
+      currentCodePage = 1;
       loadGiftCodes();
     });
 
     let searchTimer = null;
     document.getElementById('filter-search-input').addEventListener('input', () => {
       clearTimeout(searchTimer);
+      currentCodePage = 1;
+      giftCodeListRequest += 1;
       searchTimer = setTimeout(loadGiftCodes, 300);
     });
     document.getElementById('btn-refresh-codes').addEventListener('click', loadGiftCodes);
@@ -2661,9 +2840,14 @@
     });
 
     // Result Modal Copy & Download Handlers
-    document.getElementById('btn-copy-all-codes').addEventListener('click', () => {
+    document.getElementById('btn-copy-all-codes').addEventListener('click', async () => {
       if (!generatedDataForModal || !generatedDataForModal.codes) return;
-      navigator.clipboard.writeText(generatedDataForModal.codes.join('\n'));
+      try {
+        await navigator.clipboard.writeText(generatedDataForModal.codes.join('\n'));
+      } catch {
+        showToast('复制失败，请重试或下载 CSV');
+        return;
+      }
       showToast('所有卡密明文已复制到剪贴板', 'success');
       const closeBtn = document.getElementById('btn-close-result-modal');
       closeBtn.disabled = false;
@@ -2734,10 +2918,19 @@
     });
 
     document.getElementById('btn-logout').addEventListener('click', async () => {
-      await fetch('/api/admin/logout', { method: 'POST' });
-      document.getElementById('login-section').style.display = 'flex';
-      document.getElementById('admin-section').style.display = 'none';
-      document.getElementById('admin-password').value = '';
+      const button = document.getElementById('btn-logout');
+      button.disabled = true;
+      try {
+        const res = await fetch('/api/admin/logout', { method: 'POST' });
+        if (!res.ok) throw new Error('Logout failed');
+        document.getElementById('login-section').style.display = 'flex';
+        document.getElementById('admin-section').style.display = 'none';
+        document.getElementById('admin-password').value = '';
+      } catch {
+        showToast('退出失败，请重试');
+      } finally {
+        button.disabled = false;
+      }
     });
 
 

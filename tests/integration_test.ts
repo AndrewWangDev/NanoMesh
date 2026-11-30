@@ -9,14 +9,17 @@ import { handleUnbindOAuth, handleSendCode } from "../src/api/auth";
 import { getPersistentSalt } from "../src/api/billing";
 import { handleSaveHistory } from "../src/api/history";
 import {
+  getAdminSigningSecret,
   handleAdminLogin,
   handleAdminListNodes,
   handleAdminCreateNode,
   handleAdminUpdateNode,
+  handleAdminDeleteNode,
   handleAdminListRoles,
   handleAdminCompetenceMatrix,
   handleAdminListTemplates,
   handleAdminCreateOrUpdateTemplate,
+  handleAdminToggleTemplate,
   handleAdminDeleteTemplate,
   handleAdminUpdateModel
 } from "../src/api/admin";
@@ -57,6 +60,7 @@ interface TableStore {
   dag_run_plans?: any[];
   asset_perceptual_cache?: any[];
   dag_execution_cache?: any[];
+  phase_reservations?: any[];
   run_billing_settlements?: any[];
   pending_r2_deletions?: any[];
   pending_r2_prefix_purges?: any[];
@@ -224,6 +228,8 @@ function createMockD1(store: TableStore) {
               res = res.filter((m) => m.model_id === boundArgs[0]);
             } else if (cleanSql.includes("WHERE status = 'active'")) {
               res = res.filter((m) => m.status === "active");
+            } else if (cleanSql.includes("WHERE status IN ('disabled', 'inactive')")) {
+              res = res.filter((m) => m.status === "disabled" || m.status === "inactive");
             }
             return { results: res as any };
           }
@@ -954,6 +960,87 @@ function createMockD1(store: TableStore) {
             return { meta: checkAndInsertRow("dag_handshakes", newRow, cleanSql, store) };
           }
 
+          if (cleanSql.startsWith("INSERT INTO phase_reservations")) {
+            const [
+              user_id,
+              run_id,
+              phase,
+              operation_id,
+              amount,
+              handshakeId,
+              takeoverSession,
+              resumeSession,
+              resumeExpiry
+            ] = boundArgs;
+            const rows = (store.phase_reservations ??= []);
+            if (
+              rows.some(
+                (r) =>
+                  r.user_id === user_id &&
+                  r.run_id === run_id &&
+                  r.phase === phase &&
+                  r.operation_id === operation_id
+              )
+            )
+              return { meta: { changes: 0 } };
+            const user = store.users.find((u) => u.user_id === user_id);
+            const handshake = store.dag_handshakes?.find(
+              (h) =>
+                h.handshake_id === handshakeId &&
+                h.user_id === user_id &&
+                h.status === "ISSUED" &&
+                new Date(h.expires_at) > new Date()
+            );
+            const plan = store.dag_run_plans?.find(
+              (p) =>
+                p.run_id === run_id &&
+                p.user_id === user_id &&
+                p.session_id === takeoverSession &&
+                p.exec_owner === "BROWSER_TAIL" &&
+                p.commit_state === "PENDING"
+            );
+            const resumeState = resumeSession
+              ? store.chat_session_states?.find(
+                  (row) =>
+                    row.session_id === resumeSession &&
+                    row.user_id === user_id &&
+                    !row.deleted_at &&
+                    (!row.active_run_id || row.active_run_id === run_id) &&
+                    (!row.occupancy_phase ||
+                      row.occupancy_phase === "EXECUTING" ||
+                      takeoverSession === resumeSession)
+                )
+              : undefined;
+            if (
+              resumeSession &&
+              (!resumeState ||
+                !store.dag_run_plans?.some(
+                  (row) =>
+                    row.user_id === user_id &&
+                    row.session_id === resumeSession &&
+                    row.run_id === run_id &&
+                    row.commit_state === "PENDING"
+                ))
+            )
+              throw new Error("continuation_unavailable");
+            if (handshakeId && !handshake) throw new Error("handshake_unavailable");
+            if (takeoverSession && !plan) throw new Error("ownership_unavailable");
+            if (!user || user.credits < amount) throw new Error("insufficient_quota");
+            if (resumeState) {
+              resumeState.active_run_id = run_id;
+              resumeState.occupancy_phase = "EXECUTING";
+              resumeState.lock_expires_at = resumeExpiry;
+            }
+            if (handshake) handshake.status = "CONSUMED";
+            if (plan) {
+              plan.exec_owner = "CLOUD_FAILOVER";
+              plan.client_commit_nonce_hash = null;
+            }
+            user.credits -= amount;
+            if (amount) rows.push({ user_id, run_id, phase, operation_id, amount });
+            return { meta: { changes: 1 } };
+          }
+
           // UPDATE dag_handshakes SET status = 'CONSUMED'
           if (
             cleanSql.startsWith("UPDATE dag_handshakes") &&
@@ -1171,6 +1258,25 @@ function createMockD1(store: TableStore) {
             return { meta: checkAndInsertRow("models", modelObj, cleanSql, store) };
           }
 
+          // Soft-disable models
+          if (cleanSql.startsWith("UPDATE models SET status = 'disabled'")) {
+            const modelId = boundArgs[0];
+            const model = store.models.find((m) => m.model_id === modelId);
+            if (model) {
+              model.status = "disabled";
+              return { meta: { changes: 1 } };
+            }
+            return { meta: { changes: 0 } };
+          }
+
+          // DELETE FROM models
+          if (cleanSql.startsWith("DELETE FROM models WHERE model_id = ?")) {
+            const modelId = boundArgs[0];
+            const before = store.models.length;
+            store.models = store.models.filter((m) => m.model_id !== modelId);
+            return { meta: { changes: before - store.models.length } };
+          }
+
           // UPDATE models
           if (cleanSql.startsWith("UPDATE models SET")) {
             const modelId = boundArgs[boundArgs.length - 1];
@@ -1225,6 +1331,27 @@ function createMockD1(store: TableStore) {
               status: boundArgs[10] || "active"
             };
             return { meta: checkAndInsertRow("dag_templates", newRow, cleanSql, store) };
+          }
+
+          // UPDATE dag_templates status
+          if (cleanSql.startsWith("UPDATE dag_templates SET status = 'disabled'")) {
+            const templateId = boundArgs[0];
+            const tpl = store.dag_templates.find((t) => t.template_id === templateId);
+            if (tpl) {
+              tpl.status = "disabled";
+              return { meta: { changes: 1 } };
+            }
+            return { meta: { changes: 0 } };
+          }
+          if (cleanSql.startsWith("UPDATE dag_templates SET status = ?")) {
+            const newStatus = boundArgs[0];
+            const templateId = boundArgs[1];
+            const tpl = store.dag_templates.find((t) => t.template_id === templateId);
+            if (tpl) {
+              tpl.status = newStatus;
+              return { meta: { changes: 1 } };
+            }
+            return { meta: { changes: 0 } };
           }
 
           // DELETE FROM dag_templates
@@ -8300,6 +8427,26 @@ async function runIntegrationTests() {
     "Fell-back model must be competent for the text role"
   );
 
+  assert.equal(dagIncompetentModelFallback.nodes[0].unavailable_chosen_model_id, "flux-schnell");
+  const replacementStream = await executeDAGStream(
+    env,
+    dagIncompetentModelFallback,
+    {
+      ...envelope,
+      instruction_payload: "Test the replaced model",
+      assets_manifest: []
+    },
+    { userId: envelope.user_id || "tester" }
+  );
+  const replacementPlan = (await new Response(replacementStream).text())
+    .split("\n\n")
+    .find((frame) => frame.startsWith("event: dag_plan"));
+  assert.ok(replacementPlan);
+  const replacementNode = JSON.parse(replacementPlan.split("\ndata: ")[1]).nodes[0];
+  assert.equal(replacementNode.unavailable_chosen_model_id, "flux-schnell");
+  assert.equal(replacementNode.selected_model.model_id, assignedModel.model_id);
+  console.log("  [PASS] NM-REL-02 plan reports requested and actual model IDs");
+
   // 21.4 switch_model (and prompt injection) with incompatible/offlined base template must explicitly fail rather than silently swapping templates
   await assert.rejects(
     async () => {
@@ -9186,6 +9333,33 @@ async function runIntegrationTests() {
     expectedBaseRevision: null
   });
 
+  const frozenModel = frozenDagSample.nodes[1].selected_model;
+  const originalEndpoint = frozenModel.endpoint;
+  const replacementEndpoint = "@cf/qwen/qwen3.8-27b";
+  store.models.push({ ...frozenModel });
+  const adminRegistryToken = await signJWT(
+    { role: "admin", typ: "admin_session" },
+    await getAdminSigningSecret(env),
+    300
+  );
+  const replaceFrozenModelEndpoint = await handleAdminUpdateNode(
+    new Request(`https://nanomesh.local/api/admin/nodes/${frozenModel.model_id}`, {
+      method: "PATCH",
+      headers: {
+        Cookie: `admin_session=${adminRegistryToken}`,
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({ endpoint: replacementEndpoint })
+    }),
+    env,
+    frozenModel.model_id
+  );
+  assert.equal(replaceFrozenModelEndpoint.status, 200);
+  assert.equal(
+    store.models.find((m) => m.model_id === frozenModel.model_id)?.endpoint,
+    replacementEndpoint
+  );
+
   const tamperedContinueJwt = await signJWT(
     {
       jti: frozenHandoverId,
@@ -9243,12 +9417,36 @@ async function runIntegrationTests() {
       }
     })
   });
-  const validContRes = await handleChatContinue(validContReq, env);
-  assert.equal(validContRes.status, 200, "Valid (run_id, plan_hash) must resume cleanly");
-  const validContSse = await validContRes.text();
-  assert.ok(
-    validContSse.includes("event: dag_complete"),
-    `Resumed frozen plan must complete. Got SSE: ${validContSse}`
+  const resumedCalls: Array<{ endpoint: string; payload: string }> = [];
+  const originalAI = env.AI;
+  env.AI = {
+    async run(endpoint: string, payload: unknown) {
+      resumedCalls.push({ endpoint, payload: JSON.stringify(payload) });
+      return { response: "Frozen provider completion after administrator endpoint change." };
+    }
+  } as typeof env.AI;
+  try {
+    const validContRes = await handleChatContinue(validContReq, env);
+    assert.equal(validContRes.status, 200, "Valid (run_id, plan_hash) must resume cleanly");
+    const validContSse = await validContRes.text();
+    assert.ok(
+      validContSse.includes("event: dag_complete") &&
+        validContSse.includes('"state_committed":true'),
+      `Resumed frozen plan must complete and commit. Got SSE: ${validContSse}`
+    );
+    assert.deepEqual(
+      resumedCalls.map((call) => call.endpoint),
+      [originalEndpoint]
+    );
+    assert.match(resumedCalls[0].payload, /WebGPU Step 0 Frozen Output/);
+    assert.match(resumedCalls[0].payload, /FROZEN_PLAN_ORIGINAL_PROMPT/);
+    assert.doesNotMatch(resumedCalls[0].payload, /CLIENT_FORGED_PROMPT_SHOULD_NOT_WIN/);
+  } finally {
+    env.AI = originalAI;
+    store.models = store.models.filter((m) => m.model_id !== frozenModel.model_id);
+  }
+  console.log(
+    "  ✓ ADM-15 legacy WebGPU continuation executes the frozen endpoint and commits: PASSED"
   );
 
   console.log(
@@ -9614,6 +9812,19 @@ async function runIntegrationTests() {
   globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
     const url =
       typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    if (url.includes("api.mock-s25-matrix.com")) {
+      const content = "VPS model completed this matrix step.";
+      const payload = JSON.parse((init?.body as string) || "{}");
+      return payload.stream
+        ? new Response(
+            "data: " +
+              JSON.stringify({ choices: [{ delta: { content } }] }) +
+              "\n\n" +
+              "data: [DONE]\n\n",
+            { headers: { "Content-Type": "text/event-stream" } }
+          )
+        : Response.json({ choices: [{ message: { content } }] });
+    }
     if (url.includes("api.mock-s25-heavy.com")) {
       const bodyObj = JSON.parse((init?.body as string) || "{}");
       const msgs = bodyObj.messages || [];
@@ -9647,6 +9858,134 @@ async function runIntegrationTests() {
   };
 
   try {
+    // Exercise each pair through the real chat and continuation handlers.
+    const matrixModels = ["browser-matrix", "edge-matrix", "heavy-matrix"];
+    for (const [idx, id] of matrixModels.entries()) {
+      store.models.push({
+        model_id: id,
+        display_name: id,
+        status: "active",
+        inference_target: ["browser", "edge", "heavy"][idx],
+        endpoint: [
+          "onnx-community/fixture",
+          "@cf/fixture/matrix",
+          "https://api.mock-s25-matrix.com/v1/chat/completions"
+        ][idx],
+        api_format: idx === 2 ? "openai_compat" : "workers_ai",
+        modalities: '["text"]',
+        in_modalities: '["text"]',
+        out_modalities: '["text"]',
+        tags: '["#matrix"]',
+        context_window: 8192
+      });
+    }
+    const matrixRoles = ["matrix-head", "matrix-tail"];
+    for (const role_id of matrixRoles)
+      store.dag_roles.push({
+        role_id,
+        name_zh: role_id,
+        name_en: role_id,
+        in_modalities: '["text"]',
+        out_modalities: '["text"]',
+        requisition_tags: '["#matrix"]',
+        compensation_prompts: "{}"
+      });
+    store.dag_templates.push({
+      template_id: "tpl-matrix",
+      name_zh: "matrix",
+      name_en: "matrix",
+      status: "active",
+      role_sequence: JSON.stringify(matrixRoles),
+      head_modalities: '["text"]',
+      tail_modalities: '["text"]'
+    });
+    for (const head of matrixModels)
+      for (const tail of matrixModels) {
+        const userId = "matrix-" + head + "-" + tail;
+        store.users.push({
+          user_id: userId,
+          username: userId,
+          email: userId + "@example.test",
+          credits: 50,
+          token_version: 1
+        });
+        const token = await signJWT(
+          { userId, role: "user", tokenVersion: 1 },
+          env.JWT_SECRET,
+          3600
+        );
+        const headers = { "Content-Type": "application/json", Cookie: "session=" + token };
+        const envelope = {
+          ...testEnvelope9,
+          user_id: userId,
+          session_id: "sess-" + userId,
+          instruction_payload: "Summarize a short paragraph."
+        };
+        const call = (url: string, body: object) =>
+          new Request("https://nanomesh.local" + url, {
+            method: "POST",
+            headers,
+            body: JSON.stringify(body)
+          });
+        const response = await handleChat(
+          call("/api/chat", {
+            clientOpId: userId,
+            envelope,
+            reRouteMode: "switch_model",
+            chosenTemplateId: "tpl-matrix",
+            chosenRoleModels: { "matrix-head": head, "matrix-tail": tail },
+            capabilities: { webgpu_handover_v3: true }
+          }),
+          env
+        );
+        assert.equal(response.status, 200, userId);
+        let output = await response.text();
+        const events = (sse: string, name: string) =>
+          sse
+            .split("\n\n")
+            .filter((frame) => frame.startsWith("event: " + name + "\n"))
+            .map((frame) => JSON.parse(frame.split("\ndata: ")[1]));
+        if (head === "browser-matrix") {
+          const [handover] = events(output, "dag_handover");
+          assert.equal(handover?.model_id, head, userId);
+          const resumed = await handleContinueS25(
+            call("/api/chat/continue", {
+              envelope,
+              status: "success",
+              continuation_token: handover.continuation_token,
+              client_step_output: "Browser head text"
+            }),
+            env
+          );
+          assert.equal(resumed.status, 200, userId);
+          output = await resumed.text();
+        } else {
+          assert.ok(
+            events(output, "node_start").some((e) => e.model_id === head),
+            userId
+          );
+        }
+        if (tail === "browser-matrix") {
+          const [browserTail] = events(output, "client_exec_request");
+          assert.equal(browserTail?.model_id, tail, userId);
+          const commit = await handleCommitS25(
+            call("/api/session/" + envelope.session_id + "/commit", {
+              run_id: browserTail.run_id,
+              client_commit_token: browserTail.client_commit_token,
+              final_output: "Browser tail output"
+            }),
+            env,
+            envelope.session_id
+          );
+          assert.equal(commit.status, 200, userId);
+        } else
+          assert.ok(
+            events(output, "node_complete").some((e) => e.model_id === tail),
+            userId
+          );
+        assert.equal(events(output, "dag_complete").length, 1, userId);
+      }
+    console.log("  [PASS] ORCH-06 browser/Edge/VPS 3 x 3 scheduling and browser continuation");
     const sess25a = "sess_s25_flux_mid_heavy";
     const env25a: UnifiedProtocolEnvelope = {
       envelope_id: "env_s25a",
@@ -10416,8 +10755,546 @@ async function runIntegrationTests() {
     "  ✓ Scenario 25 (Multimodal Artifacts Across Light/Medium/Heavy Tiers & Arbitrary DAG Positions): PASSED"
   );
 
+  // -----------------------------------------------------------------------
+  // SCENARIO 26: Admin Console Hardening (ADM-01 ~ ADM-06)
+  // -----------------------------------------------------------------------
+  console.log("\n[Scenario 26] Admin Console Hardening (ADM-01 ~ ADM-06)");
+
+  // ADM-01: Retired endpoint (@cf/qwen/qwq-32b) cannot be directly re-activated without endpoint replacement
+  store.models.push({
+    model_id: "cf-qwq-32b-retired",
+    display_name: "QwQ-32B Retired",
+    provider: "Qwen",
+    endpoint: "@cf/qwen/qwq-32b",
+    modalities: '["text"]',
+    in_modalities: '["text"]',
+    out_modalities: '["text"]',
+    tags: '["#reasoning"]',
+    context_window: 8192,
+    max_concurrency: 10,
+    cost_per_1k_tokens: 1,
+    status: "inactive",
+    auth_mode: "none",
+    api_format: "workers_ai",
+    inference_target: "edge"
+  });
+
+  const disabledListRes = await handleAdminListNodes(
+    new Request("https://nanomesh.local/api/admin/nodes?filter=disabled", {
+      headers: adminReqHeaders
+    }),
+    env
+  );
+  assert.equal(disabledListRes.status, 200);
+  const disabledNodesData = (await disabledListRes.json()) as any;
+  const retiredListed = disabledNodesData.nodes.find(
+    (n: any) => n.model_id === "cf-qwq-32b-retired"
+  );
+  assert.ok(
+    retiredListed && retiredListed.is_retired === true,
+    "ADM-01: inactive retired node must appear in disabled filter with is_retired=true"
+  );
+
+  const reactivateRetiredRes = await handleAdminUpdateNode(
+    new Request("https://nanomesh.local/api/admin/nodes/cf-qwq-32b-retired", {
+      method: "PATCH",
+      headers: adminReqHeaders,
+      body: JSON.stringify({ status: "active" })
+    }),
+    env,
+    "cf-qwq-32b-retired"
+  );
+  assert.equal(
+    reactivateRetiredRes.status,
+    400,
+    "ADM-01: directly re-activating retired endpoint must be rejected with 400"
+  );
+
+  const replaceAndActivateRes = await handleAdminUpdateNode(
+    new Request("https://nanomesh.local/api/admin/nodes/cf-qwq-32b-retired", {
+      method: "PATCH",
+      headers: adminReqHeaders,
+      body: JSON.stringify({
+        endpoint: "@cf/qwen/qwen3.8-27b",
+        status: "active"
+      })
+    }),
+    env,
+    "cf-qwq-32b-retired"
+  );
+  assert.equal(
+    replaceAndActivateRes.status,
+    200,
+    "ADM-01: activating node after replacing retired endpoint must succeed"
+  );
+  store.models = store.models.filter((m) => m.model_id !== "cf-qwq-32b-retired");
+
+  // ADM-02: Creating node with existing model_id must return 409 Conflict instead of overwriting
+  const origBuiltInDisplay = store.models.find(
+    (m) => m.model_id === "cloud_vps_deepseek"
+  )?.display_name;
+  const dupCreateRes = await handleAdminCreateNode(
+    new Request("https://nanomesh.local/api/admin/nodes", {
+      method: "POST",
+      headers: adminReqHeaders,
+      body: JSON.stringify({
+        model_id: "cloud_vps_deepseek",
+        display_name: "Clobbered Name",
+        provider: "other",
+        endpoint: "https://other.example.com/v1",
+        modalities: ["text"],
+        inference_target: "heavy",
+        auth_mode: "none"
+      })
+    }),
+    env
+  );
+  assert.equal(dupCreateRes.status, 409, "ADM-02: duplicate model_id create must return 409");
+  assert.equal(
+    store.models.find((m) => m.model_id === "cloud_vps_deepseek")?.display_name,
+    origBuiltInDisplay,
+    "ADM-02: existing node data must not be overwritten"
+  );
+
+  // ADM-03: Disabled template reports is_active=false in list and keeps status='disabled' across metadata edits
+  const s26RoleId = "role_s26_audio_to_img";
+  store.dag_roles.push({
+    role_id: s26RoleId,
+    name_zh: "S26 专属音频生图岗",
+    name_en: "S26 Audio2Img Role",
+    in_modalities: '["audio"]',
+    out_modalities: '["image"]',
+    in_degree: 0,
+    out_degree: 0,
+    requisition_tags: '["#s26_unique_tag"]',
+    compensation_prompts: "{}"
+  });
+  store.models.push({
+    model_id: "m_s26_sole_candidate",
+    display_name: "S26 Sole Candidate",
+    provider: "Edge",
+    endpoint: "@cf/meta/llama-3.1-8b-instruct-fast",
+    modalities: '["audio","image"]',
+    in_modalities: '["audio"]',
+    out_modalities: '["image"]',
+    tags: '["#s26_unique_tag"]',
+    context_window: 8192,
+    max_concurrency: 10,
+    cost_per_1k_tokens: 1,
+    status: "active",
+    auth_mode: "none",
+    api_format: "workers_ai",
+    inference_target: "edge"
+  });
+  const createTplS26Res = await handleAdminCreateOrUpdateTemplate(
+    new Request("https://nanomesh.local/api/admin/templates", {
+      method: "POST",
+      headers: adminReqHeaders,
+      body: JSON.stringify({
+        template_id: "tpl_s26_adm03",
+        name_zh: "S26 模板初始",
+        name_en: "S26 Init",
+        role_sequence: [s26RoleId]
+      })
+    }),
+    env
+  );
+  assert.equal(createTplS26Res.status, 200);
+
+  const toggleDisableRes = await handleAdminToggleTemplate(
+    new Request("https://nanomesh.local/api/admin/templates/tpl_s26_adm03/toggle", {
+      method: "POST",
+      headers: adminReqHeaders,
+      body: JSON.stringify({ status: "disabled", is_active: 0 })
+    }),
+    env,
+    "tpl_s26_adm03"
+  );
+  assert.equal(toggleDisableRes.status, 200);
+
+  const listTplRes1 = await handleAdminListTemplates(
+    new Request("https://nanomesh.local/api/admin/templates", { headers: adminReqHeaders }),
+    env
+  );
+  const listTplJson1 = (await listTplRes1.json()) as any;
+  const listedDisabled = listTplJson1.templates.find((t: any) => t.template_id === "tpl_s26_adm03");
+  assert.equal(listedDisabled?.status, "disabled");
+  assert.equal(
+    listedDisabled?.is_active,
+    false,
+    "ADM-03: disabled template must report is_active=false even without SQLite is_active column"
+  );
+
+  // Edit only template name without sending status -> must stay disabled
+  const editTplRes = await handleAdminCreateOrUpdateTemplate(
+    new Request("https://nanomesh.local/api/admin/templates", {
+      method: "POST",
+      headers: adminReqHeaders,
+      body: JSON.stringify({
+        template_id: "tpl_s26_adm03",
+        name_zh: "S26 模板改名后",
+        role_sequence: [s26RoleId]
+      })
+    }),
+    env
+  );
+  assert.equal(editTplRes.status, 200);
+  const editTplData = (await editTplRes.json()) as any;
+  assert.equal(
+    editTplData.status,
+    "disabled",
+    "ADM-03: editing disabled template without explicit status must preserve disabled"
+  );
+  assert.equal(
+    store.dag_templates.find((t) => t.template_id === "tpl_s26_adm03")?.status,
+    "disabled"
+  );
+
+  // Re-enable template to exercise ADM-06 reverse dependency check
+  const reenableTplRes = await handleAdminToggleTemplate(
+    new Request("https://nanomesh.local/api/admin/templates/tpl_s26_adm03/toggle", {
+      method: "POST",
+      headers: adminReqHeaders,
+      body: JSON.stringify({ status: "active" })
+    }),
+    env,
+    "tpl_s26_adm03"
+  );
+  assert.equal(reenableTplRes.status, 200);
+
+  // ADM-06: Disabling or deleting sole competent node without cascade flag returns 409 + affected_templates
+  const disableSoleBlockedRes = await handleAdminUpdateNode(
+    new Request("https://nanomesh.local/api/admin/nodes/m_s26_sole_candidate", {
+      method: "PATCH",
+      headers: adminReqHeaders,
+      body: JSON.stringify({ status: "disabled" })
+    }),
+    env,
+    "m_s26_sole_candidate"
+  );
+  assert.equal(
+    disableSoleBlockedRes.status,
+    409,
+    "ADM-06: disabling sole competent node must be blocked with 409 when active template depends on it"
+  );
+  const disableSoleErr = (await disableSoleBlockedRes.json()) as any;
+  assert.equal(disableSoleErr.code, "DEPENDENT_TEMPLATES_AFFECTED");
+  assert.ok(
+    disableSoleErr.affected_templates.some((t: any) => t.template_id === "tpl_s26_adm03"),
+    "ADM-06: 409 payload must list affected template"
+  );
+
+  // Delete without cascade flag is also blocked
+  const delSoleBlockedRes = await handleAdminDeleteNode(
+    new Request("https://nanomesh.local/api/admin/nodes/m_s26_sole_candidate?permanent=true", {
+      method: "DELETE",
+      headers: adminReqHeaders
+    }),
+    env,
+    "m_s26_sole_candidate"
+  );
+  assert.equal(
+    delSoleBlockedRes.status,
+    409,
+    "ADM-06: deleting sole competent node must return 409"
+  );
+
+  // ADM-06a: Editing modalities of sole active node while keeping status='active' must also return 409
+  const editModBlockedRes = await handleAdminUpdateNode(
+    new Request("https://nanomesh.local/api/admin/nodes/m_s26_sole_candidate", {
+      method: "PATCH",
+      headers: adminReqHeaders,
+      body: JSON.stringify({
+        in_modalities: ["text"],
+        out_modalities: ["text"],
+        status: "active"
+      })
+    }),
+    env,
+    "m_s26_sole_candidate"
+  );
+  assert.equal(
+    editModBlockedRes.status,
+    409,
+    "ADM-06a: removing required modality from active sole candidate must return 409"
+  );
+  const editModErr = (await editModBlockedRes.json()) as any;
+  assert.equal(editModErr.code, "DEPENDENT_TEMPLATES_AFFECTED");
+  assert.ok(editModErr.affected_templates.some((t: any) => t.template_id === "tpl_s26_adm03"));
+
+  // ADM-06b: Existing already-broken active template must NOT block disabling an unrelated node
+  store.dag_roles.push({
+    role_id: "role_s26_already_broken",
+    name_zh: "S26 既已失效岗",
+    name_en: "S26 Broken",
+    in_modalities: '["audio"]',
+    out_modalities: '["audio"]',
+    in_degree: 0,
+    out_degree: 0,
+    requisition_tags: '["#s26_broken"]',
+    compensation_prompts: "{}"
+  });
+  store.dag_templates.push({
+    template_id: "tpl_s26_already_broken",
+    name_zh: "S26 既已失效模板",
+    name_en: "S26 Already Broken",
+    desc_zh: "",
+    desc_en: "",
+    head_modalities: '["audio"]',
+    tail_modalities: '["audio"]',
+    roles: "[]",
+    role_sequence: '["role_s26_already_broken"]',
+    priority: 1,
+    status: "active"
+  });
+  store.models.push({
+    model_id: "m_s26_unrelated",
+    display_name: "Unrelated Node",
+    provider: "Edge",
+    endpoint: "@cf/meta/llama-3.1-8b-instruct-fast",
+    modalities: '["text"]',
+    in_modalities: '["text"]',
+    out_modalities: '["text"]',
+    tags: '["#chat"]',
+    context_window: 8192,
+    max_concurrency: 10,
+    cost_per_1k_tokens: 1,
+    status: "active",
+    auth_mode: "none",
+    api_format: "workers_ai",
+    inference_target: "edge"
+  });
+  const disableUnrelatedRes = await handleAdminUpdateNode(
+    new Request("https://nanomesh.local/api/admin/nodes/m_s26_unrelated", {
+      method: "PATCH",
+      headers: adminReqHeaders,
+      body: JSON.stringify({ status: "disabled" })
+    }),
+    env,
+    "m_s26_unrelated"
+  );
+  assert.equal(
+    disableUnrelatedRes.status,
+    200,
+    "ADM-06b: disabling unrelated node must not be blocked by pre-existing broken templates"
+  );
+  store.models = store.models.filter((m) => m.model_id !== "m_s26_unrelated");
+  store.dag_templates = store.dag_templates.filter(
+    (t) => t.template_id !== "tpl_s26_already_broken"
+  );
+  store.dag_roles = store.dag_roles.filter((r) => r.role_id !== "role_s26_already_broken");
+
+  // With cascade_disable=true / cascade_disable_templates=true, node and dependent template both disable cleanly
+  const disableCascadeRes = await handleAdminUpdateNode(
+    new Request("https://nanomesh.local/api/admin/nodes/m_s26_sole_candidate", {
+      method: "PATCH",
+      headers: adminReqHeaders,
+      body: JSON.stringify({ status: "disabled", cascade_disable_templates: true })
+    }),
+    env,
+    "m_s26_sole_candidate"
+  );
+  assert.equal(disableCascadeRes.status, 200);
+  const cascadeJson = (await disableCascadeRes.json()) as any;
+  assert.ok(cascadeJson.disabled_templates.includes("tpl_s26_adm03"));
+  assert.equal(
+    store.dag_templates.find((t) => t.template_id === "tpl_s26_adm03")?.status,
+    "disabled",
+    "ADM-06: cascade disable must update dependent template status to disabled"
+  );
+
+  // Cleanup temp S26 role/template/node
+  await handleAdminDeleteNode(
+    new Request("https://nanomesh.local/api/admin/nodes/m_s26_sole_candidate?permanent=true", {
+      method: "DELETE",
+      headers: adminReqHeaders
+    }),
+    env,
+    "m_s26_sole_candidate"
+  );
+  store.dag_templates = store.dag_templates.filter((t) => t.template_id !== "tpl_s26_adm03");
+  store.dag_roles = store.dag_roles.filter((r) => r.role_id !== s26RoleId);
+
+  // ADM-04: Explicit asymmetric in_modalities / out_modalities contract & legacy modalities sync
+  const createAsymRes = await handleAdminCreateNode(
+    new Request("https://nanomesh.local/api/admin/nodes", {
+      method: "POST",
+      headers: adminReqHeaders,
+      body: JSON.stringify({
+        model_id: "m_s26_asym_mod",
+        display_name: "Asymmetric Flux",
+        provider: "CF",
+        endpoint: "@cf/black-forest-labs/flux-1-schnell",
+        in_modalities: ["text"],
+        out_modalities: ["image"],
+        tags: ["#image_generation"],
+        inference_target: "edge",
+        auth_mode: "none"
+      })
+    }),
+    env
+  );
+  assert.equal(createAsymRes.status, 200);
+  const asymNode = store.models.find((m) => m.model_id === "m_s26_asym_mod");
+  assert.deepEqual(JSON.parse(asymNode.in_modalities), ["text"]);
+  assert.deepEqual(JSON.parse(asymNode.out_modalities), ["image"]);
+  assert.deepEqual(JSON.parse(asymNode.modalities), ["text", "image"]);
+
+  // Updating in_modalities & out_modalities keeps modalities union consistent
+  const patchAsymRes = await handleAdminUpdateNode(
+    new Request("https://nanomesh.local/api/admin/nodes/m_s26_asym_mod", {
+      method: "PATCH",
+      headers: adminReqHeaders,
+      body: JSON.stringify({
+        in_modalities: ["text", "image"],
+        out_modalities: ["text"]
+      })
+    }),
+    env,
+    "m_s26_asym_mod"
+  );
+  assert.equal(patchAsymRes.status, 200);
+  assert.deepEqual(JSON.parse(asymNode.in_modalities), ["text", "image"]);
+  assert.deepEqual(JSON.parse(asymNode.out_modalities), ["text"]);
+  assert.deepEqual(JSON.parse(asymNode.modalities), ["text", "image"]);
+  store.models = store.models.filter((m) => m.model_id !== "m_s26_asym_mod");
+
+  // ADM-05: Credential validation for jwt_ephemeral & bearer_static + explicit clear_auth_secret
+  const prevHeavySecret = (env as any).HEAVY_JWT_SECRET;
+  (env as any).HEAVY_JWT_SECRET = "";
+  try {
+    const createJwtNoSecretRes = await handleAdminCreateNode(
+      new Request("https://nanomesh.local/api/admin/nodes", {
+        method: "POST",
+        headers: adminReqHeaders,
+        body: JSON.stringify({
+          model_id: "m_s26_jwt_nosecret",
+          display_name: "VPS Without Secret",
+          provider: "private-vps",
+          endpoint: "https://my-real-vps.example.com/v1/chat/completions",
+          inference_target: "heavy",
+          api_format: "openai_compat",
+          auth_mode: "jwt_ephemeral",
+          status: "active"
+        })
+      }),
+      env
+    );
+    assert.equal(
+      createJwtNoSecretRes.status,
+      400,
+      "ADM-05: active jwt_ephemeral node without node secret or HEAVY_JWT_SECRET must be rejected"
+    );
+
+    // Same node saved as disabled is allowed pending credential configuration
+    const createJwtDisabledRes = await handleAdminCreateNode(
+      new Request("https://nanomesh.local/api/admin/nodes", {
+        method: "POST",
+        headers: adminReqHeaders,
+        body: JSON.stringify({
+          model_id: "m_s26_jwt_nosecret",
+          display_name: "VPS Pending Secret",
+          provider: "private-vps",
+          endpoint: "https://my-real-vps.example.com/v1/chat/completions",
+          inference_target: "heavy",
+          api_format: "openai_compat",
+          auth_mode: "jwt_ephemeral",
+          status: "disabled"
+        })
+      }),
+      env
+    );
+    assert.equal(createJwtDisabledRes.status, 200);
+
+    // Bearer static active without secret rejected
+    const createBearerNoSecretRes = await handleAdminCreateNode(
+      new Request("https://nanomesh.local/api/admin/nodes", {
+        method: "POST",
+        headers: adminReqHeaders,
+        body: JSON.stringify({
+          model_id: "m_s26_bearer_nosecret",
+          display_name: "Gemini No Key",
+          provider: "google-ai",
+          endpoint: "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash",
+          inference_target: "heavy",
+          api_format: "google_ai",
+          auth_mode: "bearer_static",
+          status: "active"
+        })
+      }),
+      env
+    );
+    assert.equal(
+      createBearerNoSecretRes.status,
+      400,
+      "ADM-05: active bearer_static node without auth_secret must be rejected"
+    );
+
+    // Supplying secret enables active; clearing secret with clear_auth_secret=true clears DB field and blocks active
+    const addSecretAndActivate = await handleAdminUpdateNode(
+      new Request("https://nanomesh.local/api/admin/nodes/m_s26_jwt_nosecret", {
+        method: "PATCH",
+        headers: adminReqHeaders,
+        body: JSON.stringify({ auth_secret: "heavy-node-key-123", status: "active" })
+      }),
+      env,
+      "m_s26_jwt_nosecret"
+    );
+    assert.equal(addSecretAndActivate.status, 200);
+
+    const clearWhileActiveRes = await handleAdminUpdateNode(
+      new Request("https://nanomesh.local/api/admin/nodes/m_s26_jwt_nosecret", {
+        method: "PATCH",
+        headers: adminReqHeaders,
+        body: JSON.stringify({ clear_auth_secret: true, status: "active" })
+      }),
+      env,
+      "m_s26_jwt_nosecret"
+    );
+    assert.equal(
+      clearWhileActiveRes.status,
+      400,
+      "ADM-05: clearing secret while keeping jwt_ephemeral active without HEAVY_JWT_SECRET must fail"
+    );
+
+    const clearAndDisableRes = await handleAdminUpdateNode(
+      new Request("https://nanomesh.local/api/admin/nodes/m_s26_jwt_nosecret", {
+        method: "PATCH",
+        headers: adminReqHeaders,
+        body: JSON.stringify({ clear_auth_secret: true, status: "disabled" })
+      }),
+      env,
+      "m_s26_jwt_nosecret"
+    );
+    assert.equal(clearAndDisableRes.status, 200);
+    assert.equal(
+      store.models.find((m) => m.model_id === "m_s26_jwt_nosecret")?.auth_secret,
+      null,
+      "ADM-05: clear_auth_secret=true must clear stored secret to null"
+    );
+  } finally {
+    (env as any).HEAVY_JWT_SECRET = prevHeavySecret;
+    store.models = store.models.filter((m) => m.model_id !== "m_s26_jwt_nosecret");
+  }
+
+  // Static sanity check for public/admin.html form contracts
+  const adminHtmlSrc = fs.readFileSync("public/admin.html", "utf8");
+  assert.ok(
+    !adminHtmlSrc.includes("/models/smollm2-135m-q4f16.onnx"),
+    "ADM-02: admin.html must not contain non-existent local ONNX file path"
+  );
+  assert.ok(
+    adminHtmlSrc.includes("in-modality-text") &&
+      adminHtmlSrc.includes("out-modality-text") &&
+      adminHtmlSrc.includes("clear_auth_secret") &&
+      adminHtmlSrc.includes("DEPENDENT_TEMPLATES_AFFECTED"),
+    "ADM-04/05/06: admin.html must expose split in/out modalities, clear_auth_secret, and cascade template confirmation"
+  );
+
+  console.log("  ✓ Scenario 26 (Admin Console Hardening ADM-01 ~ ADM-06): PASSED");
+
   console.log("\n==================================================");
-  console.log("   🎉 ALL 24 INTEGRATION SCENARIOS PASSED (100%)! ");
+  console.log("   🎉 ALL 25 INTEGRATION SCENARIOS PASSED (100%)! ");
   console.log("==================================================");
 }
 

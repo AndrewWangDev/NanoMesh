@@ -1,5 +1,6 @@
 // src/orchestration/signature.ts
 import { Env } from "../types";
+import type { ModelMetadata } from "./types";
 
 /**
  * Computes tenant & session-scoped deterministic SHA-256 hash:
@@ -11,12 +12,32 @@ export async function computeDeterministicSignature(
   inputSourceDigest: string,
   injectedPrompt: string,
   userId: string = "anonymous",
-  sessionId: string = "default-session"
+  sessionId: string = "default-session",
+  executionModel?: ModelMetadata
 ): Promise<string> {
   const safeUser = userId || "anonymous";
   const safeSession = sessionId || "default-session";
   const modelSignature = modelId === "cf-moondream-9b" ? modelId + ":query-v2" : modelId;
-  const raw = `${safeUser}::${safeSession}::${roleId}::${modelSignature}::${inputSourceDigest}::${injectedPrompt}`;
+  // Saved plans without a cache version still address the original namespace.
+  const raw = executionModel
+    ? JSON.stringify([
+        "node-result-v2",
+        safeUser,
+        safeSession,
+        roleId,
+        modelSignature,
+        inputSourceDigest,
+        injectedPrompt,
+        executionModel.endpoint,
+        executionModel.inference_target,
+        executionModel.api_format,
+        executionModel.auth_mode,
+        executionModel.browser_runtime,
+        executionModel.context_window,
+        executionModel.in_modalities,
+        executionModel.out_modalities
+      ])
+    : `${safeUser}::${safeSession}::${roleId}::${modelSignature}::${inputSourceDigest}::${injectedPrompt}`;
   const msgUint8 = new TextEncoder().encode(raw);
   const hashBuffer = await crypto.subtle.digest("SHA-256", msgUint8);
   const hashArray = Array.from(new Uint8Array(hashBuffer));

@@ -270,7 +270,10 @@ export async function handleAdminSendNotification(req: Request, env: Env): Promi
     actionPayload?: string;
   };
 
-  const target = body.target || "all";
+  const target = body.target;
+  if (target !== "all" && target !== "user") {
+    return Response.json({ error: "Target must be 'all' or 'user'" }, { status: 400 });
+  }
   let targetUserId: string | null = null;
 
   if (target === "user") {

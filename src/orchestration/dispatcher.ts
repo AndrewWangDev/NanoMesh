@@ -23,7 +23,11 @@ import {
 } from "./types";
 import { signHeavyNodeToken, signJWT } from "../auth/jwt";
 import { checkAndNotifyLowBalance } from "../api/notifications";
-import { buildPublicSessionSnapshot, VerifyAssetAccessResult } from "../api/session";
+import {
+  reservePhaseCredits,
+  buildPublicSessionSnapshot,
+  VerifyAssetAccessResult
+} from "../api/session";
 
 export interface ExecutionOptions {
   userId: string;
@@ -34,6 +38,7 @@ export interface ExecutionOptions {
   injectedUpstreamText?: string;
   continuationHandshakeId?: string;
   billingPhaseLabel?: string;
+  billingRunId?: string;
   allowStandbyFailover?: boolean;
   runId?: string;
   planHash?: string;
@@ -42,6 +47,7 @@ export interface ExecutionOptions {
   consumedAssetIds?: string[];
   initialPerceptualUpdates?: PerceptualCacheEntry[];
   verifyAssetAccess?: (asset: AssetDescriptor) => Promise<boolean | VerifyAssetAccessResult>;
+  onRenewExecutionLock?: () => Promise<boolean>;
   onStepOutputsPersist?: (outputs: Record<string, string>) => Promise<void>;
   onIssueBrowserTailToken?: () => Promise<string>;
   onRegisterStagingAsset?: (info: {
@@ -130,21 +136,32 @@ async function computeSha256BytesHex(buffer: ArrayBuffer): Promise<string> {
 async function runWithConcurrencyLimit<T, R>(
   items: T[],
   limit: number,
-  worker: (item: T, index: number) => Promise<R>
+  worker: (item: T, index: number) => Promise<R>,
+  onFailure: () => void
 ): Promise<R[]> {
   const cap = Math.max(1, Math.min(limit, items.length || 1));
   const results = new Array<R>(items.length);
   let cursor = 0;
+  let failed = false;
+  let firstError: unknown;
 
   async function runWorker() {
-    while (true) {
-      const myIdx = cursor++;
-      if (myIdx >= items.length) break;
-      results[myIdx] = await worker(items[myIdx], myIdx);
+    while (!failed && cursor < items.length) {
+      const index = cursor++;
+      try {
+        results[index] = await worker(items[index], index);
+      } catch (error) {
+        if (!failed) {
+          failed = true;
+          firstError = error;
+          onFailure();
+        }
+      }
     }
   }
 
   await Promise.all(Array.from({ length: cap }, () => runWorker()));
+  if (failed) throw firstError;
   return results;
 }
 
@@ -749,6 +766,7 @@ async function parseAIResponse(
     let visionAnswer = "";
     let rawAccumulated = "";
     let receivedDone = false;
+    let streamError: string | undefined;
     let finishReason: string | null = null;
     const streamStartedAt = Date.now();
 
@@ -765,7 +783,13 @@ async function parseAIResponse(
         const parsed = JSON.parse(payloadStr);
         const items = Array.isArray(parsed) ? parsed : [parsed];
         for (const it of items) {
-          const itemFinishReason = it?.choices?.[0]?.finish_reason;
+          const upstreamError = it?.error;
+          if (upstreamError) streamError = "上游返回流式错误";
+          const itemFinishReason =
+            it?.choices?.[0]?.finish_reason ??
+            it?.chunk?.finish_reason ??
+            it?.finish_reason ??
+            it?.candidates?.[0]?.finishReason;
           if (typeof itemFinishReason === "string" && itemFinishReason) {
             finishReason = itemFinishReason;
           }
@@ -819,7 +843,8 @@ async function parseAIResponse(
           receivedDone = true;
           streamBuffer = "";
         }
-        if (receivedDone) {
+        if (streamError) throw new Error(streamError);
+        if (receivedDone || finishReason) {
           // Stop reading immediately on OpenAI [DONE] sentinel so post-DONE socket resets never discard completed output.
           decoder.decode();
           await reader.cancel().catch(() => {});
@@ -831,6 +856,14 @@ async function parseAIResponse(
         consumeSseLine(streamBuffer);
       }
 
+      if (streamError) throw new Error(streamError);
+      if (!receivedDone && !finishReason) throw new Error("上游流在返回结束信号前关闭");
+      if (
+        finishReason &&
+        /^(error|cancelled|canceled|content_filter|safety)$/i.test(finishReason)
+      ) {
+        throw new Error("上游未完成生成（" + finishReason + "）");
+      }
       if (visionAnswer) return sanitizeLLMOutput(visionAnswer);
       if (text.trim()) return sanitizeLLMOutput(text);
       if (latestAnswer.trim()) return sanitizeLLMOutput(latestAnswer);
@@ -920,6 +953,9 @@ export async function executeDAGStream(
   const encoder = new TextEncoder();
   const abortController = new AbortController();
   let heartbeatTimer: any = null;
+  let leaseTimer: ReturnType<typeof setInterval> | undefined;
+  let leaseLost = false;
+  let parallelBatchFailed = false;
   let isStreamCancelled = false;
   let isStreamSettledOrHandedOver = false;
   let hasEmittedTokens = false;
@@ -931,6 +967,25 @@ export async function executeDAGStream(
     (options.continuationHandshakeId
       ? `resume_${options.continuationHandshakeId}`
       : "initial_stream");
+  async function reserveAdditional(amount: number, operationId: string) {
+    if (options.billingRunId)
+      return (
+        (await reservePhaseCredits(
+          env,
+          options.userId,
+          options.billingRunId,
+          billingPhaseKey,
+          operationId,
+          amount
+        )) === "reserved"
+      );
+    const result = await env.DB.prepare(
+      "UPDATE users SET credits = credits - ? WHERE user_id = ? AND credits >= ?"
+    )
+      .bind(amount, options.userId, amount)
+      .run();
+    return !!result.meta.changes;
+  }
   let phaseSettlement: Promise<"settled" | "pending" | "unconfirmed"> | undefined;
 
   function settlePhase(actualCost: number, detailLabel: string) {
@@ -1005,6 +1060,24 @@ export async function executeDAGStream(
         }
       }, 2500);
 
+      const renewLease = options.onRenewExecutionLock;
+      if (renewLease) {
+        let renewing = false;
+        leaseTimer = setInterval(async () => {
+          if (renewing || isStreamCancelled || isStreamSettledOrHandedOver) return;
+          renewing = true;
+          try {
+            if (!(await renewLease()) && !isStreamCancelled && !isStreamSettledOrHandedOver) {
+              leaseLost = true;
+              abortController.abort();
+            }
+          } catch (err) {
+            console.warn("[Dispatcher] Failed to renew the execution lock:", err);
+          } finally {
+            renewing = false;
+          }
+        }, 25000);
+      }
       let upstreamOutput = options.injectedUpstreamText || "";
       totalCost = 0;
       const startTime = Date.now();
@@ -1037,6 +1110,7 @@ export async function executeDAGStream(
               parallel_group: n.parallel_group,
               is_reducer: !!n.is_reducer,
               perceptual_cache_hit: !!n.perceptual_cache_hit,
+              unavailable_chosen_model_id: n.unavailable_chosen_model_id,
               bound_assets: (n.claimed_assets || []).map((a) => ({
                 asset_id: a.asset_id,
                 filename: a.filename || a.asset_id,
@@ -1288,14 +1362,17 @@ export async function executeDAGStream(
           await options.onStepOutputsPersist(serialized);
         }
 
-        async function issueHandoverCredentials(nextStepIdx: number): Promise<{
+        async function issueHandoverCredentials(
+          nextStepIdx: number,
+          expiresIn: number
+        ): Promise<{
           handshakeId: string;
           continuationToken: string;
         }> {
           await persistHandoverBundleState();
 
           const handshakeId = crypto.randomUUID();
-          const expiresAt = new Date(Date.now() + 300 * 1000).toISOString();
+          const expiresAt = new Date(Date.now() + expiresIn * 1000).toISOString();
           await env.DB.prepare(
             `INSERT INTO dag_handshakes 
              (handshake_id, user_id, session_id, template_id, next_step, status, expires_at)
@@ -1330,7 +1407,7 @@ export async function executeDAGStream(
               ...(options.planHash ? { ph: options.planHash } : {})
             },
             env.JWT_SECRET,
-            300
+            expiresIn
           );
           return { handshakeId, continuationToken };
         }
@@ -1398,6 +1475,10 @@ export async function executeDAGStream(
           isParallelMember: boolean,
           stepUpstreamOutput: string
         ): Promise<{ output: string; handedOver?: boolean }> {
+          const assertBatchRunning = () => {
+            if (parallelBatchFailed) throw new Error("同批并行节点已失败");
+          };
+          assertBatchRunning();
           const nodeId = node.node_id || node.role.role_id;
           const parentNode =
             node.stage_group === "evidence_prep"
@@ -1443,6 +1524,13 @@ export async function executeDAGStream(
               node_index: idx,
               duration_ms: 0,
               cache_hit: true,
+              ...(node.claimed_assets?.some(
+                (asset) =>
+                  asset.bind_mode === "CACHED_TEXT" &&
+                  (asset.modality === "image" || asset.modality === "audio")
+              )
+                ? { cache_source: "historical_asset" }
+                : {}),
               cost: 0
             });
             nodeOutputs.set(nodeId, { text: cachedStr, node, model: node.selected_model });
@@ -1696,7 +1784,13 @@ export async function executeDAGStream(
           }
 
           // Compute input digest including mounted asset provenance & inherited context slices
-          const assetDigests = nodeCtx.claimed_assets.map((a) => a.source_digest).join("|");
+          const assetDigests = nodeCtx.claimed_assets
+            .map((a) =>
+              node.role.original_media
+                ? JSON.stringify([node.role.original_media, a.asset_id, a.source_digest])
+                : a.source_digest
+            )
+            .join("|");
           const contextDigest = inheritedSlices
             .map((s) => `${s.branch_id}:${s.commit_id || s.summary.slice(0, 64)}`)
             .join("|");
@@ -1714,7 +1808,8 @@ export async function executeDAGStream(
             inputDigest,
             fullPrompt,
             scopedUserId,
-            scopedSessionId
+            scopedSessionId,
+            dag.node_cache_version === 2 ? node.selected_model : undefined
           );
 
           // Verify claimed asset ownership BEFORE any cache lookup or R2 read (PLAN-03)
@@ -1745,6 +1840,7 @@ export async function executeDAGStream(
             sourceLabel: string,
             usedPrompt: string
           ): Promise<string> {
+            assertBatchRunning();
             const generatedAssetId = crypto.randomUUID();
             const safeUserId = options.userId || envelope.user_id || "anonymous";
             const cleanSessionId = (envelope.session_id || "session")
@@ -1760,6 +1856,7 @@ export async function executeDAGStream(
                 fileSize: imageBuffer.byteLength
               });
             }
+            assertBatchRunning();
             if (env.R2) {
               await env.R2.put(newAssetKey, imageBuffer, {
                 httpMetadata: { contentType: "image/png" },
@@ -1773,6 +1870,7 @@ export async function executeDAGStream(
             }
 
             const imgDigestHex = await computeSha256BytesHex(imageBuffer);
+            assertBatchRunning();
             const mediaArtifact: MediaArtifact = {
               asset_id: generatedAssetId,
               modality: "image",
@@ -1818,12 +1916,14 @@ export async function executeDAGStream(
               source_digest: a.source_digest
             }));
 
+            const handoverSeconds = browserModel.model_id === "browser-janus-pro-1b" ? 900 : 300;
+            if (leaseLost) throw new Error("会话执行占用已失效");
             if (isTailNode) {
               await settlePhaseCreditsBeforeHandover(idx);
               let continuationToken: string | undefined = undefined;
               let handshakeId: string | undefined = undefined;
               if (remainingStandbyCount > 0) {
-                const creds = await issueHandoverCredentials(idx + 1);
+                const creds = await issueHandoverCredentials(idx + 1, handoverSeconds);
                 handshakeId = creds.handshakeId;
                 continuationToken = creds.continuationToken;
               } else if (
@@ -1846,6 +1946,8 @@ export async function executeDAGStream(
                 model_id: browserModel.model_id,
                 model_name: browserModel.display_name,
                 endpoint: browserModel.endpoint,
+                input_modalities: node.role.in_modalities,
+                output_modalities: node.role.out_modalities,
                 system_prompt: guardedBrowserSysPrompt,
                 user_prompt: guardedBrowserPrompt,
                 raw_upstream_output: nodeCtx.upstream_text,
@@ -1861,7 +1963,10 @@ export async function executeDAGStream(
             }
 
             await settlePhaseCreditsBeforeHandover(idx);
-            const { handshakeId, continuationToken } = await issueHandoverCredentials(idx + 1);
+            const { handshakeId, continuationToken } = await issueHandoverCredentials(
+              idx + 1,
+              handoverSeconds
+            );
             sendEvent("dag_handover", {
               handshake_id: handshakeId,
               continuation_token: continuationToken,
@@ -1874,12 +1979,15 @@ export async function executeDAGStream(
               model_id: browserModel.model_id,
               model_name: browserModel.display_name,
               endpoint: browserModel.endpoint,
+              input_modalities: node.role.in_modalities,
+              output_modalities: node.role.out_modalities,
               system_prompt: guardedBrowserSysPrompt,
               user_prompt: guardedBrowserPrompt,
               raw_upstream_output: nodeCtx.upstream_text,
               is_tail_node: false,
               ...(isFailoverDispatch ? { was_failover: true } : {}),
-              expires_in: 300,
+              run_id: options.runId,
+              expires_in: handoverSeconds,
               claimed_assets: serializedClaimed
             });
             return { handedOver: true };
@@ -1908,13 +2016,12 @@ export async function executeDAGStream(
                 if (cloudStandby) {
                   const standbyCost = calculateExpectedNodeCost(cloudStandby);
                   if (standbyCost > 0) {
-                    const reserveResult = await env.DB.prepare(
-                      "UPDATE users SET credits = credits - ? WHERE user_id = ? AND credits >= ?"
-                    )
-                      .bind(standbyCost, options.userId, standbyCost)
-                      .run();
-
-                    if (!reserveResult.meta.changes || reserveResult.meta.changes === 0) {
+                    if (
+                      !(await reserveAdditional(
+                        standbyCost,
+                        "handover:" + nodeId + ":" + cloudStandby.model_id
+                      ))
+                    ) {
                       sendEvent("error", {
                         message: `当前可用积分不足，无法降级调用云端备用模型【${cloudStandby.display_name}】（需 ${standbyCost} 积分），请先充值。`
                       });
@@ -1934,7 +2041,8 @@ export async function executeDAGStream(
                     inputDigest,
                     fullPrompt,
                     scopedUserId,
-                    scopedSessionId
+                    scopedSessionId,
+                    dag.node_cache_version === 2 ? node.selected_model : undefined
                   );
                 } else {
                   sendEvent("error", {
@@ -2083,6 +2191,7 @@ export async function executeDAGStream(
                 : 0;
 
             for (let attemptIdx = 0; attemptIdx < candidateModels.length; attemptIdx++) {
+              assertBatchRunning();
               const currentCandidate = candidateModels[attemptIdx];
               const endpoint = currentCandidate.endpoint;
               let candidateDidStreamChunks = false;
@@ -2092,12 +2201,12 @@ export async function executeDAGStream(
                 const candidateCost = calculateExpectedNodeCost(currentCandidate);
                 if (candidateCost > reservedForCurrentNode) {
                   const extraCostNeeded = candidateCost - reservedForCurrentNode;
-                  const extraReserve = await env.DB.prepare(
-                    "UPDATE users SET credits = credits - ? WHERE user_id = ? AND credits >= ?"
-                  )
-                    .bind(extraCostNeeded, options.userId, extraCostNeeded)
-                    .run();
-                  if (!extraReserve.meta.changes || extraReserve.meta.changes === 0) {
+                  if (
+                    !(await reserveAdditional(
+                      extraCostNeeded,
+                      "standby:" + nodeId + ":" + currentCandidate.model_id
+                    ))
+                  ) {
                     candidateErrors.push(
                       `[${currentCandidate.display_name}]: 可用积分不足（容灾升级需补足 ${extraCostNeeded} 积分）`
                     );
@@ -2109,6 +2218,7 @@ export async function executeDAGStream(
                 }
               }
 
+              assertBatchRunning();
               // Dynamic client-side delegation protocol:
               // If candidate is a client-side WebGPU model, dispatch via client delegation protocol
               if (currentCandidate.inference_target === "browser") {
@@ -2216,6 +2326,7 @@ export async function executeDAGStream(
                 };
 
                 const builtMessages = buildDownstreamMessages(downstreamParts, currentCandidate);
+                assertBatchRunning();
 
                 if (endpoint.startsWith("http")) {
                   if (!isSafeExternalUrl(endpoint)) {
@@ -2282,6 +2393,7 @@ export async function executeDAGStream(
                     roleId: node.role.role_id
                   });
 
+                  assertBatchRunning();
                   const fRes = await callWithTimeout(
                     async (callSignal) => {
                       const res = await fetch(targetUrl, {
@@ -2322,7 +2434,12 @@ export async function executeDAGStream(
                     (m) => m === "image" || m === "audio"
                   );
                   let parsed = "";
-                  if (isTailNode && fRes.body && !isMediaOut) {
+                  if (
+                    isTailNode &&
+                    fRes.body &&
+                    !isMediaOut &&
+                    !fRes.headers.get("Content-Type")?.includes("application/json")
+                  ) {
                     parsed = await parseAIResponse(
                       fRes.body,
                       (chunkText) => {
@@ -2677,6 +2794,8 @@ export async function executeDAGStream(
                   }
                 }
               } catch (execErr: any) {
+                assertBatchRunning();
+                if (leaseLost) throw new Error("会话执行占用已失效");
                 if (execErr.message?.includes("[SECURITY_REJECTED]")) {
                   throw execErr;
                 }
@@ -2703,6 +2822,8 @@ export async function executeDAGStream(
             }
 
             // 6. Fail-fast: if all top candidate models in role pool failed, terminate without arbitrary fallback
+            if (leaseLost) throw new Error("会话执行占用已失效");
+            assertBatchRunning();
             if (!isExecutionSuccess || !nodeOutput.trim()) {
               exhaustedPool = {
                 role: node.role.name_zh,
@@ -2743,8 +2864,10 @@ export async function executeDAGStream(
                       inputDigest,
                       fullPrompt,
                       scopedUserId,
-                      scopedSessionId
+                      scopedSessionId,
+                      dag.node_cache_version === 2 ? actualExecutingModel : undefined
                     );
+              assertBatchRunning();
               await storeDeterministicCache(
                 env,
                 actualCacheKey,
@@ -2759,6 +2882,7 @@ export async function executeDAGStream(
               );
             }
 
+            assertBatchRunning();
             // Calculate cost (derived from actual executing model's cost + cost_per_invocation)
             nodeCost = calculateExpectedNodeCost(actualExecutingModel);
             totalCost += nodeCost;
@@ -2781,6 +2905,7 @@ export async function executeDAGStream(
             });
           }
 
+          assertBatchRunning();
           nodeOutputs.set(nodeId, { text: nodeOutput, node, model: actualExecutingModel });
 
           // Record L1 Perceptual Cache update whenever a perception node extracts text from image/audio
@@ -2796,8 +2921,9 @@ export async function executeDAGStream(
                 (node.custom_prompt && node.custom_prompt.trim()) ||
                 (node.focus_hint && node.focus_hint.trim())
               );
-              const taskScope: PerceptualTaskScope =
-                node.task_scope || (hasFocusedPrompt ? "focused_or_custom" : "objective_full");
+              const taskScope: PerceptualTaskScope = hasFocusedPrompt
+                ? "focused_or_custom"
+                : node.task_scope || "objective_full";
               const promptDigest =
                 taskScope === "focused_or_custom"
                   ? (
@@ -2806,6 +2932,7 @@ export async function executeDAGStream(
                       )
                     ).slice(0, 16)
                   : "default";
+              assertBatchRunning();
               const perceptKey = `${sensoryAsset.source_digest}::${node.role.role_id}::${actualExecutingModel.model_id}::${taskScope}::${promptDigest}`;
               perceptualCacheUpdates.push({
                 source_digest: sensoryAsset.source_digest,
@@ -2856,8 +2983,14 @@ export async function executeDAGStream(
                   });
                 }
               }
-              const results = await runWithConcurrencyLimit(batch, PARALLEL_BATCH_LIMIT, (item) =>
-                executeSingleDagNode(item.node, item.index, true, "")
+              const results = await runWithConcurrencyLimit(
+                batch,
+                PARALLEL_BATCH_LIMIT,
+                (item) => executeSingleDagNode(item.node, item.index, true, ""),
+                () => {
+                  parallelBatchFailed = true;
+                  abortController.abort();
+                }
               );
               if (results.some((r) => r.handedOver)) {
                 isStreamSettledOrHandedOver = true;
@@ -3004,6 +3137,7 @@ export async function executeDAGStream(
           }
         }
 
+        if (leaseLost) throw new Error("会话执行占用已失效");
         if (options.onCompleteStateCommit && !tailRequiresClientCommit) {
           const commitRes = await options.onCompleteStateCommit({
             finalOutput: cleanFinalOutput,
@@ -3058,17 +3192,22 @@ export async function executeDAGStream(
           ...(authoritativeGitState ? { authoritative_git_state: authoritativeGitState } : {})
         });
       } catch (err: any) {
-        if (isStreamCancelled || err.name === "AbortError") {
+        if (
+          isStreamCancelled ||
+          (!leaseLost && !parallelBatchFailed && err.name === "AbortError")
+        ) {
           // Client disconnected early, cancel() callback already triggered refund or ledger if eligible
           return;
         }
         // Unconditionally release pre-deducted reservation if DAG fails to deliver end-to-end (All-or-Nothing delivery)
         await refundReservedCredit();
-        const publicFailure = exhaustedPool
-          ? exhaustedPool.streamInterrupted
-            ? `岗位【${exhaustedPool.role}】模型（${exhaustedPool.models.join("、")}）在流式输出中途连接中断，未生成完整结果。`
-            : `岗位【${exhaustedPool.role}】未能取得有效结果。候选模型：${exhaustedPool.models.join("、")}。`
-          : "Task execution encountered an error. Please try again later.";
+        const publicFailure = leaseLost
+          ? "会话执行占用已失效，请重试。"
+          : exhaustedPool
+            ? exhaustedPool.streamInterrupted
+              ? `岗位【${exhaustedPool.role}】模型（${exhaustedPool.models.join("、")}）在流式输出中途连接中断，未生成完整结果。`
+              : `岗位【${exhaustedPool.role}】未能取得有效结果。候选模型：${exhaustedPool.models.join("、")}。`
+            : "Task execution encountered an error. Please try again later.";
         const safeErrorMsg =
           env.ENVIRONMENT === "production" ? publicFailure : err.message || "Execution error";
         if (options.onFinishWithoutCommit) {
@@ -3085,6 +3224,7 @@ export async function executeDAGStream(
         });
       } finally {
         if (heartbeatTimer) clearInterval(heartbeatTimer);
+        if (leaseTimer) clearInterval(leaseTimer);
         try {
           controller.close();
         } catch (e) {}
@@ -3093,6 +3233,7 @@ export async function executeDAGStream(
     async cancel(reason) {
       isStreamCancelled = true;
       if (heartbeatTimer) clearInterval(heartbeatTimer);
+      if (leaseTimer) clearInterval(leaseTimer);
       try {
         abortController.abort();
       } catch (e) {}

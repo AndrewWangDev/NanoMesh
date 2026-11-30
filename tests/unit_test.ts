@@ -1154,6 +1154,28 @@ async function runUnitTests() {
     "Must claim the directly generated asset from previous step"
   );
 
+  const original = {
+    ...upstreamBundle.generated_media[0],
+    asset_id: "input-original",
+    consumed: true
+  };
+  const originalReader = {
+    ...intermediateNode,
+    role: { ...intermediateNode.role, original_media: "image" as const },
+    claimed_assets: [original]
+  };
+  const reread = sliceEnvelopeForNode(
+    originalReader,
+    { ...testEnvelope, assets_manifest: [original] },
+    "OCR text",
+    "Vision",
+    upstreamBundle
+  );
+  assert.deepEqual(
+    reread.claimed_assets.map((a) => a.asset_id),
+    ["input-original"]
+  );
+
   // DEFECT-06: Reverse Chronological Slicing (Latest First)
   const multiMediaBundle: any = {
     text_context: "Step 1 finished enhancing.",
@@ -3397,8 +3419,11 @@ async function runUnitTests() {
   );
   const compScopedPreps = compScopedDag.nodes.filter((n) => n.stage_group === "evidence_prep");
   assert.ok(
-    compScopedPreps.every((n) => n.selected_model.inference_target !== "browser"),
-    "Compositional evidence_prep nodes must stay on server/edge when cloud/edge models exist"
+    compScopedPreps.some((n) => n.selected_model.inference_target === "browser") &&
+      compScopedPreps
+        .filter((n) => n.selected_model.inference_target === "browser")
+        .every((n) => !n.parallel_group),
+    "A competent browser perception model stays eligible alongside edge models and runs sequentially"
   );
   assert.ok(
     !compScopedPreps.some(
@@ -3732,11 +3757,18 @@ async function runUnitTests() {
     body: makeEl("body")
   };
 
+  let browserLeaseTick: (() => Promise<void>) | undefined;
   class MockWorker {
     onmessage: any = null;
     onerror: any = null;
-    postMessage() {}
-    terminate() {}
+    messages: any[] = [];
+    terminated = false;
+    postMessage(message: unknown) {
+      this.messages.push(message);
+    }
+    terminate() {
+      this.terminated = true;
+    }
   }
 
   vmSandbox = vm.createContext({
@@ -3750,8 +3782,13 @@ async function runUnitTests() {
     URLSearchParams: globalThis.URLSearchParams,
     setTimeout: globalThis.setTimeout,
     clearTimeout: globalThis.clearTimeout,
-    setInterval: () => 0,
-    clearInterval: () => {},
+    setInterval: (tick: () => Promise<void>, delay: number) => {
+      if (delay === 25000) browserLeaseTick = tick;
+      return delay;
+    },
+    clearInterval: (timer: number) => {
+      if (timer === 25000) browserLeaseTick = undefined;
+    },
     alert: () => {},
     requestAnimationFrame: (cb: () => void) => cb(),
     cancelAnimationFrame: () => {},
@@ -3882,7 +3919,7 @@ async function runUnitTests() {
       }
       if (postChatMode === "webgpu_tail") {
         return makeSseResponse([
-          `event: dag_plan\ndata: ${JSON.stringify({ run_id: "srv_run_v1", topology_mode: "standard", template: { template_id: "t1", name_zh: "T1", name_en: "T1" }, nodes: [{ node_id: "n1", role_id: "r1", name_zh: "N1", selected_model: { model_id: "m_webgpu", display_name: "WebGPU", inference_target: "browser" }, standby_models: [] }], reasoning_trace: { target_branch_id: "main", intent_state: null, is_multi_round: false } })}\n\n`,
+          `event: dag_plan\ndata: ${JSON.stringify({ run_id: "srv_run_v1", topology_mode: "standard", template: { template_id: "t1", name_zh: "T1", name_en: "T1" }, nodes: [{ node_id: "n1", role_id: "r1", name_zh: "N1", unavailable_chosen_model_id: "m_old", selected_model: { model_id: "m_webgpu", display_name: "WebGPU", inference_target: "browser" }, standby_models: [] }], reasoning_trace: { target_branch_id: "main", intent_state: null, is_multi_round: false } })}\n\n`,
           `event: client_exec_request\ndata: ${JSON.stringify({ run_id: "srv_run_v1", node_id: "n1", role_id: "r1", model_id: "m_webgpu", model_name: "WebGPU", is_tail_node: true, client_commit_token: "tok_tail_1" })}\n\n`,
           `event: dag_complete\ndata: ${JSON.stringify({ run_id: "srv_run_v1", has_client_exec: true, tail_requires_client_commit: true, final_output: "" })}\n\n`
         ]);
@@ -3915,9 +3952,48 @@ async function runUnitTests() {
   });
   // Wait for SSE + worker start
   await new Promise((r) => setTimeout(r, 20));
+  const warnings = sandboxDocument.getElementById("toast-container").children;
+  assert.ok(
+    warnings.some(
+      (toast: { className: string; textContent: string }) =>
+        toast.className === "toast warning" && /N1.*m_old.*WebGPU/.test(toast.textContent)
+    ),
+    "Canvas names the role, the unavailable model, and the assigned model"
+  );
+  const countChatRequests = () =>
+    capturedFetches.filter((request) => request.url === "/api/chat").length;
+  const requestsDuringRerun = countChatRequests();
+  sandboxDocument.getElementById("chat-input").value = "画布运行中不能追问";
+  await vmApi.sendChatMessage({ isSwitch: false });
+  assert.equal(countChatRequests(), requestsDuringRerun);
+  console.log(
+    "  [PASS] NM-REL-02 canvas explains the reassignment and blocks concurrent follow-up"
+  );
   const localWorker = vmSandbox.window._localWorker;
   assert.ok(localWorker, "WebGPU worker must be spawned on client_exec_request");
-  localWorker.onmessage({ data: { type: "GENERATE_COMPLETE", output: "乙", duration_ms: 15 } });
+  assert.ok(browserLeaseTick, "Browser handoff maintains the active run lease");
+  await browserLeaseTick();
+  assert.ok(
+    capturedFetches.some((f) => f.url.endsWith("/renew") && f.body?.run_id === "srv_run_v1")
+  );
+  assert.equal(localWorker.messages.length, 1);
+  await localWorker.onmessage({ data: { type: "RETRY_IN_WASM" }, currentTarget: localWorker });
+  const wasmWorker = vmSandbox.window._localWorker;
+  assert.notEqual(wasmWorker, localWorker);
+  assert.equal(localWorker.terminated, true);
+  assert.deepEqual(
+    JSON.stringify(wasmWorker.messages),
+    JSON.stringify([
+      {
+        type: "GENERATE",
+        payload: { ...localWorker.messages[0].payload, forceDevice: "wasm" }
+      }
+    ])
+  );
+  await wasmWorker.onmessage({
+    data: { type: "GENERATE_COMPLETE", output: "乙", duration_ms: 15, device: "wasm" },
+    currentTarget: wasmWorker
+  });
   await new Promise((r) => setTimeout(r, 15));
   // CRITICAL: Lock MUST STILL BE HELD until /commit resolves!
   assert.equal(
@@ -3986,6 +4062,12 @@ async function runUnitTests() {
   assert.equal(followChatReq.body.isReRun, false);
   assert.equal(followChatReq.body.activeBranchSummary, "乙");
   assert.equal(followChatReq.body.previousRoundSummary, "乙");
+  const requestsWithPendingCanvas = countChatRequests();
+  vmSandbox.window.pendingModifiedRoleIds = new Set(["n1"]);
+  sandboxDocument.getElementById("chat-input").value = "画布有待应用改动时不能追问";
+  await vmApi.sendChatMessage({ isSwitch: false });
+  assert.equal(countChatRequests(), requestsWithPendingCanvas);
+  vmSandbox.window.pendingModifiedRoleIds.clear();
 
   // Uncommitted failed Round 1 followed by canvas template switch must NOT send isReRun=true or uncommitted baseCommitId (fixes 409 base_commit_not_found)
   vmSandbox.window.chatSessionId = "sess_uncommitted_switch";
@@ -4087,6 +4169,7 @@ async function runUnitTests() {
     serverRunId: "tail-run",
     tailCreds: { clientCommitToken: "tail-token" },
     fullText: "result",
+    outputAssetId: undefined,
     isEn: true,
     document: {
       createElement: () => {
@@ -4404,6 +4487,157 @@ async function runUnitTests() {
       !preDoneResetText.includes("event: dag_complete"),
     "Production mid-stream disconnect before [DONE] must emit Chinese streamInterrupted dag_error without dag_complete"
   );
+
+  const finishFrames = [
+    { frame: "", success: false },
+    { frame: 'data: {"choices":[{"finish_reason":"stop"}]}', success: true },
+    { frame: 'data: {"chunk":{"finish_reason":"stop"}}', success: true },
+    { frame: 'data: {"error":{"message":"upstream stopped"}}', success: false }
+  ];
+  for (const { frame, success } of finishFrames) {
+    let commitCount = 0;
+    let cacheWrites = 0;
+    const eofEnv = makeTestEnv(
+      async () =>
+        new ReadableStream({
+          start(controller) {
+            controller.enqueue(
+              new TextEncoder().encode(
+                'data: {"choices":[{"delta":{"content":"This text is long enough for the success cache."}}]}' +
+                  String.fromCharCode(10, 10) +
+                  frame
+              )
+            );
+            controller.close();
+          }
+        })
+    );
+    const originalPrepare = eofEnv.DB.prepare.bind(eofEnv.DB);
+    eofEnv.DB.prepare = ((sql: string) => {
+      if (sql.includes("INSERT INTO dag_execution_cache")) cacheWrites++;
+      return originalPrepare(sql);
+    }) as typeof eofEnv.DB.prepare;
+    const stream = await executeDAGStream(
+      eofEnv,
+      makeSimpleDag(makeTestModel("eof-primary", "EOF primary", "@cf/test/eof"), []),
+      sampleEnvelope,
+      {
+        userId: "usr_eof",
+        onCompleteStateCommit: async () => {
+          commitCount++;
+          return true;
+        }
+      }
+    );
+    const output = await new Response(stream).text();
+    assert.equal(output.includes("event: dag_complete"), success, output);
+    assert.equal(output.includes("event: dag_error"), !success, output);
+    assert.equal(commitCount, success ? 1 : 0);
+    if (!success) assert.equal(cacheWrites, 0);
+  }
+  console.log("  [PASS] Stream EOF requires a provider terminal signal before commit or cache");
+  const realInterval = globalThis.setInterval;
+  const realClearInterval = globalThis.clearInterval;
+  let cloudLeaseTick: (() => Promise<void>) | undefined;
+  let completeProvider!: (result: { response: string }) => void;
+  let cloudCommitCount = 0;
+  try {
+    globalThis.setInterval = ((tick: () => Promise<void>, delay: number) => {
+      if (delay === 25000) {
+        cloudLeaseTick = tick;
+        return 25000;
+      }
+      return realInterval(tick, delay);
+    }) as typeof setInterval;
+    globalThis.clearInterval = ((id: ReturnType<typeof realInterval> | number) => {
+      if (id === 25000) cloudLeaseTick = undefined;
+      else realClearInterval(id);
+    }) as typeof clearInterval;
+    const pendingResponse = new Promise<{ response: string }>((resolve) => {
+      completeProvider = resolve;
+    });
+    const cloudStream = await executeDAGStream(
+      makeTestEnv(async () => pendingResponse),
+      makeSimpleDag(makeTestModel("lease-primary", "Lease primary", "@cf/test/lease"), []),
+      sampleEnvelope,
+      {
+        userId: "lease-user",
+        onRenewExecutionLock: async () => false,
+        onCompleteStateCommit: async () => {
+          cloudCommitCount++;
+          return true;
+        }
+      }
+    );
+    assert.ok(cloudLeaseTick, "Cloud dispatcher installs its own lease renewal");
+    await cloudLeaseTick();
+    completeProvider({ response: "No result may commit after the run loses its lease." });
+    const failedLeaseResponse = await new Response(cloudStream).text();
+    assert.ok(failedLeaseResponse.includes("event: dag_error"));
+    assert.ok(!failedLeaseResponse.includes("event: dag_complete"));
+    assert.equal(cloudCommitCount, 0);
+    assert.equal(cloudLeaseTick, undefined);
+  } finally {
+    globalThis.setInterval = realInterval;
+    globalThis.clearInterval = realClearInterval;
+  }
+  console.log(
+    "  [PASS] A long cloud DAG tears down renewal and cannot commit after losing ownership"
+  );
+  const parallelDag = makeSimpleDag(
+    makeTestModel("parallel-first", "Parallel first", "@cf/test/first"),
+    []
+  );
+  const parallelBase = parallelDag.nodes[0];
+  parallelDag.nodes = ["first", "second", "queued"].map((id) => ({
+    ...parallelBase,
+    node_id: id,
+    role: { ...parallelBase.role, role_id: id, name_zh: id },
+    selected_model: makeTestModel(id, id, "@cf/test/" + id),
+    stage_group: "evidence_prep",
+    parallel_group: "parallel-prep"
+  }));
+  const secondStarted = Promise.withResolvers<void>();
+  const secondResult = Promise.withResolvers<{ response: string }>();
+  const providerCalls: string[] = [];
+  let writesAfterFailure = 0;
+  let parallelRunFinished = false;
+  const parallelEnv = makeTestEnv(async (endpoint) => {
+    providerCalls.push(endpoint);
+    if (endpoint.endsWith("/first")) {
+      await secondStarted.promise;
+      throw new Error("first perception failed");
+    }
+    secondStarted.resolve();
+    return secondResult.promise;
+  });
+  const prepareParallelDb = parallelEnv.DB.prepare;
+  parallelEnv.DB.prepare = (sql: string) => {
+    const statement = prepareParallelDb(sql);
+    if (/INSERT.*dag_execution_cache/i.test(sql)) writesAfterFailure++;
+    return statement;
+  };
+  const parallelStream = await executeDAGStream(parallelEnv, parallelDag, sampleEnvelope, {
+    userId: "unit-parallel",
+    onCompleteStateCommit: async () => assert.fail("Failed batch must never commit"),
+    onFinishWithoutCommit: async () => {
+      parallelRunFinished = true;
+    }
+  });
+  const parallelEvents = new Response(parallelStream).text();
+  await secondStarted.promise;
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(parallelRunFinished, false, "Wait for the running sibling before settlement");
+  assert.equal(providerCalls.length, 2, "Do not take queued work after the first failure");
+  secondResult.resolve({ response: "This late sibling output must never enter the node cache" });
+  const failedBatchSse = await parallelEvents;
+  assert.equal(parallelRunFinished, true);
+  assert.deepEqual(providerCalls.sort(), ["@cf/test/first", "@cf/test/second"]);
+  assert.equal(writesAfterFailure, 0);
+  assert.match(failedBatchSse, /event: dag_error/);
+  assert.match(failedBatchSse, /first perception failed/);
+  assert.doesNotMatch(failedBatchSse, /event: node_complete|event: dag_complete/);
+  console.log("  [PASS] NM-REL-04 failed batch waits for sibling and skips queued work and cache");
 
   // 25.6 Frontend WebGPU q4 precision guard and billing local timezone conversion
   const localRunnerSource = fs.readFileSync(

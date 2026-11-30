@@ -3,13 +3,15 @@
 
 let generatorPromise = null;
 let currentLoadedEndpoint = null;
+let currentTask = null;
 let currentLoadedDevice = null;
 
-async function getGenerator(modelEndpoint, onProgress, forceDevice = null) {
-  if (generatorPromise && currentLoadedEndpoint === modelEndpoint && (!forceDevice || currentLoadedDevice === forceDevice)) {
+async function getGenerator(modelEndpoint, onProgress, forceDevice = null, task = 'text-generation') {
+  if (generatorPromise && currentTask === task && currentLoadedEndpoint === modelEndpoint && (!forceDevice || currentLoadedDevice === forceDevice)) {
     return await generatorPromise;
   }
 
+  currentTask = task;
   currentLoadedEndpoint = modelEndpoint;
   generatorPromise = (async () => {
     // Load the optional polyfill inside the inference request so errors reach the app.
@@ -36,8 +38,8 @@ async function getGenerator(modelEndpoint, onProgress, forceDevice = null) {
         }
       } catch (threadErr) {}
 
-      gen = await pipeline('text-generation', modelEndpoint, {
-        dtype: 'q4',
+      gen = await pipeline(task, modelEndpoint, {
+        ...(task === 'text-generation' ? {dtype: 'q4'} : {}),
         device: 'wasm',
         progress_callback: onProgress
       });
@@ -66,8 +68,8 @@ async function getGenerator(modelEndpoint, onProgress, forceDevice = null) {
     if (hasWebGPU) {
       try {
         console.log('[LocalRunner] Allocating WebGPU pipeline with q4 precision...');
-        gen = await pipeline('text-generation', modelEndpoint, {
-          dtype: 'q4',
+        gen = await pipeline(task, modelEndpoint, {
+          ...(task === 'text-generation' ? {dtype: 'q4'} : {}),
           device: 'webgpu',
           progress_callback: onProgress
         });
@@ -88,8 +90,8 @@ async function getGenerator(modelEndpoint, onProgress, forceDevice = null) {
         }
       } catch (threadErr) {}
 
-      gen = await pipeline('text-generation', modelEndpoint, {
-        dtype: 'q4',
+      gen = await pipeline(task, modelEndpoint, {
+        ...(task === 'text-generation' ? {dtype: 'q4'} : {}),
         device: 'wasm',
         progress_callback: onProgress
       });
@@ -112,11 +114,34 @@ async function getGenerator(modelEndpoint, onProgress, forceDevice = null) {
   }
 }
 
+function encodeWave(samples, sampleRate) {
+  if (!samples?.length || !Number.isInteger(sampleRate) || sampleRate <= 0) throw new Error('本地模型没有产生有效音频');
+  const buffer = new ArrayBuffer(44 + 2 * samples.length);
+  const view = new DataView(buffer);
+  const tag = (offset, name) => [...name].forEach((c, i) => view.setUint8(offset + i, c.charCodeAt(0)));
+  tag(0, 'RIFF');
+  view.setUint32(4, buffer.byteLength - 8, true);
+  tag(8, 'WAVE');
+  tag(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  tag(36, 'data');
+  view.setUint32(40, buffer.byteLength - 44, true);
+  samples.forEach((value, i) => view.setInt16(44 + i * 2, Math.max(-1, Math.min(1, value)) * 32767, true));
+  return new Blob([buffer], {type: 'audio/wav'});
+}
+
 self.onmessage = async (e) => {
   const { type, payload } = e.data || {};
 
   if (type === 'GENERATE') {
     const { role_id, model_id, endpoint, system_prompt, user_prompt } = payload;
+    const forceDevice = payload.forceDevice === 'wasm' ? 'wasm' : null;
     const startTime = performance.now();
     let targetEndpoint = endpoint || 'onnx-community/SmolLM2-135M-Instruct-ONNX-GQA';
     if (targetEndpoint === 'onnx-community/SmolLM2-135M-Instruct' || targetEndpoint.endsWith('SmolLM2-135M-Instruct')) {
@@ -153,8 +178,69 @@ self.onmessage = async (e) => {
         }
       };
 
-      let runnerInfo = await getGenerator(targetEndpoint, onProgress);
-      let { gen, TextStreamer, usedDevice } = runnerInfo;
+      const media = payload.attachment;
+      const outputModality = (payload.outputs || []).find(m => m === 'image' || m === 'audio');
+      if (!media && payload.inputs?.some(m => m === 'image' || m === 'audio')) throw new Error('本地感知节点缺少媒体');
+      if (outputModality === 'image' && !media) {
+        self.postMessage({ type: 'IMAGE_GENERATION_PROGRESS', role_id, model_id, completed: 0, total: 0 });
+        const { generateTextImage } = await import('./local-image-generation.js?v=20261130-release1');
+        if (forceDevice) throw new Error('浏览器端文生图需要 WebGPU');
+        const previous = generatorPromise;
+        generatorPromise = null;
+        if (previous) await (await previous).gen.dispose();
+        const outputBlob = await generateTextImage(targetEndpoint, user_prompt, onProgress, (completed, total) => {
+          self.postMessage({ type: 'IMAGE_GENERATION_PROGRESS', role_id, model_id, completed, total });
+        });
+        self.postMessage({
+          type: 'GENERATE_COMPLETE', role_id, model_id, output: '生成图像',
+          outputBlob, outputModality, device: 'webgpu', duration_ms: Math.round(performance.now() - startTime)
+        });
+        return;
+      }
+      if (media || outputModality) {
+        const task = outputModality === 'audio' ? 'text-to-speech'
+          : outputModality === 'image' ? 'image-to-image'
+          : media.modality === 'audio' ? 'automatic-speech-recognition' : 'image-to-text';
+        if (outputModality === 'image' && media?.modality !== 'image') throw new Error('此浏览器模型需要原图才能生成图片');
+        const input = media?.modality === 'audio' ? media.samples : media ? await createImageBitmap(media.blob) : user_prompt;
+        let image;
+        try {
+          if (media?.modality === 'image') {
+            const canvas = new OffscreenCanvas(input.width, input.height);
+            const ctx = canvas.getContext('2d');
+            ctx.drawImage(input, 0, 0);
+            const pixels = ctx.getImageData(0, 0, input.width, input.height);
+            const {RawImage} = await import('https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.8.1');
+            image = new RawImage(pixels.data, input.width, input.height, 4).rgb();
+          }
+          const runner = await getGenerator(targetEndpoint, onProgress, forceDevice, task);
+          let result;
+          try { result = await runner.gen(image || input); }
+          catch (err) {
+            if (runner.usedDevice !== 'webgpu') throw err;
+            // Transformers.js 3.8.1 keeps the rejected inference Promise in this Worker.
+            self.postMessage({ type: 'RETRY_IN_WASM' });
+            return;
+          }
+          const value = Array.isArray(result) ? result[0] : result;
+          let outputBlob;
+          if (outputModality === 'image') {
+            const rgba = value.rgba();
+            const canvas = new OffscreenCanvas(rgba.width, rgba.height);
+            canvas.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(rgba.data), rgba.width, rgba.height), 0, 0);
+            outputBlob = await canvas.convertToBlob({type: 'image/png'});
+          } else if (outputModality === 'audio') {
+            outputBlob = encodeWave(value.audio, value.sampling_rate);
+          }
+          const output = outputModality === 'image' ? '生成图像'
+            : outputModality === 'audio' ? '生成音频' : value?.generated_text || value?.text;
+          if (!output?.trim()) throw new Error('本地感知模型没有产生文本');
+          self.postMessage({type:'TEXT_CHUNK',role_id,model_id,chunk:output,device:runner.usedDevice});
+          self.postMessage({type:'GENERATE_COMPLETE',role_id,model_id,output,outputBlob,outputModality,device:runner.usedDevice,duration_ms:Math.round(performance.now()-startTime)});
+          return;
+        } finally { if (media?.modality === 'image') input.close(); }
+      }
+      const { gen, TextStreamer, usedDevice } = await getGenerator(targetEndpoint, onProgress, forceDevice);
 
       // Download complete, flash compiling pipeline
       self.postMessage({
@@ -240,42 +326,11 @@ self.onmessage = async (e) => {
       } catch (genErr) {
         console.warn('[LocalRunner] Primary generation attempt failed:', genErr);
 
-        // If WebGPU failed during execution, fallback immediately to CPU Wasm
-        if (usedDevice === 'webgpu') {
-          console.log('[LocalRunner] Falling back to CPU Wasm for recovery...');
-          generatorPromise = null;
-          currentLoadedEndpoint = null;
-          currentLoadedDevice = null;
-
-          const wasmInfo = await getGenerator(targetEndpoint, onProgress, 'wasm');
-          gen = wasmInfo.gen;
-          usedDevice = 'wasm';
-
-          fullGeneratedText = '';
-          const wasmStreamer = new TextStreamer(gen.tokenizer, {
-            skip_prompt: true,
-            skip_special_tokens: true,
-            callback_function: (chunk) => {
-              if (chunk) {
-                fullGeneratedText += chunk;
-                self.postMessage({
-                  type: 'TEXT_CHUNK',
-                  role_id,
-                  model_id,
-                  chunk,
-                  device: 'wasm'
-                });
-              }
-            }
-          });
-
-          output = await gen(promptText, {
-            ...generationOptions,
-            streamer: wasmStreamer
-          });
-        } else {
-          throw genErr;
+        if (usedDevice === 'webgpu' && !fullGeneratedText) {
+          self.postMessage({ type: 'RETRY_IN_WASM' });
+          return;
         }
+        throw genErr;
       }
 
       const totalDuration = Math.round(performance.now() - startTime);

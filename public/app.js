@@ -1165,7 +1165,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   async function parsePdfShiftLeft(file) {
     const pdfjs = await getPdfJsLib();
     const arrayBuffer = await file.arrayBuffer();
-    const loadingTask = pdfjs.getDocument({ data: arrayBuffer });
+    const loadingTask = pdfjs.getDocument({ data: arrayBuffer, isEvalSupported: false });
     const pdf = await loadingTask.promise;
     const numPages = pdf.numPages;
 
@@ -5193,6 +5193,16 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
 
     if (event === 'dag_plan') {
+      for (const node of data.nodes || []) {
+        if (!node.unavailable_chosen_model_id) continue;
+        const actual = node.selected_model?.display_name || node.selected_model?.model_id || '';
+        const isEn = getLocale() === 'en';
+        const role = (isEn ? node.name_en : node.name_zh) || node.role_id;
+        localToast(isEn
+          ? role + ': ' + node.unavailable_chosen_model_id + ' is unavailable for this role. Using ' + actual + '.'
+          : role + '所选模型 ' + node.unavailable_chosen_model_id + ' 当前不在胜任池，改用 ' + actual + '。', 'warning');
+      }
+
       if (window._stagedCanvasDraft) {
         window._stagedCanvasDraft.didRenderDagPlan = true;
       }
@@ -5603,34 +5613,66 @@ document.addEventListener('DOMContentLoaded', async () => {
       requestAnimationFrame(() => renderDagSvgConnectors());
 
       // 4. Dedicated Web Worker Execution
+      const leaseRunId = data.run_id || window._activeServerRunId;
+      const leaseSessionId = window.chatSessionId;
+      const leaseSignal = window.activeChatAbortController?.signal;
+      let leaseTimer = null;
+      const stopLease = () => {
+        if (leaseTimer !== null) clearInterval(leaseTimer);
+        leaseTimer = null;
+        leaseSignal?.removeEventListener('abort', stopLease);
+      };
+      if (leaseRunId && leaseSessionId && !leaseSignal?.aborted) {
+        let renewing = false;
+        leaseTimer = setInterval(async () => {
+          if (renewing) return;
+          renewing = true;
+          try {
+            const result = await fetch('/api/session/' + encodeURIComponent(leaseSessionId) + '/renew', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ run_id: leaseRunId }),
+              signal: leaseSignal
+            });
+            if (result.status === 409 || result.status === 401 || result.status === 410) stopLease();
+          } catch (err) {
+            if (leaseSignal?.aborted) stopLease();
+          } finally {
+            renewing = false;
+          }
+        }, 25000);
+        leaseSignal?.addEventListener('abort', stopLease, { once: true });
+      }
       window._activeLocalRunnerPromise = new Promise((resolve, reject) => {
         try {
-          if (!window._localWorker) {
-            window._localWorker = new Worker('/local-runner.js?v=20261127-q4fix', { type: 'module' });
-          }
-          const worker = window._localWorker;
+          const createLocalWorker = () => new Worker('/local-runner.js?v=20261130-release1', { type: 'module' });
+          if (!window._localWorker) window._localWorker = createLocalWorker();
+          let worker = window._localWorker;
+          let generationPayload;
+          let retriedInWasm = false;
 
           // 4. Dedicated Web Worker Execution & Watchdog (BUG-06)
+          const watchdogMs = data.model_id === 'browser-janus-pro-1b' ? 120000 : 45000;
           let watchdogTimer = null;
           const resetWatchdog = () => {
             if (watchdogTimer) clearTimeout(watchdogTimer);
             watchdogTimer = setTimeout(() => {
-              console.warn('[LocalRunner] Watchdog timeout: no progress from worker for 45s');
+              console.warn('[LocalRunner] Watchdog timeout: no progress from worker after', watchdogMs, 'ms');
               if (window._localWorker) {
                 try { window._localWorker.terminate(); } catch (e) {}
                 window._localWorker = null;
               }
-              const timeoutErr = new Error('Local WebGPU worker timeout (45s silence)');
+              const timeoutErr = new Error('Local WebGPU worker timeout after ' + watchdogMs + 'ms');
               if (worker && typeof worker.onerror === 'function') {
                 worker.onerror(timeoutErr);
               }
-            }, 45000);
+            }, watchdogMs);
           };
           resetWatchdog();
 
           let workerCrashed = false;
           worker.onerror = (err) => {
-            if (workerCrashed) return;
+            if (workerCrashed || (err.currentTarget && err.currentTarget !== worker)) return;
             workerCrashed = true;
             if (watchdogTimer) { clearTimeout(watchdogTimer); watchdogTimer = null; }
             if (window._localWorker === worker) {
@@ -5661,6 +5703,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                     })
                   });
                   if (failoverRes.ok && pumpSSEStream) {
+                    stopLease();
                     const failoverOutput = await pumpSSEStream(failoverRes.body, assistantId, userPrompt, { isContinuation: true, isSwitch: !!streamOptions.isSwitch, isReRun: !!streamOptions.isReRun });
                     resolve(failoverOutput);
                     return;
@@ -5681,10 +5724,37 @@ document.addEventListener('DOMContentLoaded', async () => {
             }
           };
 
-          worker.onmessage = (e) => {
+          worker.onmessage = async (e) => {
             const msg = e.data || {};
             const workerDiag = document.getElementById('diag-worker-status-' + currentActiveAssistantId);
 
+            if (workerCrashed || (e.currentTarget && e.currentTarget !== worker)) return;
+            if (msg.type === 'RETRY_IN_WASM') {
+              if (retriedInWasm || !generationPayload) {
+                worker.onerror(new Error('Local WASM retry is unavailable'));
+                return;
+              }
+              retriedInWasm = true;
+              try {
+                const replacement = createLocalWorker();
+                replacement.onmessage = worker.onmessage;
+                replacement.onerror = worker.onerror;
+                worker.terminate();
+                window._localWorker = worker = replacement;
+                resetWatchdog();
+                worker.postMessage({ type: 'GENERATE', payload: { ...generationPayload, forceDevice: 'wasm' } });
+              } catch (err) {
+                worker.onerror(err);
+              }
+              return;
+            }
+            if (msg.type === 'IMAGE_GENERATION_PROGRESS') {
+              resetWatchdog();
+              if (meta) meta.textContent = msg.total
+                ? (isEn ? 'Generating image ' : '正在生成图像 ') + msg.completed + '/' + msg.total
+                : (isEn ? 'Preparing image model' : '正在准备文生图模型');
+              return;
+            }
             if (msg.type === 'DOWNLOAD_PROGRESS') {
               resetWatchdog();
               if (meta) {
@@ -5742,6 +5812,24 @@ document.addEventListener('DOMContentLoaded', async () => {
 
             } else if (msg.type === 'GENERATE_COMPLETE') {
               if (watchdogTimer) { clearTimeout(watchdogTimer); watchdogTimer = null; }
+              let outputAssetId;
+              if (msg.outputBlob) {
+                const form = new FormData();
+                form.append('file', msg.outputBlob, msg.outputModality === 'image' ? 'result.png' : 'result.wav');
+                form.append('modality', msg.outputModality);
+                try {
+                  const res = await fetch('/api/upload/file', {method: 'POST', body: form, signal: window.activeChatAbortController?.signal});
+                  if (!res.ok) throw new Error('端侧产物上传失败');
+                  const uploaded = await res.json();
+                  outputAssetId = uploaded.assetId;
+                  if (!outputAssetId) throw new Error('缺少产物编号');
+                  handleSSEMessage('asset_chunk', {
+                    role_id: data.role_id, role_name: data.role_name, asset_id: outputAssetId,
+                    modality: msg.outputModality, mime_type: uploaded.mime_type,
+                    r2_key: uploaded.r2Key, file_size: uploaded.file_size
+                  }, assistantId, userPrompt);
+                } catch (err) { worker.onerror(err); return; }
+              }
               // Complete execution
               if (nodeCard) {
                 nodeCard.classList.remove('is-downloading', 'running');
@@ -5777,6 +5865,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                         continuation_token: data.continuation_token,
                         status: 'success',
                         client_step_output: msg.output || '',
+                        output_asset_id: outputAssetId,
                         capabilities: { webgpu_handover_v3: true },
                         envelope: window._lastChatEnvelope,
                         orchestration_options: window._lastOrchestrationOptions
@@ -5800,6 +5889,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                       throw new Error(errJson.message || '接力调度失败');
                     }
 
+                    stopLease();
                     if (pumpSSEStream) {
                       const contOutput = await pumpSSEStream(continueRes.body, assistantId, userPrompt, { isContinuation: true, isSwitch: !!streamOptions.isSwitch, isReRun: !!streamOptions.isReRun });
                       resolve(contOutput);
@@ -5925,7 +6015,8 @@ document.addEventListener('DOMContentLoaded', async () => {
                         body: JSON.stringify({
                           run_id: serverRunId,
                           client_commit_token: tailCreds.clientCommitToken || '',
-                          final_output: fullText
+                          final_output: fullText,
+                          output_asset_id: outputAssetId
                         })
                       });
                     };
@@ -6059,6 +6150,9 @@ document.addEventListener('DOMContentLoaded', async () => {
                 }
               }
             } else if (msg.type === 'ERROR') {
+              workerCrashed = true;
+              worker.terminate();
+              if (window._localWorker === worker) window._localWorker = null;
               if (watchdogTimer) { clearTimeout(watchdogTimer); watchdogTimer = null; }
               if (nodeCard) nodeCard.classList.remove('is-downloading', 'running');
               if (meta) meta.textContent = '❌ 本地推理异常';
@@ -6084,6 +6178,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                     });
 
                     if (failoverRes.ok && pumpSSEStream) {
+                    stopLease();
                       const failoverOutput = await pumpSSEStream(failoverRes.body, assistantId, userPrompt, { isContinuation: true, isSwitch: !!streamOptions.isSwitch, isReRun: !!streamOptions.isReRun });
                       resolve(failoverOutput);
                       return;
@@ -6111,21 +6206,42 @@ document.addEventListener('DOMContentLoaded', async () => {
           };
 
           // Post generation command to worker
-          worker.postMessage({
-            type: 'GENERATE',
-            payload: {
-              role_id: data.role_id,
-              model_id: data.model_id,
-              endpoint: data.endpoint,
-              system_prompt: data.system_prompt,
-              user_prompt: data.user_prompt,
-              claimed_assets: data.claimed_assets || []
+          (async () => {
+            const inputs = data.input_modalities || ['text'];
+            const outputs = data.output_modalities || ['text'];
+            const media = (data.claimed_assets || []).filter(a => (a.modality === 'image' || a.modality === 'audio') && inputs.includes(a.modality));
+            let attachment;
+            if (media.length) {
+              if (media.length !== 1) throw new Error('此本地模型每步需要一份媒体');
+              const asset = media[0];
+              if (!asset.r2_key) throw new Error('缺少本步骤的原始附件');
+              const response = await fetch('/api/asset?key=' + encodeURIComponent(asset.r2_key), {signal: window.activeChatAbortController?.signal});
+              if (!response.ok) throw new Error('读取本步骤的附件失败');
+              const blob = await response.blob();
+              if (asset.modality === 'audio') {
+                const decoder = new AudioContext({sampleRate:16000});
+                try {
+                  const decoded = await decoder.decodeAudioData(await blob.arrayBuffer());
+                  const samples = new Float32Array(decoded.length);
+                  for (let c = 0; c < decoded.numberOfChannels; c++) {
+                    const channel = decoded.getChannelData(c);
+                    for (let i = 0; i < samples.length; i++) samples[i] += channel[i] / decoded.numberOfChannels;
+                  }
+                  attachment = {modality:'audio', samples};
+                } finally { await decoder.close(); }
+              } else attachment = {modality:'image', blob};
             }
-          });
+            if (workerCrashed) return;
+            generationPayload = {
+              role_id: data.role_id, model_id: data.model_id, endpoint: data.endpoint,
+              system_prompt: data.system_prompt, user_prompt: data.user_prompt, inputs, outputs, attachment
+            };
+            worker.postMessage({ type: 'GENERATE', payload: generationPayload });
+          })().catch(err => worker.onerror(err));
         } catch (workerErr) {
           reject(workerErr);
         }
-      });
+      }).finally(stopLease);
     } else if (event === 'asset_chunk') {
       const isEn = getLocale() === 'en';
       const roleId = data.role_id;
@@ -6245,6 +6361,9 @@ document.addEventListener('DOMContentLoaded', async () => {
           const stamp = document.createElement('span');
           stamp.className = 'dag-cache-hit-stamp';
           stamp.textContent = '⚡ HIT';
+          if (data.cache_source === 'historical_asset') {
+            stamp.title = isEn ? 'Reused earlier image or audio text' : '使用已有识图或转录结果';
+          }
           nodeCard.appendChild(stamp);
         } else {
           nodeCard.classList.add('completed');

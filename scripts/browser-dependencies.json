@@ -1,0 +1,64 @@
+[
+  {
+    "package": "pdfjs-dist",
+    "version": "3.11.174",
+    "source": "https://registry.npmjs.org/pdfjs-dist/-/pdfjs-dist-3.11.174.tgz",
+    "path": "public/vendor/pdfjs/pdf.min.js",
+    "sha256": "5b5799e6f8c680663207ac5b42ee14eed2a406fa7af48f50c154f0c0b1566946"
+  },
+  {
+    "package": "pdfjs-dist",
+    "version": "3.11.174",
+    "source": "https://registry.npmjs.org/pdfjs-dist/-/pdfjs-dist-3.11.174.tgz",
+    "path": "public/vendor/pdfjs/pdf.worker.min.js",
+    "sha256": "feabdf309770ed24bba31a5467836cdc8cf639c705af27d52b585b041bb8527b"
+  },
+  {
+    "url": "https://cdn.jsdelivr.net/npm/marked@12.0.2/marked.min.js",
+    "entry": "public/index.html",
+    "package": "marked",
+    "version": "12.0.2",
+    "integrity": "sha384-/TQbtLCAerC3jgaim+N78RZSDYV7ryeoBCVqTuzRrFec2akfBkHS7ACQ3PQhvMVi"
+  },
+  {
+    "url": "https://cdn.jsdelivr.net/npm/dompurify@3.1.6/dist/purify.min.js",
+    "entry": "public/index.html",
+    "package": "dompurify",
+    "version": "3.1.6",
+    "integrity": "sha384-+VfUPEb0PdtChMwmBcBmykRMDd+v6D/oFmB3rZM/puCMDYcIvF968OimRh4KQY9a"
+  },
+  {
+    "url": "https://cdn.jsdelivr.net/npm/@petamoriken/float16@3.8.7/browser/float16.mjs",
+    "entry": "public/local-runner.js",
+    "package": "@petamoriken/float16",
+    "version": "3.8.7"
+  },
+  {
+    "url": "https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.8.1",
+    "entry": "public/local-runner.js",
+    "package": "@huggingface/transformers",
+    "version": "3.8.1"
+  },
+  {
+    "url": "https://challenges.cloudflare.com/turnstile/v0/api.js?onload=onloadTurnstileCallback&render=explicit",
+    "entry": "public/login.html",
+    "service": "Cloudflare Turnstile"
+  },
+  {
+    "url": "https://challenges.cloudflare.com/turnstile/v0/api.js?onload=onloadTurnstileCallback&render=explicit",
+    "entry": "public/register.html",
+    "service": "Cloudflare Turnstile"
+  },
+  {
+    "url": "https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.8.1",
+    "entry": "public/local-image-generation.js",
+    "package": "@huggingface/transformers",
+    "version": "3.8.1"
+  },
+  {
+    "url": "https://cdn.jsdelivr.net/npm/@petamoriken/float16@3.8.7/browser/float16.mjs",
+    "entry": "public/local-image-generation.js",
+    "package": "@petamoriken/float16",
+    "version": "3.8.7"
+  }
+]

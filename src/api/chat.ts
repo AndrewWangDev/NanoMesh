@@ -2,7 +2,11 @@
 import { Env } from "../types";
 import { getSession } from "../auth/middleware";
 import { verifyJWT } from "../auth/jwt";
-import { runOrchestrationPipeline, OrchestrationOptions } from "../orchestration/orchestrator";
+import {
+  TemplateMediaError,
+  runOrchestrationPipeline,
+  OrchestrationOptions
+} from "../orchestration/orchestrator";
 import {
   executeDAGStream,
   sanitizeClientStepOutput,
@@ -19,8 +23,9 @@ import {
   acquireBrowserTailCredential,
   acquireSessionExecutionLock,
   buildPublicSessionSnapshot,
-  claimCloudFailoverOwnership,
+  reservePhaseCredits,
   claimSessionUploads,
+  claimBrowserMedia,
   commitAuthoritativeSessionTurn,
   computeClientOpRequestDigest,
   computePlanHash,
@@ -33,7 +38,7 @@ import {
   persistDagStepOutputs,
   registerAndFreezeDagRunPlan,
   registerStagingGeneratedAsset,
-  renewSessionExecutionLock,
+  renewActiveRunLease,
   restoreFrozenInputsForBaseCommit,
   saveCloudTailResult,
   SessionDeletedError,
@@ -689,13 +694,16 @@ export async function handleChat(
     dag = await runOrchestrationPipeline(env, envelope, orchestrationOptions);
   } catch (err: any) {
     console.error("Orchestration error:", err);
+    const orchestrationStatus = err instanceof TemplateMediaError ? 422 : 500;
     const safeMsg =
-      env.ENVIRONMENT === "production"
-        ? "Failed to orchestrate task"
-        : err.message || "Failed to orchestrate task";
+      err instanceof TemplateMediaError
+        ? err.message
+        : env.ENVIRONMENT === "production"
+          ? "Failed to orchestrate task"
+          : err.message || "Failed to orchestrate task";
     await releaseLockOnAbort({
       outcome: "FAILED",
-      failureStatus: 500,
+      failureStatus: orchestrationStatus,
       failureCode: "orchestration_failed",
       failureMessage: safeMsg
     });
@@ -705,7 +713,7 @@ export async function handleChat(
         message: safeMsg
       }),
       {
-        status: 500,
+        status: orchestrationStatus,
         headers: { "Content-Type": "application/json" }
       }
     );
@@ -714,6 +722,8 @@ export async function handleChat(
   let planHash: string | undefined = undefined;
 
   if (!dag.is_security_violation && !dag.is_unreachable && !dag.is_clarification_required) {
+    dag.node_cache_version = 2;
+    dag.browser_media_version = 1;
     planHash = await computePlanHash(dag);
     dag.reasoning_trace.plan_hash = planHash;
 
@@ -882,13 +892,17 @@ export async function handleChat(
 
     if (expectedCloudCost > 0) {
       // Cloud / Multi-Node / Fallback execution: atomic reservation of expected credits
-      const reserveResult = await env.DB.prepare(
-        "UPDATE users SET credits = credits - ? WHERE user_id = ? AND credits >= ?"
-      )
-        .bind(expectedCloudCost, session.userId, expectedCloudCost)
-        .run();
-
-      if (!reserveResult.meta.changes || reserveResult.meta.changes === 0) {
+      const reserveResult = await reservePhaseCredits(
+        env,
+        session.userId,
+        runId,
+        "initial_stream",
+        "initial",
+        expectedCloudCost
+      );
+      if (reserveResult === "conflict")
+        return Response.json({ error: "phase_already_reserved" }, { status: 409 });
+      if (reserveResult === "insufficient_quota") {
         const quotaMsg = `可用积分不足，执行该工作流需预扣 ${expectedCloudCost} 积分，请先充值额度。`;
         await releaseLockOnAbort({
           outcome: "FAILED",
@@ -919,6 +933,9 @@ export async function handleChat(
       hasPreDeducted: hasReservedCredit,
       preDeductedCredits: hasReservedCredit ? expectedCloudCost : 0,
       billingPhaseLabel: "initial_stream",
+      billingRunId: runId,
+      onRenewExecutionLock: () =>
+        renewActiveRunLease(env, session.userId, envelope.session_id, runId),
       allowStandbyFailover: orchestrationOptions.reRouteMode !== "switch_model",
       runId,
       planHash,
@@ -994,9 +1011,13 @@ export async function handleChat(
     // Refund reserved credit if execution setup failed
     if (hasReservedCredit) {
       try {
-        await env.DB.prepare("UPDATE users SET credits = credits + ? WHERE user_id = ?")
-          .bind(expectedCloudCost, session.userId)
-          .run();
+        await settleOrQueueBillingPhase(env, {
+          userId: session.userId,
+          runId: runId,
+          phase: "initial_stream",
+          reservedCredits: expectedCloudCost,
+          actualCost: 0
+        });
       } catch (refundErr) {
         console.error("[Chat] Failed to refund reserved credit on execution error:", refundErr);
       }
@@ -1049,6 +1070,7 @@ export async function handleChatContinue(
     continuation_token: string;
     status: "success" | "candidate_failed";
     client_step_output?: string;
+    output_asset_id?: string;
     failed_model_id?: string;
     error_reason?: string;
     upstream_context?: string;
@@ -1241,26 +1263,6 @@ export async function handleChatContinue(
         }
       );
     }
-    const renewRes = await renewSessionExecutionLock(env, {
-      userId: session.userId,
-      sessionId: effectiveEnvelope.session_id,
-      runId: planRunId
-    });
-    if (!renewRes.ok) {
-      return new Response(
-        JSON.stringify({
-          error: renewRes.reason,
-          message:
-            renewRes.reason === "session_deleted"
-              ? "会话已被永久删除，禁止继续执行。"
-              : "当前会话占用已变更或被其他运行接管。"
-        }),
-        {
-          status: renewRes.reason === "session_deleted" ? 410 : 409,
-          headers: { "Content-Type": "application/json" }
-        }
-      );
-    }
   } else {
     const orchestrationOpts: OrchestrationOptions = {
       ...(body.orchestration_options || {}),
@@ -1378,6 +1380,22 @@ export async function handleChatContinue(
     if (completedIdx >= 0 && dag.nodes[completedIdx]) {
       const completedNodeId =
         dag.nodes[completedIdx].node_id || dag.nodes[completedIdx].role.role_id;
+      const expected = dag.nodes[completedIdx].role.out_modalities.find(
+        (m) => m === "image" || m === "audio"
+      );
+      if (planRunId && expected && (body.output_asset_id || dag.browser_media_version)) {
+        const media = await claimBrowserMedia(
+          env,
+          session.userId,
+          effectiveEnvelope.session_id,
+          planRunId,
+          completedIdx,
+          body.output_asset_id,
+          expected
+        );
+        if (!media) return Response.json({ error: "invalid_browser_media" }, { status: 422 });
+        phase1Bundle.generatedMedia.push(media);
+      }
       storedStepOutputs[completedNodeId] = injectedUpstreamText;
     }
   }
@@ -1407,97 +1425,45 @@ export async function handleChatContinue(
     }
   }
 
-  if (expectedContinueCost > 0) {
-    const reserveResult = await env.DB.prepare(
-      "UPDATE users SET credits = credits - ? WHERE user_id = ? AND credits >= ?"
-    )
-      .bind(expectedContinueCost, session.userId, expectedContinueCost)
-      .run();
-
-    if (!reserveResult.meta.changes || reserveResult.meta.changes === 0) {
-      // Note: Handshake record remains 'ISSUED', allowing safe retry without burning the token
-      return new Response(
-        JSON.stringify({
-          error: "insufficient_quota",
-          message: `当前可用积分不足，执行后续云端任务需 ${expectedContinueCost} 积分，请先充值额度。`
-        }),
-        {
-          status: 403,
-          headers: { "Content-Type": "application/json" }
-        }
-      );
-    }
-    hasReservedCredit = true;
-  }
-
-  // Phase 2: Atomically advance handshake state to 'CONSUMED' with CAS Anti-Replay
-  const casResult = await env.DB.prepare(
-    `
-    UPDATE dag_handshakes
-    SET status = 'CONSUMED'
-    WHERE handshake_id = ? AND user_id = ? AND status = 'ISSUED' AND datetime(expires_at) > datetime('now')
-  `
-  )
-    .bind(claims.jti, session.userId)
-    .run();
-
-  if (!casResult.meta.changes || casResult.meta.changes === 0) {
-    // If CAS failed (concurrent replay attempt), roll back the reserved credit compensation
-    if (hasReservedCredit) {
-      await env.DB.prepare("UPDATE users SET credits = credits + ? WHERE user_id = ?")
-        .bind(expectedContinueCost, session.userId)
-        .run();
-      hasReservedCredit = false;
-    }
-    return new Response(
-      JSON.stringify({
-        error: "handshake_already_consumed_or_expired",
-        message: "该任务接力握手已被消费或已超时，严禁重放执行。"
-      }),
+  const billingRunId = planRunId || "legacy:" + claims.jti;
+  const resumePhaseLabel = "resume_" + claims.jti;
+  const takeover =
+    body.status === "candidate_failed" && planRunId && planExecOwner === "BROWSER_TAIL";
+  const reservation = await reservePhaseCredits(
+    env,
+    session.userId,
+    billingRunId,
+    resumePhaseLabel,
+    "resume",
+    expectedContinueCost,
+    claims.jti,
+    takeover ? effectiveEnvelope.session_id : undefined,
+    planRunId ? effectiveEnvelope.session_id : undefined
+  );
+  if (reservation !== "reserved") {
+    const quota = reservation === "insufficient_quota";
+    return Response.json(
       {
-        status: 409,
-        headers: { "Content-Type": "application/json" }
-      }
+        error: quota ? "insufficient_quota" : "handshake_already_consumed_or_expired",
+        message: quota ? "后续云端任务积分不足" : "任务已被接管或握手已失效"
+      },
+      { status: quota ? 403 : 409 }
     );
   }
-
-  // Tail failover ownership handover (REV-01): invalidate browser tail nonce when cloud takes over
-  if (body.status === "candidate_failed" && planRunId && planExecOwner === "BROWSER_TAIL") {
-    const claimedTakeover = await claimCloudFailoverOwnership(
-      env,
-      session.userId,
-      effectiveEnvelope.session_id,
-      planRunId
-    );
-    if (!claimedTakeover) {
-      if (hasReservedCredit) {
-        await env.DB.prepare("UPDATE users SET credits = credits + ? WHERE user_id = ?")
-          .bind(expectedContinueCost, session.userId)
-          .run();
-        hasReservedCredit = false;
-      }
-      return new Response(
-        JSON.stringify({
-          error: "already_committed_or_taken_over",
-          message: "该尾节点已被端侧提交或已被另一云端接管流程接手。"
-        }),
-        {
-          status: 409,
-          headers: { "Content-Type": "application/json" }
-        }
-      );
-    }
-  }
+  hasReservedCredit = expectedContinueCost > 0;
 
   // 5. Execute resumed DAG stream
   try {
-    const resumePhaseLabel = `resume_${claims.jti}`;
     const stream = await executeDAGStream(env, dag, effectiveEnvelope, {
       userId: session.userId,
       sessionId: effectiveEnvelope.session_id,
       hasPreDeducted: hasReservedCredit,
       preDeductedCredits: hasReservedCredit ? expectedContinueCost : 0,
       billingPhaseLabel: resumePhaseLabel,
+      billingRunId,
+      onRenewExecutionLock: planRunId
+        ? () => renewActiveRunLease(env, session.userId, effectiveEnvelope.session_id, planRunId)
+        : undefined,
       startStepIndex,
       injectedUpstreamText,
       continuationHandshakeId: claims.jti,
@@ -1528,15 +1494,13 @@ export async function handleChatContinue(
           sessionId: effectiveEnvelope.session_id,
           ...info
         }),
-      onSettlePhaseBilling: planRunId
-        ? (phaseParams) =>
-            settleOrQueueBillingPhase(env, {
-              userId: session.userId,
-              runId: planRunId,
-              templateNameZh: dag.template.name_zh,
-              ...phaseParams
-            })
-        : undefined,
+      onSettlePhaseBilling: (phaseParams) =>
+        settleOrQueueBillingPhase(env, {
+          userId: session.userId,
+          runId: billingRunId,
+          templateNameZh: dag.template.name_zh,
+          ...phaseParams
+        }),
       onSaveCloudTailResult: planRunId
         ? (tailPayload) =>
             saveCloudTailResult(env, {
@@ -1593,9 +1557,13 @@ export async function handleChatContinue(
     console.error("[ChatContinue] Stream execution error:", err);
     if (hasReservedCredit) {
       try {
-        await env.DB.prepare("UPDATE users SET credits = credits + ? WHERE user_id = ?")
-          .bind(expectedContinueCost, session.userId)
-          .run();
+        await settleOrQueueBillingPhase(env, {
+          userId: session.userId,
+          runId: billingRunId,
+          phase: resumePhaseLabel,
+          reservedCredits: expectedContinueCost,
+          actualCost: 0
+        });
       } catch (refundErr) {
         console.error("[ChatContinue] Failed to refund reserved credit:", refundErr);
       }

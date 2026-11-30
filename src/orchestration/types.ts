@@ -129,6 +129,7 @@ export interface UnifiedProtocolEnvelope {
  * Functional role unit in an orchestration graph (e.g. perception, analysis, synthesis).
  */
 export interface DAGRole {
+  original_media?: "image" | "audio";
   role_id: string;
   name_zh: string;
   name_en: string;
@@ -208,6 +209,7 @@ export interface InstantiatedDAGNode {
   parallel_group?: string;
   is_reducer?: boolean;
   perceptual_cache_hit?: boolean;
+  unavailable_chosen_model_id?: string;
   cached_output?: string;
   focus_hint?: string;
   task_scope?: PerceptualTaskScope;
@@ -279,10 +281,12 @@ export interface ClarificationPromptInfo {
 }
 
 export interface InstantiatedDAG {
+  browser_media_version?: number;
   template: DAGTemplate;
   candidate_templates: DAGTemplate[]; // Top 3 candidate templates
   nodes: InstantiatedDAGNode[];
   topology_mode?: "standard" | "compositional";
+  node_cache_version?: 2;
   reasoning_trace: {
     intent_state: IntentState | null;
     target_branch_id?: string;
