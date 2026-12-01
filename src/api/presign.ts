@@ -2,9 +2,59 @@ import { Env } from "../types";
 import { getSession } from "../auth/middleware";
 import { getSinglePresignedPutUrl } from "../lib/r2s3";
 import { registerPresignedAssetTicket } from "./session";
+import {
+  parseMultipartWithLimit,
+  safeDecodeURIComponent,
+  sanitizeUploadFilename
+} from "../lib/utils";
 
 const MAX_CHAT_FILE_SIZE = 25 * 1024 * 1024; // 25MB hard limit
 const DAILY_UPLOAD_QUOTA = 50;
+
+const BLOCKED_ACTIVE_UPLOAD_MIMES = new Set([
+  "text/html",
+  "application/xhtml+xml",
+  "image/svg+xml",
+  "application/javascript",
+  "text/javascript",
+  "application/x-javascript",
+  "text/xml",
+  "application/xml"
+]);
+
+const SAFE_INLINE_ASSET_MIMES = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/gif",
+  "image/webp",
+  "audio/mpeg",
+  "audio/wav",
+  "audio/ogg",
+  "audio/webm",
+  "audio/mp4",
+  "application/pdf",
+  "text/plain"
+]);
+
+function normalizeUploadMimeType(rawMime: string | undefined): string {
+  const base = String(rawMime || "")
+    .split(";")[0]
+    .trim()
+    .toLowerCase();
+  if (!base || BLOCKED_ACTIVE_UPLOAD_MIMES.has(base)) {
+    return "application/octet-stream";
+  }
+  return base;
+}
+
+async function reserveDailyUploadQuota(env: Env, counterKey: string): Promise<boolean> {
+  const res = await env.DB.prepare(
+    "INSERT INTO system_counters (key, value) VALUES (?, 1) ON CONFLICT(key) DO UPDATE SET value = value + 1 WHERE system_counters.value < ?"
+  )
+    .bind(counterKey, DAILY_UPLOAD_QUOTA)
+    .run();
+  return !!res.meta?.changes;
+}
 
 async function checkDailyUploadQuota(
   env: Env,
@@ -98,10 +148,19 @@ export async function handleChatPresign(
     });
   }
 
-  const fileName = (body.file_name || (body as any).fileName || "upload.bin").replace(
-    /[^a-zA-Z0-9._-]/g,
-    "_"
-  );
+  const fileName = sanitizeUploadFilename(body.file_name || (body as any).fileName, "upload.bin");
+  if (!fileName) {
+    return new Response(
+      JSON.stringify({
+        error: "invalid_file_name",
+        message: "文件名包含非法路径片段，请重新命名后重试。"
+      }),
+      {
+        status: 400,
+        headers: { "Content-Type": "application/json" }
+      }
+    );
+  }
   const rawFileSize = Number(
     body.file_size !== undefined ? body.file_size : (body as any).fileSize
   );
@@ -130,20 +189,26 @@ export async function handleChatPresign(
       }
     );
   }
-  const mimeType = body.mime_type || (body as any).fileType || "application/octet-stream";
+  const mimeType = normalizeUploadMimeType(body.mime_type || (body as any).fileType);
 
   // 3. Generate presigned URL targeting tmp/ directory
   const assetId = crypto.randomUUID();
   const r2Key = `tmp/${session.userId}/${assetId}/${fileName}`;
 
   try {
+    if (!(await reserveDailyUploadQuota(env, presignCounterKey))) {
+      return new Response(
+        JSON.stringify({
+          error: "presign_daily_limit",
+          message: "今日临时文件上传次数已达上限（50 次/日），请明日再试。"
+        }),
+        {
+          status: 429,
+          headers: { "Content-Type": "application/json" }
+        }
+      );
+    }
     const uploadUrl = await getSinglePresignedPutUrl(env, r2Key, mimeType, fileSize, 300);
-    await env.DB.prepare(
-      "INSERT INTO system_counters (key, value) VALUES (?, 1) ON CONFLICT(key) DO UPDATE SET value = value + 1"
-    )
-      .bind(presignCounterKey)
-      .run()
-      .catch(() => {});
     await registerPresignedAssetTicket(env, {
       assetId,
       userId: session.userId,
@@ -234,11 +299,10 @@ export async function handleChatUpload(
     );
   }
 
-  // 2. Check Content-Length BEFORE buffering multipart FormData into 128MB Worker memory (NM-AUD-02)
-  const rawContentLength = request.headers.get("Content-Length");
-  if (rawContentLength) {
-    const contentLen = Number(rawContentLength);
-    if (Number.isFinite(contentLen) && contentLen > MAX_CHAT_FILE_SIZE + 65536) {
+  // 2. Enforce streaming byte limit BEFORE buffering multipart FormData into 128MB Worker memory (NM-AUD-02)
+  const parsedMultipart = await parseMultipartWithLimit(request, MAX_CHAT_FILE_SIZE + 65536);
+  if (!parsedMultipart.ok) {
+    if (parsedMultipart.status === 413) {
       return new Response(
         JSON.stringify({
           error: "file_too_large",
@@ -250,18 +314,12 @@ export async function handleChatUpload(
         }
       );
     }
-  }
-
-  // 3. Parse FormData
-  let formData: FormData;
-  try {
-    formData = await request.formData();
-  } catch (err) {
     return new Response(JSON.stringify({ error: "Invalid multipart form data" }), {
       status: 400,
       headers: { "Content-Type": "application/json" }
     });
   }
+  const formData = parsedMultipart.formData;
 
   const file = formData.get("file") as File | null;
   const modality = (formData.get("modality") as string) || "image";
@@ -286,12 +344,36 @@ export async function handleChatUpload(
     );
   }
 
-  const fileName = (file.name || "upload.bin").replace(/[^a-zA-Z0-9._-]/g, "_");
+  const fileName = sanitizeUploadFilename(file.name, "upload.bin");
+  if (!fileName) {
+    return new Response(
+      JSON.stringify({
+        error: "invalid_file_name",
+        message: "文件名包含非法路径片段，请重新命名后重试。"
+      }),
+      {
+        status: 400,
+        headers: { "Content-Type": "application/json" }
+      }
+    );
+  }
   const assetId = crypto.randomUUID();
   const r2Key = `tmp/${session.userId}/${assetId}/${fileName}`;
-  const contentType = file.type || "application/octet-stream";
+  const contentType = normalizeUploadMimeType(file.type);
 
   try {
+    if (!(await reserveDailyUploadQuota(env, uploadQuota.counterKey))) {
+      return new Response(
+        JSON.stringify({
+          error: "presign_daily_limit",
+          message: "今日临时文件上传次数已达上限（50 次/日），请明日再试。"
+        }),
+        {
+          status: 429,
+          headers: { "Content-Type": "application/json" }
+        }
+      );
+    }
     await env.R2.put(r2Key, file.stream(), {
       httpMetadata: {
         contentType: contentType
@@ -302,13 +384,6 @@ export async function handleChatUpload(
         assetId: assetId
       }
     });
-
-    await env.DB.prepare(
-      "INSERT INTO system_counters (key, value) VALUES (?, 1) ON CONFLICT(key) DO UPDATE SET value = value + 1"
-    )
-      .bind(uploadQuota.counterKey)
-      .run()
-      .catch(() => {});
 
     await registerPresignedAssetTicket(env, {
       assetId,
@@ -361,9 +436,15 @@ export async function handleGetAsset(request: Request, env: Env): Promise<Respon
   let key = url.searchParams.get("key");
   if (!key) {
     if (url.pathname.startsWith("/api/assets/")) {
-      key = decodeURIComponent(url.pathname.slice("/api/assets/".length));
+      key = safeDecodeURIComponent(url.pathname.slice("/api/assets/".length));
+      if (key === null) {
+        return new Response("Invalid asset key encoding", { status: 400 });
+      }
     } else if (url.pathname.startsWith("/api/asset/")) {
-      key = decodeURIComponent(url.pathname.slice("/api/asset/".length));
+      key = safeDecodeURIComponent(url.pathname.slice("/api/asset/".length));
+      if (key === null) {
+        return new Response("Invalid asset key encoding", { status: 400 });
+      }
     }
   }
 
@@ -414,6 +495,10 @@ export async function handleGetAsset(request: Request, env: Env): Promise<Respon
 
   const headers = new Headers();
   object.writeHttpMetadata(headers);
+  const contentTypeBase = (headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
+  if (!SAFE_INLINE_ASSET_MIMES.has(contentTypeBase)) {
+    headers.set("Content-Disposition", "attachment");
+  }
   headers.set("etag", object.httpEtag);
   headers.set("cache-control", "private, max-age=86400");
   headers.set("X-Content-Type-Options", "nosniff");

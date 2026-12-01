@@ -14,17 +14,19 @@ async function getGenerator(modelEndpoint, onProgress, forceDevice = null, task 
   currentTask = task;
   currentLoadedEndpoint = modelEndpoint;
   generatorPromise = (async () => {
-    // Load the optional polyfill inside the inference request so errors reach the app.
+    // Load same-origin vendored polyfill & Transformers.js v3.8.1 runtime (M-07a)
     if (typeof globalThis.Float16Array === 'undefined') {
-      const { Float16Array } = await import('https://cdn.jsdelivr.net/npm/@petamoriken/float16@3.8.7/browser/float16.mjs');
+      const { Float16Array } = await import('/vendor/float16/float16.mjs');
       globalThis.Float16Array = Float16Array;
     }
-    // Import Transformers.js v3.8.1 from jsDelivr CDN
-    const { pipeline, env, TextStreamer } = await import('https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.8.1');
+    const { pipeline, env, TextStreamer } = await import('/vendor/transformers/transformers.min.js');
 
     // Configure Transformers.js environment
     env.allowLocalModels = false;
     env.useBrowserCache = true; // Use Cache API / OPFS for local weight persistence
+    if (env.backends?.onnx?.wasm) {
+      env.backends.onnx.wasm.wasmPaths = '/vendor/transformers/';
+    }
 
     let gen = null;
     let usedDevice = 'wasm';
@@ -178,7 +180,7 @@ self.onmessage = async (e) => {
       if (!media && payload.inputs?.some(m => m === 'image' || m === 'audio')) throw new Error('本地感知节点缺少媒体');
       if (outputModality === 'image' && !media) {
         self.postMessage({ type: 'IMAGE_GENERATION_PROGRESS', role_id, model_id, completed: 0, total: 0 });
-        const { generateTextImage } = await import('./local-image-generation.js?v=20261130-release3');
+        const { generateTextImage } = await import('./local-image-generation.js?v=20261201-release1');
         if (forceDevice) throw new Error('浏览器端文生图需要 WebGPU');
         const previous = generatorPromise;
         generatorPromise = null;
@@ -205,7 +207,7 @@ self.onmessage = async (e) => {
             const ctx = canvas.getContext('2d');
             ctx.drawImage(input, 0, 0);
             const pixels = ctx.getImageData(0, 0, input.width, input.height);
-            const {RawImage} = await import('https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.8.1');
+            const {RawImage} = await import('/vendor/transformers/transformers.min.js');
             image = new RawImage(pixels.data, input.width, input.height, 4).rgb();
           }
           const runner = await getGenerator(targetEndpoint, onProgress, forceDevice, task);

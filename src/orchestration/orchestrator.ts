@@ -8,7 +8,7 @@ import {
   SENTINEL_UNREACHABLE_TEMPLATE
 } from "./competence";
 import { generatePromptEmbedding, scoreAndRankRoleModels } from "./scoring";
-import { performGatewaySafetyAudit } from "./safety";
+import { performBoundedGatewaySafetyAudit, performGatewaySafetyAudit } from "./safety";
 import {
   AssetBindingDecision,
   AssetDescriptor,
@@ -530,10 +530,27 @@ export async function runOrchestrationPipeline(
   options: OrchestrationOptions = {}
 ): Promise<InstantiatedDAG> {
   // ----------------------------------------------------
-  // Guardrail 1: Gateway safety audit (strictly on pure user directive)
+  // Guardrail 1: Gateway safety audit (user directive + custom fine-tuning prompts, excluding history & attachments)
   // ----------------------------------------------------
   const pureDirective = envelope.instruction_payload;
-  const safetyAudit = await performGatewaySafetyAudit(env, pureDirective);
+  let safetyAudit = await performGatewaySafetyAudit(env, pureDirective);
+  if (safetyAudit.isSafe) {
+    const customTweakInputs: string[] = [];
+    if (typeof options.customNodePrompt === "string" && options.customNodePrompt.trim()) {
+      customTweakInputs.push(options.customNodePrompt);
+    }
+    if (options.customRolePrompts && typeof options.customRolePrompts === "object") {
+      for (const val of Object.values(options.customRolePrompts)) {
+        if (typeof val === "string" && val.trim()) {
+          customTweakInputs.push(val);
+        }
+      }
+    }
+    for (const tweakText of customTweakInputs) {
+      safetyAudit = await performBoundedGatewaySafetyAudit(env, tweakText);
+      if (!safetyAudit.isSafe) break;
+    }
+  }
   if (!safetyAudit.isSafe) {
     const firewallRole: DAGRole = {
       role_id: "role_edge_firewall",

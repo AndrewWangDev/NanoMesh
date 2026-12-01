@@ -48,12 +48,20 @@ export async function getSession(request: Request, env: Env): Promise<SessionPay
     user = await env.DB.prepare("SELECT token_version, email FROM users WHERE user_id = ?")
       .bind(payload.userId)
       .first<{ token_version: number | null; email: string }>();
-  } catch (dbErr) {
-    // Graceful fallback during migration deployment window if token_version is not yet applied
-    user = await env.DB.prepare("SELECT email FROM users WHERE user_id = ?")
-      .bind(payload.userId)
-      .first<{ email: string }>()
-      .then((r) => (r ? { token_version: 1, email: r.email } : null));
+  } catch (dbErr: any) {
+    // Only fall back when the legacy schema lacks token_version; fail closed on storage outages
+    if (
+      String(dbErr?.message || "")
+        .toLowerCase()
+        .includes("no such column")
+    ) {
+      user = await env.DB.prepare("SELECT email FROM users WHERE user_id = ?")
+        .bind(payload.userId)
+        .first<{ email: string }>()
+        .then((r) => (r ? { token_version: 1, email: r.email } : null));
+    } else {
+      return null;
+    }
   }
 
   if (!user || (user.email && user.email.startsWith("deleted_"))) return null;

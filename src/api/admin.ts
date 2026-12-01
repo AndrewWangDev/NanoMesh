@@ -2,7 +2,7 @@ import type { Env } from "../types";
 import { safeJsonBody, safeParseInt } from "../lib/utils";
 import { signJWT, verifyJWT } from "../auth/jwt";
 import { AwsClient } from "aws4fetch";
-import { getCloudflareAccountId } from "../lib/r2s3";
+import { getCloudflareAccountId, getSinglePresignedPutUrl } from "../lib/r2s3";
 import { hashGiftCode, normalizeGiftCode, getPersistentSalt } from "./billing";
 import { resolveRoleCompetence } from "../orchestration/competence";
 import { isSafeExternalUrl } from "../orchestration/dispatcher";
@@ -65,14 +65,13 @@ export async function getAdminSession(request: Request, env: Env) {
     const adminSecret = await getAdminSigningSecret(env);
     const payload = await verifyJWT(token, adminSecret);
     if (!payload || payload.role !== "admin") return null;
-    if (payload.typ !== undefined && payload.typ !== "admin_session") return null;
+    if (payload.typ !== "admin_session") return null;
+    if (typeof payload.jti !== "string" || !payload.jti) return null;
 
-    if (payload.jti) {
-      const revoked = await env.DB.prepare("SELECT value FROM system_counters WHERE key = ?")
-        .bind(`admin_revoked_${payload.jti}`)
-        .first<{ value: number }>();
-      if (revoked) return null;
-    }
+    const revoked = await env.DB.prepare("SELECT value FROM system_counters WHERE key = ?")
+      .bind(`admin_revoked_${payload.jti}`)
+      .first<{ value: number }>();
+    if (revoked) return null;
 
     return payload;
   } catch (e) {}
@@ -126,6 +125,49 @@ export async function handleAdminLogin(
     });
   }
 
+  // Atomic + historical rate limit: 5 failed attempts per IP & 20 global attempts per 15m window
+  const window15m = Math.floor(Date.now() / (15 * 60 * 1000));
+  const adminIpTryKey = `admin_ip_try_${window15m}_${ip}`;
+  const adminGlobalTryKey = `admin_global_try_${window15m}`;
+  const [ipTryRow, globalTryRow] = await Promise.all([
+    env.DB.prepare("SELECT value FROM system_counters WHERE key = ?")
+      .bind(adminIpTryKey)
+      .first<{ value: number }>(),
+    env.DB.prepare("SELECT value FROM system_counters WHERE key = ?")
+      .bind(adminGlobalTryKey)
+      .first<{ value: number }>()
+  ]);
+  if ((ipTryRow && ipTryRow.value >= 10) || (globalTryRow && globalTryRow.value >= 30)) {
+    return new Response(
+      JSON.stringify({ error: "Too many failed login attempts. Please wait 15 minutes." }),
+      {
+        status: 429,
+        headers: { "Content-Type": "application/json" }
+      }
+    );
+  }
+  const [ipSlot, globalSlot] = await Promise.all([
+    env.DB.prepare(
+      "INSERT INTO system_counters (key, value) VALUES (?, 1) ON CONFLICT(key) DO UPDATE SET value = value + 1 WHERE system_counters.value < 10"
+    )
+      .bind(adminIpTryKey)
+      .run(),
+    env.DB.prepare(
+      "INSERT INTO system_counters (key, value) VALUES (?, 1) ON CONFLICT(key) DO UPDATE SET value = value + 1 WHERE system_counters.value < 30"
+    )
+      .bind(adminGlobalTryKey)
+      .run()
+  ]);
+  if (!ipSlot.meta?.changes || !globalSlot.meta?.changes) {
+    return new Response(
+      JSON.stringify({ error: "Too many failed login attempts. Please wait 15 minutes." }),
+      {
+        status: 429,
+        headers: { "Content-Type": "application/json" }
+      }
+    );
+  }
+
   // Rate limit: 5 failed attempts per IP in last 15 minutes
   const failRecord = await env.DB.prepare(
     "SELECT COUNT(*) as count FROM admin_login_attempts WHERE ip = ? AND created_at > datetime('now', '-15 minutes')"
@@ -157,8 +199,14 @@ export async function handleAdminLogin(
     });
   }
 
-  // Clear failed attempts on successful authentication
-  await env.DB.prepare("DELETE FROM admin_login_attempts WHERE ip = ?").bind(ip).run();
+  // Clear failed attempts and release current-window try slots on successful authentication
+  await Promise.all([
+    env.DB.prepare("DELETE FROM admin_login_attempts WHERE ip = ?").bind(ip).run(),
+    env.DB.prepare("DELETE FROM system_counters WHERE key = ?").bind(adminIpTryKey).run(),
+    env.DB.prepare("UPDATE system_counters SET value = MAX(value - 1, 0) WHERE key = ?")
+      .bind(adminGlobalTryKey)
+      .run()
+  ]);
 
   const adminSecret = await getAdminSigningSecret(env);
   const token = await signJWT(
@@ -1018,30 +1066,33 @@ export async function handleAdminUploadLightNode(request: Request, env: Env): Pr
   const session = await getAdminSession(request, env);
   if (!session) return new Response("Unauthorized", { status: 401 });
 
-  const body = (await safeJsonBody(request)) as { filename?: string };
+  const body = (await safeJsonBody(request)) as { filename?: string; file_size?: number };
   const filename = (body.filename || "").replace(/[^a-zA-Z0-9_\-\.]/g, "_");
-  if (!filename) return Response.json({ error: "Missing filename" }, { status: 400 });
+  if (!filename || filename === "." || filename === ".." || filename.includes("..")) {
+    return Response.json({ error: "Invalid filename" }, { status: 400 });
+  }
+  const allowedExt = /\.(onnx|json|bin|wasm|txt|safetensors)$/i;
+  if (!allowedExt.test(filename)) {
+    return Response.json({ error: "Unsupported light node asset extension" }, { status: 400 });
+  }
+  const rawSize = Number(body.file_size);
+  if (!Number.isFinite(rawSize) || rawSize < 1 || rawSize > 500 * 1024 * 1024) {
+    return Response.json({ error: "Invalid file_size (1 byte - 500MB)" }, { status: 400 });
+  }
+  const fileSize = Math.floor(rawSize);
 
   const objectKey = `models/light/${Date.now()}_${filename}`;
-  const aws = new AwsClient({
-    accessKeyId: env.R2_ACCESS_KEY_ID,
-    secretAccessKey: env.R2_SECRET_ACCESS_KEY,
-    service: "s3",
-    region: "auto"
-  });
-  const bucket = (env as any).R2_BUCKET_NAME || "nanomesh-assets";
-  const accountId = getCloudflareAccountId(env);
-  const objectUrl = new URL(`https://${accountId}.r2.cloudflarestorage.com/${bucket}/${objectKey}`);
-  objectUrl.searchParams.set("X-Amz-Expires", "3600");
-
-  const presigned = await aws.sign(objectUrl, {
-    method: "PUT",
-    aws: { signQuery: true }
-  });
+  const uploadUrl = await getSinglePresignedPutUrl(
+    env,
+    objectKey,
+    "application/octet-stream",
+    fileSize,
+    300
+  );
 
   return Response.json({
     success: true,
-    upload_url: presigned.url,
+    upload_url: uploadUrl,
     r2_key: objectKey,
     public_url: `/api/assets/${objectKey}`
   });
@@ -1085,6 +1136,12 @@ export async function handleAdminCreateOrUpdateRole(request: Request, env: Env):
 
   if (!roleId || !nameZh) {
     return Response.json({ error: "Missing required fields: role_id, name_zh" }, { status: 400 });
+  }
+  if (!/^[a-zA-Z0-9_\-\.]+$/.test(roleId) || roleId.length > 128) {
+    return Response.json(
+      { error: "role_id 仅允许字母、数字、下划线、中划线和点号" },
+      { status: 400 }
+    );
   }
 
   const roleRows = await env.DB.prepare("SELECT * FROM dag_roles").all<any>();
@@ -1429,6 +1486,12 @@ export async function handleAdminCreateOrUpdateTemplate(
       { status: 400 }
     );
   }
+  if (templateId && (!/^[a-zA-Z0-9_\-\.]+$/.test(templateId) || templateId.length > 128)) {
+    return Response.json(
+      { error: "template_id 仅允许字母、数字、下划线、中划线和点号" },
+      { status: 400 }
+    );
+  }
 
   const existingTpl = templateId
     ? await env.DB.prepare("SELECT * FROM dag_templates WHERE template_id = ?")
@@ -1738,29 +1801,6 @@ export async function handleAdminUpdateModel(request: Request, env: Env): Promis
         );
       }
 
-      if (targetEndpoint.startsWith("http://") || targetEndpoint.startsWith("https://")) {
-        if (!isSafeExternalUrl(targetEndpoint, env.ENVIRONMENT === "production")) {
-          return Response.json(
-            {
-              error:
-                "非法算力终端地址：生产环境强制要求 HTTPS，禁止绑定本地回环、内网私有地址（RFC1918）或受保护的网络接口"
-            },
-            { status: 400 }
-          );
-        }
-      } else if (
-        !targetEndpoint.startsWith("@cf/") &&
-        body.inference_target !== "browser" &&
-        existingModel?.inference_target !== "browser"
-      ) {
-        return Response.json(
-          {
-            error: "未知节点协议：必须为合法 HTTP(S) 地址或 Workers AI 标识符（如 @cf/...）"
-          },
-          { status: 400 }
-        );
-      }
-
       const inferenceTarget = ["browser", "edge", "cloud", "heavy"].includes(
         body.inference_target || ""
       )
@@ -1776,6 +1816,18 @@ export async function handleAdminUpdateModel(request: Request, env: Env): Promis
         body.auth_secret && body.auth_secret !== "••••••••" && body.auth_secret !== "******"
           ? body.auth_secret.trim()
           : existingModel?.auth_secret || null;
+
+      const endpointErr = validateNodeEndpoint(
+        targetEndpoint,
+        inferenceTarget,
+        apiFormat,
+        authMode,
+        env,
+        true
+      );
+      if (endpointErr) {
+        return Response.json({ error: endpointErr }, { status: 400 });
+      }
 
       // Use ON CONFLICT to gracefully handle re-publishing previously published/taken-down models
       await env.DB.prepare(
@@ -1952,8 +2004,11 @@ export async function handleAdminCreateGiftCodes(request: Request, env: Env): Pr
   };
 
   const amount = Number(body.amount);
-  if (isNaN(amount) || amount <= 0 || amount > 10000000) {
-    return Response.json({ error: "Invalid credit amount (1 - 10,000,000)" }, { status: 400 });
+  if (!Number.isInteger(amount) || amount <= 0 || amount > 10000000) {
+    return Response.json(
+      { error: "Invalid credit amount (integer 1 - 10,000,000)" },
+      { status: 400 }
+    );
   }
 
   const count = Math.min(500, Math.max(1, Math.floor(Number(body.count) || 1)));
@@ -2015,7 +2070,7 @@ export async function handleAdminListGiftCodes(request: Request, env: Env): Prom
   const status = url.searchParams.get("status") || "all";
   const batch = url.searchParams.get("batch") || "all";
   const q = (url.searchParams.get("q") || "").trim();
-  const page = safeParseInt(url.searchParams.get("page"), 1, 1);
+  const page = safeParseInt(url.searchParams.get("page"), 1, 1, 10000);
   const limit = safeParseInt(url.searchParams.get("limit"), 50, 1, 100);
   const offset = (page - 1) * limit;
 

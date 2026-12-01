@@ -103,7 +103,10 @@ export async function scoreAndRankRoleModels(
 
     // 5. Serverless Context Fit Score: penalizes models near context exhaustion
     const contextWindow = model.context_window || 4096;
-    const fitRatio = Math.max(0, 1.0 - estimatedTokens / contextWindow);
+    const safeEstimatedTokens = Number.isFinite(estimatedTokens)
+      ? Math.max(0, estimatedTokens)
+      : 512;
+    const fitRatio = Math.min(1.0, Math.max(0, 1.0 - safeEstimatedTokens / contextWindow));
     const contextFitScore = OMEGA_FIT * fitRatio;
 
     // 6. Tier Affinity Score: prioritize client WebGPU and edge Worker AI over commercial APIs / heavy VPS

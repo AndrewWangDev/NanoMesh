@@ -14,6 +14,7 @@ import {
   UnifiedProtocolEnvelope
 } from "../orchestration/types";
 import { extractHandoverBundleFromStepOutputs, HANDOVER_KEY_MEDIA } from "../orchestration/slicing";
+import { safeDecodeURIComponent } from "../lib/utils";
 
 export class StorageUnavailableError extends Error {
   constructor(message = "权威状态存储服务暂时不可用，请稍后重试。") {
@@ -332,7 +333,8 @@ export async function acquireSessionExecutionLock(
   };
 }
 
-// A late browser heartbeat cannot resurrect a run or reset an awaiting commit.
+// A late browser heartbeat cannot resurrect a run or reset an awaiting commit,
+// and total execution lifetime is capped at 30 minutes (> 900s handover TTL).
 export async function renewActiveRunLease(
   env: Env,
   userId: string,
@@ -348,6 +350,7 @@ export async function renewActiveRunLease(
        AND EXISTS (
          SELECT 1 FROM dag_run_plans
          WHERE user_id = ? AND session_id = ? AND run_id = ? AND commit_state = 'PENDING'
+           AND (created_at IS NULL OR datetime(created_at) > datetime('now', '-30 minutes'))
        )`
   )
     .bind(expiresAt, userId, sessionId, runId, userId, sessionId, runId)
@@ -1428,6 +1431,46 @@ export async function computeClientOpRequestDigest(params: {
  * Atomically registers client_op_id & persists the frozen DAG plan BEFORE pre-deduction & dispatch (REV-02).
  * Throws StorageUnavailableError on D1 error (fail-closed, never silently continues!).
  */
+function stripDagSecretsForPersistence(dag: InstantiatedDAG): InstantiatedDAG {
+  const stripModel = <T extends { auth_secret?: string | null }>(m: T): T =>
+    m && m.auth_secret ? { ...m, auth_secret: null } : m;
+  return {
+    ...dag,
+    nodes: (dag.nodes || []).map((n) => ({
+      ...n,
+      selected_model: n.selected_model ? stripModel(n.selected_model) : n.selected_model,
+      standby_models: Array.isArray(n.standby_models) ? n.standby_models.map(stripModel) : []
+    }))
+  };
+}
+
+async function hydrateDagModelSecrets(env: Env, dag: InstantiatedDAG): Promise<InstantiatedDAG> {
+  if (!env?.DB || !Array.isArray(dag.nodes) || dag.nodes.length === 0) return dag;
+  try {
+    const res = await env.DB.prepare("SELECT model_id, auth_secret FROM models").all<{
+      model_id: string;
+      auth_secret?: string | null;
+    }>();
+    const secretMap = new Map<string, string | null>();
+    for (const row of res.results || []) {
+      secretMap.set(row.model_id, row.auth_secret || null);
+    }
+    const hydrateModel = <T extends { model_id: string; auth_secret?: string | null }>(m: T): T =>
+      secretMap.has(m.model_id) ? { ...m, auth_secret: secretMap.get(m.model_id) ?? null } : m;
+    for (const node of dag.nodes) {
+      if (node.selected_model) {
+        node.selected_model = hydrateModel(node.selected_model);
+      }
+      if (Array.isArray(node.standby_models)) {
+        node.standby_models = node.standby_models.map(hydrateModel);
+      }
+    }
+  } catch (err) {
+    console.warn("[Session] Failed to hydrate model secrets from models table:", err);
+  }
+  return dag;
+}
+
 export async function registerAndFreezeDagRunPlan(
   env: Env,
   params: {
@@ -1485,7 +1528,7 @@ export async function registerAndFreezeDagRunPlan(
       params.clientOpId,
       params.requestDigest,
       params.planHash,
-      JSON.stringify(params.dag),
+      JSON.stringify(stripDagSecretsForPersistence(params.dag)),
       JSON.stringify(params.originalEnvelope),
       JSON.stringify(params.resolvedEnvelope),
       params.isReRun ? 1 : 0,
@@ -1597,6 +1640,7 @@ export async function loadAndVerifyDagRunPlan(
   const resolvedEnvelope =
     safeJsonParse<UnifiedProtocolEnvelope | null>(row.resolved_envelope_json, null) || envelope;
   if (!dag || !envelope || !resolvedEnvelope) return null;
+  await hydrateDagModelSecrets(env, dag);
 
   return {
     dag,
@@ -1861,8 +1905,15 @@ export async function retryPendingBillingSettlements(env: Env): Promise<void> {
     `INSERT INTO pending_billing_settlements (user_id,run_id,phase,actual_cost,reserved_credits,detail_label)
     SELECT r.user_id,r.run_id,r.phase,0,SUM(r.amount),'未完成的运行'
     FROM phase_reservations r LEFT JOIN dag_run_plans p ON p.user_id=r.user_id AND p.run_id=r.run_id
-    WHERE p.commit_state IN ('FAILED','ABORTED','COMMITTED') OR
+    WHERE p.commit_state IN ('FAILED','ABORTED') OR
       (p.run_id IS NULL AND (r.run_id NOT LIKE 'legacy:%' OR datetime(r.created_at)<datetime('now','-1 day')))
+    GROUP BY r.user_id,r.run_id,r.phase ON CONFLICT(user_id,run_id,phase) DO NOTHING`
+  ).run();
+  await env.DB.prepare(
+    `INSERT INTO pending_billing_settlements (user_id,run_id,phase,actual_cost,reserved_credits,detail_label)
+    SELECT r.user_id,r.run_id,r.phase,SUM(r.amount),SUM(r.amount),'已提交运行滞留预占核扣'
+    FROM phase_reservations r INNER JOIN dag_run_plans p ON p.user_id=r.user_id AND p.run_id=r.run_id
+    WHERE p.commit_state='COMMITTED'
     GROUP BY r.user_id,r.run_id,r.phase ON CONFLICT(user_id,run_id,phase) DO NOTHING`
   ).run();
   const rows = await env.DB.prepare(
@@ -2853,7 +2904,14 @@ export async function handleGetSessionState(
       headers: { "Content-Type": "application/json" }
     });
   }
-  const cleanId = decodeURIComponent(sessionId || "").trim();
+  const decodedId = safeDecodeURIComponent(sessionId || "");
+  if (decodedId === null) {
+    return new Response(JSON.stringify({ error: "invalid_session_id" }), {
+      status: 400,
+      headers: { "Content-Type": "application/json" }
+    });
+  }
+  const cleanId = decodedId.trim();
   if (!cleanId) {
     return new Response(JSON.stringify({ error: "Missing session_id" }), {
       status: 400,
@@ -2908,7 +2966,14 @@ export async function handleCommitSessionTurn(
       headers: { "Content-Type": "application/json" }
     });
   }
-  const cleanId = decodeURIComponent(sessionId || "").trim();
+  const decodedId = safeDecodeURIComponent(sessionId || "");
+  if (decodedId === null) {
+    return new Response(JSON.stringify({ error: "invalid_session_id" }), {
+      status: 400,
+      headers: { "Content-Type": "application/json" }
+    });
+  }
+  const cleanId = decodedId.trim();
   if (!cleanId) {
     return new Response(JSON.stringify({ error: "Missing session_id" }), {
       status: 400,
@@ -3084,7 +3149,14 @@ export async function handleCommitRetrySessionTurn(
       headers: { "Content-Type": "application/json" }
     });
   }
-  const cleanId = decodeURIComponent(sessionId || "").trim();
+  const decodedId = safeDecodeURIComponent(sessionId || "");
+  if (decodedId === null) {
+    return new Response(JSON.stringify({ error: "invalid_session_id" }), {
+      status: 400,
+      headers: { "Content-Type": "application/json" }
+    });
+  }
+  const cleanId = decodedId.trim();
   if (!cleanId) {
     return new Response(JSON.stringify({ error: "Missing session_id" }), {
       status: 400,
@@ -3306,7 +3378,14 @@ export async function handleAbandonSessionRun(
       headers: { "Content-Type": "application/json" }
     });
   }
-  const cleanId = decodeURIComponent(sessionId || "").trim();
+  const decodedId = safeDecodeURIComponent(sessionId || "");
+  if (decodedId === null) {
+    return new Response(JSON.stringify({ error: "invalid_session_id" }), {
+      status: 400,
+      headers: { "Content-Type": "application/json" }
+    });
+  }
+  const cleanId = decodedId.trim();
   if (!cleanId) {
     return new Response(JSON.stringify({ error: "Missing session_id" }), {
       status: 400,

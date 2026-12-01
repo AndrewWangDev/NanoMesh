@@ -1,5 +1,5 @@
 /* public/auth.js */
-import { t, setLocale, getLocale } from './i18n.js?v=1791660000000';
+import { t, setLocale, getLocale } from './i18n.js?v=20261201-release1';
 
 export function checkTermsAgreed() {
   const termsCheckbox = document.getElementById('terms-checkbox');
@@ -254,13 +254,12 @@ function initFormPersistence() {
     const pwdInput = document.getElementById('password');
     const termsCheckbox = document.getElementById('terms-checkbox');
 
-    // Restore draft
+    // Restore non-sensitive draft fields only (never persist plaintext passwords or OTP codes)
     try {
       const saved = sessionStorage.getItem('nanomesh_login_draft');
       if (saved) {
         const data = JSON.parse(saved);
         if (data.email && emailInput) emailInput.value = data.email;
-        if (data.password && pwdInput) pwdInput.value = data.password;
         if (typeof data.termsChecked === 'boolean' && termsCheckbox) {
           termsCheckbox.checked = data.termsChecked;
         }
@@ -268,19 +267,17 @@ function initFormPersistence() {
       }
     } catch (e) {}
 
-    // Auto-save on input
+    // Auto-save non-sensitive fields on input
     const saveLoginDraft = () => {
       try {
         sessionStorage.setItem('nanomesh_login_draft', JSON.stringify({
           email: emailInput ? emailInput.value : '',
-          password: pwdInput ? pwdInput.value : '',
           termsChecked: termsCheckbox ? termsCheckbox.checked : true
         }));
       } catch (e) {}
     };
 
     emailInput?.addEventListener('input', saveLoginDraft);
-    pwdInput?.addEventListener('input', saveLoginDraft);
     termsCheckbox?.addEventListener('change', saveLoginDraft);
     window.addEventListener('beforeunload', saveLoginDraft);
   }
@@ -294,9 +291,8 @@ function initFormPersistence() {
     const confirmPwdInput = document.getElementById('confirm-password');
     const refCodeInput = document.getElementById('referral-code');
     const termsCheckbox = document.getElementById('terms-checkbox');
-    const codeBoxes = document.querySelectorAll('.code-box');
 
-    // Restore draft
+    // Restore non-sensitive draft fields only (never persist plaintext passwords or OTP codes)
     try {
       const saved = sessionStorage.getItem('nanomesh_reg_draft');
       if (saved) {
@@ -307,16 +303,9 @@ function initFormPersistence() {
           if (emailDomainInput) emailDomainInput.value = data.emailDomain;
           if (emailDomainDisplay) emailDomainDisplay.textContent = data.emailDomain;
         }
-        if (data.password && pwdInput) pwdInput.value = data.password;
-        if (data.confirmPassword && confirmPwdInput) confirmPwdInput.value = data.confirmPassword;
         if (data.referralCode && refCodeInput) refCodeInput.value = data.referralCode;
         if (typeof data.termsChecked === 'boolean' && termsCheckbox) {
           termsCheckbox.checked = data.termsChecked;
-        }
-        if (Array.isArray(data.code) && codeBoxes.length) {
-          codeBoxes.forEach((box, i) => {
-            if (data.code[i] !== undefined) box.value = data.code[i];
-          });
         }
         // Trigger strength and mismatch validation
         if (pwdInput) pwdInput.dispatchEvent(new Event('input'));
@@ -325,19 +314,15 @@ function initFormPersistence() {
       }
     } catch (e) {}
 
-    // Auto-save on input
+    // Auto-save non-sensitive fields on input
     const saveRegDraft = () => {
       try {
-        const codeArr = Array.from(codeBoxes).map(b => b.value);
         sessionStorage.setItem('nanomesh_reg_draft', JSON.stringify({
           username: usernameInput ? usernameInput.value : '',
           emailPrefix: emailPrefixInput ? emailPrefixInput.value : '',
           emailDomain: emailDomainInput ? emailDomainInput.value : '@gmail.com',
-          password: pwdInput ? pwdInput.value : '',
-          confirmPassword: confirmPwdInput ? confirmPwdInput.value : '',
           referralCode: refCodeInput ? refCodeInput.value : '',
-          termsChecked: termsCheckbox ? termsCheckbox.checked : true,
-          code: codeArr
+          termsChecked: termsCheckbox ? termsCheckbox.checked : true
         }));
       } catch (e) {}
     };
@@ -345,11 +330,8 @@ function initFormPersistence() {
     usernameInput?.addEventListener('input', saveRegDraft);
     emailPrefixInput?.addEventListener('input', saveRegDraft);
     emailDomainInput?.addEventListener('change', saveRegDraft);
-    pwdInput?.addEventListener('input', saveRegDraft);
-    confirmPwdInput?.addEventListener('input', saveRegDraft);
     refCodeInput?.addEventListener('input', saveRegDraft);
     termsCheckbox?.addEventListener('change', saveRegDraft);
-    codeBoxes.forEach(b => b.addEventListener('input', saveRegDraft));
 
     document.querySelectorAll('#email-domain-options .select-option').forEach(opt => {
       opt.addEventListener('click', () => setTimeout(saveRegDraft, 50));
@@ -908,11 +890,18 @@ document.addEventListener('DOMContentLoaded', () => {
   });
 
   // OAuth
+  const clearAuthDrafts = () => {
+    try {
+      sessionStorage.removeItem('nanomesh_login_draft');
+      sessionStorage.removeItem('nanomesh_reg_draft');
+    } catch (e) {}
+  };
   document.getElementById('btn-github')?.addEventListener('click', (e) => {
     if (!checkTermsAgreed()) {
       e.preventDefault();
       return;
     }
+    clearAuthDrafts();
     window.location.href = '/api/auth/github';
   });
   document.getElementById('btn-google')?.addEventListener('click', (e) => {
@@ -920,6 +909,7 @@ document.addEventListener('DOMContentLoaded', () => {
       e.preventDefault();
       return;
     }
+    clearAuthDrafts();
     window.location.href = '/api/auth/google';
   });
 });

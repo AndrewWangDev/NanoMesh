@@ -195,8 +195,12 @@ export function isSafeExternalUrl(urlStr: string, requireHttps: boolean = false)
       if (forbiddenPorts.includes(portNum)) return false;
     }
 
-    // Clean IPv6 host brackets (e.g. "[::1]" -> "::1")
-    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+    // Clean IPv6 host brackets and trailing DNS root dot (e.g. "[::1]" -> "::1", "localhost." -> "localhost")
+    const host = parsed.hostname
+      .toLowerCase()
+      .replace(/^\[|\]$/g, "")
+      .replace(/\.+$/, "");
+    if (!host) return false;
 
     // Loopback, all-interfaces, and unroutable addresses (IPv4 & IPv6)
     if (
@@ -231,11 +235,38 @@ export function isSafeExternalUrl(urlStr: string, requireHttps: boolean = false)
       return false;
     }
 
-    // IPv6 Private & Link-Local Ranges:
-    // - fc00::/7 (Unique Local Address, covers fc00:: to fdff::)
-    // - fe80::/10 (Link-Local, covers fe80:: to febf::)
+    // IPv6 Private, Link-Local, Multicast, Transition & Reserved Ranges:
+    // - fc00::/7 (Unique Local Address), fe80::/10 (Link-Local), ff00::/8 (Multicast)
+    // - 64:ff9b::/96 & 64:ff9b:1::/48 (NAT64), 2002::/16 (6to4), 2001::/32 (Teredo), 2001:db8::/32 (Docs), 100::/64 (Discard)
     if (host.includes(":")) {
-      if (/^f[cd][0-9a-f]{2}:/i.test(host) || /^fe[89ab][0-9a-f]:/i.test(host)) return false;
+      if (
+        /^f[cd][0-9a-f]{2}:/i.test(host) ||
+        /^fe[89ab][0-9a-f]:/i.test(host) ||
+        /^ff[0-9a-f]{2}:/i.test(host) ||
+        /^64:ff9b(?::1)?:/i.test(host) ||
+        /^2002:/i.test(host) ||
+        /^2001:(?:0{1,4}(?=:|$)|:)/i.test(host) ||
+        /^2001:0?db8:/i.test(host) ||
+        /^(?:0{1,4}:)*100::/i.test(host)
+      ) {
+        return false;
+      }
+      // IPv4-compatible IPv6 (::127.0.0.1 or ::7f00:1)
+      if (/^::(?!ffff:)/i.test(host) && host !== "::" && host !== "::1") {
+        const compat = host.slice(2);
+        const dotCompat = compat.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
+        if (dotCompat) {
+          if (isPrivateIPv4Octets(parseInt(dotCompat[1], 10), parseInt(dotCompat[2], 10))) {
+            return false;
+          }
+        } else {
+          const hexCompat = compat.split(":");
+          if (hexCompat.length === 2 && hexCompat.every((p) => /^[0-9a-f]{1,4}$/i.test(p))) {
+            const hi = parseInt(hexCompat[0], 16);
+            if (isPrivateIPv4Octets((hi >> 8) & 0xff, hi & 0xff)) return false;
+          }
+        }
+      }
     }
 
     // IPv4-Mapped IPv6 (e.g. ::ffff:127.0.0.1 or WHATWG hex format ::ffff:7f00:1)
@@ -273,6 +304,35 @@ export function isSafeExternalUrl(urlStr: string, requireHttps: boolean = false)
  * Safely decodes a base64 image string with size capping, exception handling,
  * and magic bytes verification (PNG/JPEG/GIF/WebP) to prevent OOM and corrupt R2 writes (NM-AUD-08).
  */
+export function assertSupportedImageBuffer(
+  buffer: ArrayBuffer,
+  maxBytes: number = 15 * 1024 * 1024
+): ArrayBuffer {
+  const len = buffer.byteLength;
+  if (len === 0 || len > maxBytes) {
+    throw new Error(`解码后图像大小异常 (${len} bytes)`);
+  }
+  const u8 = new Uint8Array(buffer);
+  const isPng = len >= 4 && u8[0] === 0x89 && u8[1] === 0x50 && u8[2] === 0x4e && u8[3] === 0x47;
+  const isJpeg = len >= 3 && u8[0] === 0xff && u8[1] === 0xd8 && u8[2] === 0xff;
+  const isGif = len >= 4 && u8[0] === 0x47 && u8[1] === 0x49 && u8[2] === 0x46 && u8[3] === 0x38;
+  const isWebp =
+    len >= 12 &&
+    u8[0] === 0x52 &&
+    u8[1] === 0x49 &&
+    u8[2] === 0x46 &&
+    u8[3] === 0x46 &&
+    u8[8] === 0x57 &&
+    u8[9] === 0x45 &&
+    u8[10] === 0x42 &&
+    u8[11] === 0x50;
+
+  if (!isPng && !isJpeg && !isGif && !isWebp) {
+    throw new Error("安全拦截：解码后的图像二进制魔数不属于受支持的图片格式 (PNG/JPEG/GIF/WebP)");
+  }
+  return buffer;
+}
+
 export function decodeBase64ImageWithGuard(
   b64Str: string,
   maxDecodedBytes: number = 15 * 1024 * 1024
@@ -303,38 +363,33 @@ export function decodeBase64ImageWithGuard(
     u8[i] = binStr.charCodeAt(i);
   }
 
-  const isPng = len >= 4 && u8[0] === 0x89 && u8[1] === 0x50 && u8[2] === 0x4e && u8[3] === 0x47;
-  const isJpeg = len >= 3 && u8[0] === 0xff && u8[1] === 0xd8 && u8[2] === 0xff;
-  const isGif = len >= 4 && u8[0] === 0x47 && u8[1] === 0x49 && u8[2] === 0x46 && u8[3] === 0x38;
-  const isWebp =
-    len >= 12 &&
-    u8[0] === 0x52 &&
-    u8[1] === 0x49 &&
-    u8[2] === 0x46 &&
-    u8[3] === 0x46 &&
-    u8[8] === 0x57 &&
-    u8[9] === 0x45 &&
-    u8[10] === 0x42 &&
-    u8[11] === 0x50;
-
-  if (!isPng && !isJpeg && !isGif && !isWebp) {
-    throw new Error("安全拦截：解码后的图像二进制魔数不属于受支持的图片格式 (PNG/JPEG/GIF/WebP)");
-  }
-
-  return u8.buffer as ArrayBuffer;
+  return assertSupportedImageBuffer(u8.buffer as ArrayBuffer, maxDecodedBytes);
 }
+
+const LLM_META_MARKER_RE =
+  /^(?:【?(?:铁律|输出语言|内容详略|系统守则|指令规则|全局预设|规则说明|交付铁律)|Ironclad Rule)/i;
 
 export function sanitizeLLMOutput(text: string): string {
   if (!text) return "";
-  let cleaned = text;
-  // Strip trailing pseudo-metadata blocks (e.g. prompt rules, system instructions, or style confessions)
-  cleaned = cleaned.replace(
-    /(?:\n+|\r\n)+(?:[#* -]*\**【?(?:铁律|输出语言|内容详略|系统守则|指令规则|全局预设|规则说明|交付铁律)】?\**[:：]?[\s\S]*)$/i,
-    ""
-  );
-  // Strip trailing isolated rule bullet points or meta-confession markers
-  cleaned = cleaned.replace(/(?:\n+|\r\n)+[#* -]*(?:铁律|Ironclad Rule)[:：]?\s*[\s\S]*$/i, "");
-  return cleaned.trim();
+  // Strictly O(N) line-by-line scan avoids quadratic regex backtracking on pathological \n / * inputs (H-03)
+  let pos = text.indexOf("\n");
+  while (pos !== -1) {
+    let p = pos + 1;
+    while (p < text.length) {
+      const ch = text.charCodeAt(p);
+      // '#', '*', ' ', '-'
+      if (ch === 35 || ch === 42 || ch === 32 || ch === 45) {
+        p++;
+      } else {
+        break;
+      }
+    }
+    if (p < text.length && LLM_META_MARKER_RE.test(text.slice(p, p + 32))) {
+      return text.slice(0, pos).trim();
+    }
+    pos = text.indexOf("\n", pos + 1);
+  }
+  return text.trim();
 }
 
 function buildConstraintDirective(targetLang?: string, outputStyle?: string): string {
@@ -828,13 +883,21 @@ async function parseAIResponse(
         if (done) break;
         const decoded = decoder.decode(value, { stream: true });
         streamBuffer += decoded;
-        rawAccumulated += decoded;
+        if (streamBuffer.length > 2 * 1024 * 1024) {
+          throw new Error("上游流单行缓冲超出 2MB 安全上限");
+        }
+        if (rawAccumulated.length < 512 * 1024) {
+          rawAccumulated += decoded.slice(0, 512 * 1024 - rawAccumulated.length);
+        }
 
         const lines = streamBuffer.split("\n");
         streamBuffer = lines.pop() || ""; // Keep incomplete trailing fragment across chunk boundaries!
 
         for (const line of lines) {
           consumeSseLine(line);
+        }
+        if (text.length > 2 * 1024 * 1024) {
+          throw new Error("上游流式文本输出超出 2MB 安全上限");
         }
         if (
           !receivedDone &&
@@ -959,7 +1022,10 @@ export async function executeDAGStream(
   let isStreamCancelled = false;
   let isStreamSettledOrHandedOver = false;
   let hasEmittedTokens = false;
+  let hasBillableWork = false;
+  let inFlightNodeCost = 0;
   let isLedgerSettled = false;
+  let isSettlementUnconfirmed = false;
   let totalCost = 0;
   let exhaustedPool: { role: string; models: string[]; streamInterrupted?: boolean } | undefined;
   const billingPhaseKey =
@@ -1019,14 +1085,21 @@ export async function executeDAGStream(
         } catch (e) {}
       }
 
-      async function reportPhaseSettlement(actualCost: number, detailLabel: string) {
+      async function reportPhaseSettlement(
+        actualCost: number,
+        detailLabel: string
+      ): Promise<"settled" | "pending" | "unconfirmed" | undefined> {
         const status = await settlePhase(actualCost, detailLabel);
         if (status === "settled") {
           isLedgerSettled = true;
           triggerLowBalanceCheckAsync(env, options.userId, options.ctx);
         } else if (status) {
+          if (status === "unconfirmed") {
+            isSettlementUnconfirmed = true;
+          }
           sendEvent("billing_status", { status });
         }
+        return status;
       }
 
       async function refundReservedCredit() {
@@ -1294,10 +1367,13 @@ export async function executeDAGStream(
           if (!options.hasPreDeducted && totalCost === 0) return;
 
           if (options.onSettlePhaseBilling) {
-            await reportPhaseSettlement(
+            const settleStatus = await reportPhaseSettlement(
               totalCost,
               `阶段结算: ${dag.template.name_zh} (步骤 ${stepIdx})`
             );
+            if (settleStatus === "unconfirmed") {
+              throw new Error("账务结算未确认，已中止阶段交接，请稍后重试。");
+            }
             return;
           }
 
@@ -1791,10 +1867,15 @@ export async function executeDAGStream(
                 : a.source_digest
             )
             .join("|");
-          const contextDigest = inheritedSlices
-            .map((s) => `${s.branch_id}:${s.commit_id || s.summary.slice(0, 64)}`)
-            .join("|");
-          const inputDigest = `${nodeCtx.upstream_text}::${assetDigests}::${contextDigest}`;
+          const contextDigest = (
+            await Promise.all(
+              inheritedSlices.map(
+                async (s) =>
+                  `${s.branch_id}:${s.commit_id || (await computeSha256Hex(s.summary || ""))}`
+              )
+            )
+          ).join("|");
+          const inputDigest = JSON.stringify([nodeCtx.upstream_text, assetDigests, contextDigest]);
           const fullPrompt = [nodeCtx.compensation_prompt, nodeCtx.injected_prompt, promptContent]
             .filter(Boolean)
             .join("\n");
@@ -1802,6 +1883,11 @@ export async function executeDAGStream(
           // Deterministic Signature Check (scoped strictly to user_id + session_id)
           const scopedUserId = options.userId || envelope.user_id || "anonymous";
           const scopedSessionId = options.sessionId || envelope.session_id || "default-session";
+          const cacheConstraintCtx = {
+            systemPrompt,
+            targetLanguage: nodeCtx.target_language,
+            outputStyle: nodeCtx.output_style
+          };
           let cacheKey = await computeDeterministicSignature(
             node.role.role_id,
             node.selected_model.model_id,
@@ -1809,7 +1895,8 @@ export async function executeDAGStream(
             fullPrompt,
             scopedUserId,
             scopedSessionId,
-            dag.node_cache_version === 2 ? node.selected_model : undefined
+            dag.node_cache_version === 2 ? node.selected_model : undefined,
+            cacheConstraintCtx
           );
 
           // Verify claimed asset ownership BEFORE any cache lookup or R2 read (PLAN-03)
@@ -1838,7 +1925,8 @@ export async function executeDAGStream(
           async function persistAndEmitGeneratedImage(
             imageBuffer: ArrayBuffer,
             sourceLabel: string,
-            usedPrompt: string
+            usedPrompt: string,
+            executingModel?: ModelMetadata
           ): Promise<string> {
             assertBatchRunning();
             const generatedAssetId = crypto.randomUUID();
@@ -1881,6 +1969,12 @@ export async function executeDAGStream(
             };
             currentBundle.generated_media.push(mediaArtifact);
 
+            hasEmittedTokens = true;
+            hasBillableWork = true;
+            inFlightNodeCost = Math.max(
+              inFlightNodeCost,
+              calculateExpectedNodeCost(executingModel || node.selected_model)
+            );
             sendEvent("asset_chunk", {
               role_id: node.role.role_id,
               role_name: node.role.name_zh,
@@ -2042,7 +2136,8 @@ export async function executeDAGStream(
                     fullPrompt,
                     scopedUserId,
                     scopedSessionId,
-                    dag.node_cache_version === 2 ? node.selected_model : undefined
+                    dag.node_cache_version === 2 ? node.selected_model : undefined,
+                    cacheConstraintCtx
                   );
                 } else {
                   sendEvent("error", {
@@ -2447,6 +2542,11 @@ export async function executeDAGStream(
                           candidateDidStreamChunks = true;
                           didStreamChunks = true;
                           hasEmittedTokens = true;
+                          hasBillableWork = true;
+                          inFlightNodeCost = Math.max(
+                            inFlightNodeCost,
+                            calculateExpectedNodeCost(currentCandidate)
+                          );
                           sendEvent("text_chunk", {
                             role_id: node.role.role_id,
                             chunk: chunkText,
@@ -2478,10 +2578,20 @@ export async function executeDAGStream(
                           } else if (jsonRes.data?.[0]?.url) {
                             const imageUrl = jsonRes.data[0].url;
                             const requireHttps = env.ENVIRONMENT === "production";
+                            let imagePortOk = false;
                             if (
-                              typeof imageUrl !== "string" ||
-                              !isSafeExternalUrl(imageUrl, requireHttps)
+                              typeof imageUrl === "string" &&
+                              isSafeExternalUrl(imageUrl, requireHttps)
                             ) {
+                              try {
+                                const imgParsed = new URL(imageUrl);
+                                imagePortOk =
+                                  !imgParsed.port ||
+                                  imgParsed.port === "443" ||
+                                  (!requireHttps && imgParsed.port === "80");
+                              } catch {}
+                            }
+                            if (!imagePortOk) {
                               throw new Error(
                                 `安全违规：拒绝访问未经授权或存在安全隐患的外部图片回源地址 (${imageUrl})`
                               );
@@ -2544,10 +2654,12 @@ export async function executeDAGStream(
                           }
 
                           if (imgBuffer && imgBuffer.byteLength > 0) {
+                            imgBuffer = assertSupportedImageBuffer(imgBuffer, 15 * 1024 * 1024);
                             return await persistAndEmitGeneratedImage(
                               imgBuffer,
                               "外部商业生图模型已存入账本",
-                              guardedPromptContent
+                              guardedPromptContent,
+                              currentCandidate
                             );
                           }
                         }
@@ -2714,7 +2826,8 @@ export async function executeDAGStream(
                       nodeOutput = await persistAndEmitGeneratedImage(
                         imageBuffer,
                         "系统生成图像资产已存入会话账本",
-                        guardedPromptContent
+                        guardedPromptContent,
+                        currentCandidate
                       );
                       actualExecutingModel = currentCandidate;
                       isExecutionSuccess = true;
@@ -2756,15 +2869,22 @@ export async function executeDAGStream(
                   const parsed = await parseAIResponse(
                     aiRes,
                     (chunkText) => {
-                      if (isTailNode && chunkText) {
-                        candidateDidStreamChunks = true;
-                        didStreamChunks = true;
-                        hasEmittedTokens = true;
-                        sendEvent("text_chunk", {
-                          role_id: node.role.role_id,
-                          chunk: chunkText,
-                          cache_hit: false
-                        });
+                      if (chunkText) {
+                        hasBillableWork = true;
+                        inFlightNodeCost = Math.max(
+                          inFlightNodeCost,
+                          calculateExpectedNodeCost(currentCandidate)
+                        );
+                        if (isTailNode) {
+                          candidateDidStreamChunks = true;
+                          didStreamChunks = true;
+                          hasEmittedTokens = true;
+                          sendEvent("text_chunk", {
+                            role_id: node.role.role_id,
+                            chunk: chunkText,
+                            cache_hit: false
+                          });
+                        }
                       }
                     },
                     {
@@ -2837,6 +2957,7 @@ export async function executeDAGStream(
             // Stream output chunk (only tail node or single-node outputs directly to final answer, if not already streamed)
             if (isTailNode && !didStreamChunks) {
               hasEmittedTokens = true;
+              hasBillableWork = true;
               sendEvent("text_chunk", {
                 role_id: node.role.role_id,
                 chunk: nodeOutput,
@@ -2854,7 +2975,12 @@ export async function executeDAGStream(
               nodeOutput.startsWith("[执行未响应") ||
               nodeOutput.startsWith("已基于输入完成");
 
-            if (isExecutionSuccess && !isSuspiciousNoImage && nodeOutput.length > 20) {
+            if (
+              isExecutionSuccess &&
+              !isSuspiciousNoImage &&
+              nodeOutput.length > 20 &&
+              !isStreamCancelled
+            ) {
               const actualCacheKey =
                 actualExecutingModel.model_id === node.selected_model.model_id
                   ? cacheKey
@@ -2865,27 +2991,32 @@ export async function executeDAGStream(
                       fullPrompt,
                       scopedUserId,
                       scopedSessionId,
-                      dag.node_cache_version === 2 ? actualExecutingModel : undefined
+                      dag.node_cache_version === 2 ? actualExecutingModel : undefined,
+                      cacheConstraintCtx
                     );
               assertBatchRunning();
-              await storeDeterministicCache(
-                env,
-                actualCacheKey,
-                node.role.role_id,
-                actualExecutingModel.model_id,
-                inputDigest,
-                fullPrompt,
-                nodeOutput,
-                scopedUserId,
-                scopedSessionId,
-                options.ctx
-              );
+              if (!isStreamCancelled) {
+                await storeDeterministicCache(
+                  env,
+                  actualCacheKey,
+                  node.role.role_id,
+                  actualExecutingModel.model_id,
+                  inputDigest,
+                  fullPrompt,
+                  nodeOutput,
+                  scopedUserId,
+                  scopedSessionId,
+                  options.ctx
+                );
+              }
             }
 
             assertBatchRunning();
             // Calculate cost (derived from actual executing model's cost + cost_per_invocation)
             nodeCost = calculateExpectedNodeCost(actualExecutingModel);
             totalCost += nodeCost;
+            inFlightNodeCost = 0;
+            hasBillableWork = true;
 
             sendEvent("node_complete", {
               node_id: nodeId,
@@ -3138,7 +3269,20 @@ export async function executeDAGStream(
         }
 
         if (leaseLost) throw new Error("会话执行占用已失效");
-        if (options.onCompleteStateCommit && !tailRequiresClientCommit) {
+        if (isSettlementUnconfirmed && !tailRequiresClientCommit) {
+          stateCommitted = false;
+          canRetryCommit = false;
+          commitErrorCode = "billing_unconfirmed";
+          commitErrorMessage = "账务结算未确认，已中止本次结果提交。";
+          if (options.onFinishWithoutCommit) {
+            await options.onFinishWithoutCommit({
+              outcome: "FAILED",
+              failureStatus: 503,
+              failureCode: commitErrorCode,
+              failureMessage: commitErrorMessage
+            });
+          }
+        } else if (options.onCompleteStateCommit && !tailRequiresClientCommit) {
           const commitRes = await options.onCompleteStateCommit({
             finalOutput: cleanFinalOutput,
             perceptualCacheUpdates,
@@ -3238,11 +3382,13 @@ export async function executeDAGStream(
         abortController.abort();
       } catch (e) {}
       const reservedCredits = options.preDeductedCredits ?? 1;
+      const billable = hasEmittedTokens || hasBillableWork || totalCost > 0;
+      const accruedCost = totalCost + inFlightNodeCost;
+      const cancelActualCost = billable
+        ? Math.min(accruedCost > 0 ? accruedCost : 1, reservedCredits)
+        : 0;
       const cancellationSettlement = options.hasPreDeducted
-        ? settlePhase(
-            hasEmittedTokens ? Math.min(totalCost > 0 ? totalCost : 1, reservedCredits) : 0,
-            `中途断开连接算力保底扣费 (工序: ${dag.template.name_zh})`
-          )
+        ? settlePhase(cancelActualCost, `中途断开连接算力保底扣费 (工序: ${dag.template.name_zh})`)
         : phaseSettlement;
       if (!isStreamSettledOrHandedOver && options.onFinishWithoutCommit) {
         await options.onFinishWithoutCommit({
@@ -3256,8 +3402,8 @@ export async function executeDAGStream(
         await cancellationSettlement;
         return;
       }
-      // If user aborted before any real tokens were generated, release pre-deducted reservation
-      if (options.hasPreDeducted && !hasEmittedTokens) {
+      // If user aborted before any real tokens or completed/media node work, release pre-deducted reservation
+      if (options.hasPreDeducted && !billable) {
         options.hasPreDeducted = false;
         try {
           await env.DB.prepare("UPDATE users SET credits = credits + ? WHERE user_id = ?")
@@ -3266,11 +3412,11 @@ export async function executeDAGStream(
         } catch (refundErr) {
           console.error("[Dispatcher] Failed to refund reserved credit on cancel:", refundErr);
         }
-      } else if (options.hasPreDeducted && hasEmittedTokens && !isLedgerSettled) {
+      } else if (options.hasPreDeducted && billable && !isLedgerSettled) {
         options.hasPreDeducted = false;
         isLedgerSettled = true;
         try {
-          const actualCost = Math.min(totalCost > 0 ? totalCost : 1, reservedCredits);
+          const actualCost = cancelActualCost;
           const refundDelta = reservedCredits - actualCost;
           const ledgerId = crypto.randomUUID();
           const statements = [];

@@ -13,7 +13,12 @@ export async function computeDeterministicSignature(
   injectedPrompt: string,
   userId: string = "anonymous",
   sessionId: string = "default-session",
-  executionModel?: ModelMetadata
+  executionModel?: ModelMetadata,
+  constraintContext?: {
+    systemPrompt?: string;
+    targetLanguage?: string;
+    outputStyle?: string;
+  }
 ): Promise<string> {
   const safeUser = userId || "anonymous";
   const safeSession = sessionId || "default-session";
@@ -35,9 +40,25 @@ export async function computeDeterministicSignature(
         executionModel.browser_runtime,
         executionModel.context_window,
         executionModel.in_modalities,
-        executionModel.out_modalities
+        executionModel.out_modalities,
+        constraintContext?.systemPrompt || "",
+        constraintContext?.targetLanguage || "",
+        constraintContext?.outputStyle || ""
       ])
-    : `${safeUser}::${safeSession}::${roleId}::${modelSignature}::${inputSourceDigest}::${injectedPrompt}`;
+    : constraintContext
+      ? JSON.stringify([
+          "node-result-v1",
+          safeUser,
+          safeSession,
+          roleId,
+          modelSignature,
+          inputSourceDigest,
+          injectedPrompt,
+          constraintContext.systemPrompt || "",
+          constraintContext.targetLanguage || "",
+          constraintContext.outputStyle || ""
+        ])
+      : `${safeUser}::${safeSession}::${roleId}::${modelSignature}::${inputSourceDigest}::${injectedPrompt}`;
   const msgUint8 = new TextEncoder().encode(raw);
   const hashBuffer = await crypto.subtle.digest("SHA-256", msgUint8);
   const hashArray = Array.from(new Uint8Array(hashBuffer));

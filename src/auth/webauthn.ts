@@ -103,7 +103,12 @@ export async function verifyChallenge(
   const match = cookieHeader.match(/passkey_challenge=([^;]+)/);
   if (!match) return false;
 
-  const cookieVal = decodeURIComponent(match[1]);
+  let cookieVal: string;
+  try {
+    cookieVal = decodeURIComponent(match[1]);
+  } catch {
+    return false;
+  }
   const parts = cookieVal.split(":");
   if (parts.length !== 4) return false;
 
@@ -142,23 +147,47 @@ export function clearChallengeCookie(): string {
 }
 
 export function derToP1363(der: Uint8Array): Uint8Array {
+  if (!(der instanceof Uint8Array) || der.length < 8 || der.length > 139) {
+    throw new Error("Invalid DER signature length");
+  }
   let offset = 0;
   if (der[offset++] !== 0x30) throw new Error("Invalid DER sequence");
   let seqLen = der[offset++];
   if (seqLen & 0x80) {
-    offset += seqLen & 0x7f;
+    const lenBytes = seqLen & 0x7f;
+    if (lenBytes === 0 || lenBytes > 2 || offset + lenBytes > der.length) {
+      throw new Error("Invalid DER sequence length");
+    }
+    seqLen = 0;
+    for (let i = 0; i < lenBytes; i++) {
+      seqLen = (seqLen << 8) | der[offset++];
+    }
   }
-  if (der[offset++] !== 0x02) throw new Error("Invalid integer r in DER");
-  let rLen = der[offset++];
+  if (offset + seqLen !== der.length) {
+    throw new Error("DER sequence length mismatch");
+  }
+  if (offset >= der.length || der[offset++] !== 0x02) throw new Error("Invalid integer r in DER");
+  if (offset >= der.length) throw new Error("Missing r length in DER");
+  const rLen = der[offset++];
+  if (rLen === 0 || rLen > 33 || offset + rLen > der.length) {
+    throw new Error("Invalid integer r length in DER");
+  }
   let r = der.slice(offset, offset + rLen);
   offset += rLen;
 
-  if (der[offset++] !== 0x02) throw new Error("Invalid integer s in DER");
-  let sLen = der[offset++];
+  if (offset >= der.length || der[offset++] !== 0x02) throw new Error("Invalid integer s in DER");
+  if (offset >= der.length) throw new Error("Missing s length in DER");
+  const sLen = der[offset++];
+  if (sLen === 0 || sLen > 33 || offset + sLen !== der.length) {
+    throw new Error("Invalid integer s length in DER");
+  }
   let s = der.slice(offset, offset + sLen);
 
   if (r.length === 33 && r[0] === 0) r = r.slice(1);
   if (s.length === 33 && s[0] === 0) s = s.slice(1);
+  if (r.length > 32 || s.length > 32) {
+    throw new Error("DER integer component exceeds P-256 scalar size");
+  }
 
   const raw = new Uint8Array(64);
   raw.set(r, 32 - r.length);
@@ -169,8 +198,16 @@ export function derToP1363(der: Uint8Array): Uint8Array {
 export function decodeCbor(buffer: Uint8Array): { value: any; bytesRead: number } {
   let offset = 0;
   const view = new DataView(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+  const MAX_CBOR_DEPTH = 16;
 
-  function decodeItem(): any {
+  function ensureBytes(n: number) {
+    if (n < 0 || !Number.isSafeInteger(n) || offset + n > buffer.byteLength) {
+      throw new Error("Unexpected end of CBOR buffer");
+    }
+  }
+
+  function decodeItem(depth: number): any {
+    if (depth > MAX_CBOR_DEPTH) throw new Error("CBOR recursion depth exceeded");
     if (offset >= buffer.byteLength) throw new Error("Unexpected end of CBOR buffer");
     const initialByte = buffer[offset++];
     const majorType = initialByte >> 5;
@@ -180,14 +217,18 @@ export function decodeCbor(buffer: Uint8Array): { value: any; bytesRead: number 
     if (additionalInfo < 24) {
       length = additionalInfo;
     } else if (additionalInfo === 24) {
+      ensureBytes(1);
       length = view.getUint8(offset++);
     } else if (additionalInfo === 25) {
+      ensureBytes(2);
       length = view.getUint16(offset);
       offset += 2;
     } else if (additionalInfo === 26) {
+      ensureBytes(4);
       length = view.getUint32(offset);
       offset += 4;
     } else if (additionalInfo === 27) {
+      ensureBytes(8);
       const high = view.getUint32(offset);
       const low = view.getUint32(offset + 4);
       offset += 8;
@@ -201,24 +242,28 @@ export function decodeCbor(buffer: Uint8Array): { value: any; bytesRead: number 
     } else if (majorType === 1) {
       return -1 - length;
     } else if (majorType === 2) {
+      ensureBytes(length);
       const data = buffer.slice(offset, offset + length);
       offset += length;
       return data;
     } else if (majorType === 3) {
+      ensureBytes(length);
       const data = buffer.slice(offset, offset + length);
       offset += length;
       return new TextDecoder().decode(data);
     } else if (majorType === 4) {
+      if (length > buffer.byteLength - offset) throw new Error("CBOR array length out of bounds");
       const arr: any[] = [];
       for (let i = 0; i < length; i++) {
-        arr.push(decodeItem());
+        arr.push(decodeItem(depth + 1));
       }
       return arr;
     } else if (majorType === 5) {
+      if (length * 2 > buffer.byteLength - offset) throw new Error("CBOR map length out of bounds");
       const map = new Map<any, any>();
       for (let i = 0; i < length; i++) {
-        const key = decodeItem();
-        const value = decodeItem();
+        const key = decodeItem(depth + 1);
+        const value = decodeItem(depth + 1);
         map.set(key, value);
       }
       return map;
@@ -231,7 +276,7 @@ export function decodeCbor(buffer: Uint8Array): { value: any; bytesRead: number 
     throw new Error("Unsupported CBOR major type: " + majorType);
   }
 
-  const value = decodeItem();
+  const value = decodeItem(0);
   return { value, bytesRead: offset };
 }
 
@@ -245,7 +290,10 @@ export async function parseAttestationObject(attestationObjectBytes: Uint8Array)
   publicKeySpki: Uint8Array;
   alg: number;
 }> {
-  const decoded = decodeCbor(attestationObjectBytes).value;
+  const { value: decoded, bytesRead } = decodeCbor(attestationObjectBytes);
+  if (bytesRead !== attestationObjectBytes.byteLength) {
+    throw new Error("Trailing bytes in attestationObject");
+  }
   if (!(decoded instanceof Map)) {
     throw new Error("Invalid attestation object format");
   }
@@ -275,7 +323,10 @@ export async function parseAttestationObject(attestationObjectBytes: Uint8Array)
   const credentialId = authData.slice(55, 55 + credLen);
 
   const coseKeyBytes = authData.slice(55 + credLen);
-  const { value: coseMap } = decodeCbor(coseKeyBytes);
+  const { value: coseMap, bytesRead: coseBytesRead } = decodeCbor(coseKeyBytes);
+  if (coseBytesRead !== coseKeyBytes.byteLength) {
+    throw new Error("Trailing bytes in COSE key");
+  }
   if (!(coseMap instanceof Map)) {
     throw new Error("Invalid COSE key structure");
   }
@@ -286,10 +337,17 @@ export async function parseAttestationObject(attestationObjectBytes: Uint8Array)
   let publicKeySpki: Uint8Array;
 
   if (kty === 2 && (alg === -7 || !alg)) {
+    const crv = coseMap.get(-1);
     const x = coseMap.get(-2);
     const y = coseMap.get(-3);
-    if (!x || !y || x.length !== 32 || y.length !== 32) {
-      throw new Error("Invalid EC2 P-256 coordinates");
+    if (
+      crv !== 1 ||
+      !(x instanceof Uint8Array) ||
+      !(y instanceof Uint8Array) ||
+      x.length !== 32 ||
+      y.length !== 32
+    ) {
+      throw new Error("Invalid EC2 P-256 coordinates or curve");
     }
     const spkiPrefix = new Uint8Array([
       0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08,
@@ -299,11 +357,23 @@ export async function parseAttestationObject(attestationObjectBytes: Uint8Array)
     publicKeySpki.set(spkiPrefix, 0);
     publicKeySpki.set(x, spkiPrefix.length);
     publicKeySpki.set(y, spkiPrefix.length + 32);
+    // Validate point-on-curve via Web Crypto import
+    await crypto.subtle.importKey(
+      "spki",
+      publicKeySpki as any,
+      { name: "ECDSA", namedCurve: "P-256" },
+      false,
+      ["verify"]
+    );
   } else if (kty === 3 && (alg === -257 || !alg)) {
     const n = coseMap.get(-1);
     const e = coseMap.get(-2);
     if (!n || !e || !(n instanceof Uint8Array) || !(e instanceof Uint8Array)) {
       throw new Error("Invalid RSA key parameters: modulus n or exponent e missing");
+    }
+    const nTrimmed = n[0] === 0 ? n.slice(1) : n;
+    if (nTrimmed.length < 256 || !e.some((b) => b !== 0)) {
+      throw new Error("Invalid RSA key strength: modulus must be >= 2048 bits");
     }
     const jwk = {
       kty: "RSA",
@@ -363,9 +433,9 @@ export async function verifyAssertionSignature(params: {
     }
   }
 
-  // 2. Verify User Present (UP) flag (bit 0)
+  // 2. Verify User Present (UP, bit 0) and User Verified (UV, bit 2) flags
   const flags = authenticatorData[32];
-  if (!(flags & 0x01)) {
+  if (!(flags & 0x01) || !(flags & 0x04)) {
     return false;
   }
 

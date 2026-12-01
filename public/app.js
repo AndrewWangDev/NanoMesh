@@ -3,7 +3,7 @@ import {
   t, setLocale, getLocale, 
   getCompactRoleName, getCompactModelName, 
   getCompactIntentName, getCompactArbitrationText
-} from './i18n.js?v=1791660000000';
+} from './i18n.js?v=20261201-release1';
 
 function localToast(message, type = 'error') {
   const container = document.getElementById('toast-container');
@@ -68,7 +68,7 @@ window.showModal = function(title, body, primaryText = null, primaryAction = nul
       <line x1="12" y1="16" x2="12" y2="12"></line>
       <line x1="12" y1="8" x2="12.01" y2="8"></line>
     </svg>
-    <span>${title}</span>
+    <span>${escapeHtml(title)}</span>
   `;
   document.getElementById('modal-body').innerHTML = body;
   
@@ -120,7 +120,7 @@ function setupBindButton(provider, currentBindings) {
             } else {
               setTimeout(() => {
                 const errStr = data.error === 'Cannot unbind last login method without a password.' ? t('error.cannotUnbind') : (data.error || t('error.unbindFailed'));
-                window.showModal(t('error.unbindFailedTitle'), `<p style="color: var(--error-color)">${errStr}</p>`, null, null, false);
+                window.showModal(t('error.unbindFailedTitle'), `<p style="color: var(--error-color)">${escapeHtml(errStr)}</p>`, null, null, false);
               }, 300);
             }
           } catch (e) {
@@ -259,7 +259,7 @@ function confirmPasskeyDelete(deviceName) {
   return new Promise((resolve) => {
     const isEn = (localStorage.getItem('nanomesh-lang') || (window.i18n ? window.i18n.getLocale() : 'zh')) === 'en';
     const title = isEn ? 'Delete Passkey' : '删除通行密钥';
-    const safeName = (deviceName || (isEn ? 'Passkey' : '通行密钥')).replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    const safeName = escapeHtml(deviceName || (isEn ? 'Passkey' : '通行密钥'));
     const bodyHtml = `
       <p style="color: var(--text-secondary); font-size: 0.875rem; line-height: 1.5; margin: 0.25rem 0;">
         ${isEn 
@@ -317,7 +317,7 @@ window.refreshPasskeys = async function() {
     container.innerHTML = passkeys.map(pk => {
       const addedDate = pk.created_at ? pk.created_at.split(' ')[0] : '-';
       const lastUsedDate = pk.last_used_at ? pk.last_used_at.split(' ')[0] : '-';
-      const safeName = (pk.device_name || defaultName).replace(/</g, '&lt;').replace(/>/g, '&gt;');
+      const safeName = escapeHtml(pk.device_name || defaultName);
       return `
         <div class="passkey-item">
           <div class="passkey-item-left">
@@ -2806,24 +2806,26 @@ document.addEventListener('DOMContentLoaded', async () => {
              baseRound.intentState === 'CROSS_FUSION' ? '状态 D：多源融合与跨轮对比，继承历史资产并结合新输入' :
              baseRound.intentState === 'SWITCH_BRANCH' ? '状态 E：已切回关联的历史任务分支，挂载该分支产物为基底' :
              '状态 C：断离历史上下文，全新任务独立编排');
-        intentPillHtml = `<div class="telemetry-pill intent-telemetry-pill ${stateClass}" title="${titleText}">${compactIntent}</div>`;
+        intentPillHtml = `<div class="telemetry-pill intent-telemetry-pill ${escapeHtml(stateClass)}" title="${escapeHtml(titleText)}">${escapeHtml(compactIntent)}</div>`;
       }
 
       const cachePillHtml = baseRound.cached ? `<div class="telemetry-pill cache-telemetry-pill"><span>${isEn ? '⚡ Cached · Fast-Pass' : '⚡ 节省算力: 命中直出'}</span></div>` : '';
+      const safeRunId = escapeHtml(baseRound.runId);
+      const safeCompactArb = escapeHtml(getCompactArbitrationText(
+        baseRound.nodes && baseRound.nodes.some(n => n.role_id === 'role_edge_firewall'),
+        baseRound.nodes && baseRound.nodes.some(n => n.role_id === 'role_unreachable'),
+        baseRound.duration || baseRound.latency_ms,
+        isEn
+      ));
 
       userRow.innerHTML = `
         <div class="msg-avatar-col">
           <div class="msg-avatar-badge user-avatar-badge">${userAvatarHtml}</div>
         </div>
         <div class="msg-content-col">
-          <div class="telemetry-meta-bar" id="telemetry-bar-${baseRound.runId}">
-            <div class="telemetry-pill arb-telemetry-pill locked" id="arb-pill-${baseRound.runId}">
-              <span class="arb-text" id="arb-text-${baseRound.runId}">${getCompactArbitrationText(
-                baseRound.nodes && baseRound.nodes.some(n => n.role_id === 'role_edge_firewall'),
-                baseRound.nodes && baseRound.nodes.some(n => n.role_id === 'role_unreachable'),
-                baseRound.duration || baseRound.latency_ms,
-                isEn
-              )}</span>
+          <div class="telemetry-meta-bar" id="telemetry-bar-${safeRunId}">
+            <div class="telemetry-pill arb-telemetry-pill locked" id="arb-pill-${safeRunId}">
+              <span class="arb-text" id="arb-text-${safeRunId}">${safeCompactArb}</span>
             </div>
             ${intentPillHtml}
             ${cachePillHtml}
@@ -3490,20 +3492,21 @@ document.addEventListener('DOMContentLoaded', async () => {
           : '';
 
         const depsJson = escapeHtml(JSON.stringify(n.depends_on || []));
+        const safeNodeKey = escapeHtml(nodeKey);
         return `
-          <div class="${cardClasses}" id="dag-node-${nodeKey}" data-node-id="${escapeHtml(nodeKey)}" data-role-id="${escapeHtml(n.role_id)}" data-stage-group="${escapeHtml(n.stage_group || '')}" data-depends-on="${depsJson}" ${shouldCollapse && isGhost ? 'style="display:none;"' : ''}>
+          <div class="${cardClasses}" id="dag-node-${safeNodeKey}" data-node-id="${safeNodeKey}" data-role-id="${escapeHtml(n.role_id)}" data-stage-group="${escapeHtml(n.stage_group || '')}" data-depends-on="${depsJson}" ${shouldCollapse && isGhost ? 'style="display:none;"' : ''}>
             ${stampHtml}
             <div class="node-card-header">
               <span class="node-card-title">
                 <span class="status-dot"></span>
                 ${escapeHtml(displayName || n.role_id)}${stateTagHtml}
               </span>
-              <span class="node-card-meta" id="node-meta-${nodeKey}">${metaText}</span>
+              <span class="node-card-meta" id="node-meta-${safeNodeKey}">${escapeHtml(metaText)}</span>
             </div>
             <div class="dag-consumption-receipt font-mono" title="↳ ${escapeHtml(receiptText)}">
               ↳ ${escapeHtml(receiptText)}
             </div>
-            <div class="node-card-model" id="node-model-label-${nodeKey}">
+            <div class="node-card-model" id="node-model-label-${safeNodeKey}">
               ${modelIcon} ${escapeHtml(modelName)}
             </div>
             ${microBadgeHtml}
@@ -5664,7 +5667,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       }
       window._activeLocalRunnerPromise = new Promise((resolve, reject) => {
         try {
-          const createLocalWorker = () => new Worker('/local-runner.js?v=20261130-release3', { type: 'module' });
+          const createLocalWorker = () => new Worker('/local-runner.js?v=20261201-release1', { type: 'module' });
           if (!window._localWorker) window._localWorker = createLocalWorker();
           let worker = window._localWorker;
           let generationPayload;
@@ -8311,9 +8314,13 @@ document.addEventListener('DOMContentLoaded', () => {
       oauth_already_bound: '此第三方账号已被其他用户绑定，无法重复绑定',
       oauth_conflict: '该第三方账号绑定的邮箱与当前账户不一致',
       oauth_state_invalid: '第三方授权状态失效，请重试',
+      invalid_state: '第三方授权状态无效或已过期，请重试',
+      state_replayed: '授权请求已失效或被重复使用，请重新发起',
+      user_not_found: '找不到用户',
       oauth_failed: '第三方授权登录失败，请重试'
     };
-    const toastMsg = errorMsgMap[appErrorParam] || (typeof t === 'function' ? t(`error.${appErrorParam}`) : null) || appErrorParam;
+    const translated = typeof t === 'function' ? t(`error.${appErrorParam}`) : null;
+    const toastMsg = (translated && translated !== `error.${appErrorParam}` ? translated : null) || errorMsgMap[appErrorParam] || appErrorParam;
     if (typeof localToast === 'function') {
       localToast(toastMsg, 'error');
     }

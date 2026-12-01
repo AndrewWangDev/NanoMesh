@@ -156,6 +156,26 @@ export async function handleSaveHistory(request: Request, env: Env): Promise<Res
       });
     }
 
+    const existingSessions = await env.DB.prepare(
+      "SELECT session_id FROM user_chat_sessions WHERE user_id = ? LIMIT 201"
+    )
+      .bind(session.userId)
+      .all<{ session_id: string }>();
+    const sessionList = existingSessions.results || [];
+    const alreadyExists = sessionList.some((r) => r.session_id === cleanSessionId);
+    if (!alreadyExists && sessionList.length >= 200) {
+      return new Response(
+        JSON.stringify({
+          error: "history_session_limit_exceeded",
+          message: "保存的历史会话数量已达上限（200 个），请清理旧会话后再试。"
+        }),
+        {
+          status: 429,
+          headers: { "Content-Type": "application/json" }
+        }
+      );
+    }
+
     await env.DB.prepare(
       `INSERT INTO user_chat_sessions (session_id, user_id, trace_id, title, cost, duration, nodes_count, cached, pinned, rounds_json, updated_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))

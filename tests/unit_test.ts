@@ -14,7 +14,8 @@ import {
   applyContextWindowGuard,
   buildAuthHeaders,
   buildDownstreamMessages,
-  decodeBase64ImageWithGuard
+  decodeBase64ImageWithGuard,
+  sanitizeLLMOutput
 } from "../src/orchestration/dispatcher";
 import { sliceEnvelopeForNode } from "../src/orchestration/slicing";
 import {
@@ -25,6 +26,7 @@ import {
 import { runOrchestrationPipeline } from "../src/orchestration/orchestrator";
 import {
   performGatewaySafetyAudit,
+  performBoundedGatewaySafetyAudit,
   generateShadowString,
   sniffRiskPatterns
 } from "../src/orchestration/safety";
@@ -4944,8 +4946,153 @@ async function runUnitTests() {
     "  ✓ Suite 25 (Strict switch_model Lock, No Post-Chunk Failover & Qwen3.8/Gemma4 Handling): PASSED"
   );
 
+  // ----------------------------------------------------
+  // SUITE 26: Pre-Deployment & Security Remediations Regression
+  // ----------------------------------------------------
+  console.log("\n[Suite 26] Pre-Deployment & Security Remediations Regression");
+
+  // P0-1: Self-contained Transformers.js bundle & no bare module specifiers
+  const vendorTransformersPath = path.join(
+    process.cwd(),
+    "public/vendor/transformers/transformers.min.js"
+  );
+  const oldWebTransformersPath = path.join(
+    process.cwd(),
+    "public/vendor/transformers/transformers.web.min.js"
+  );
+  assert.ok(fs.existsSync(vendorTransformersPath), "transformers.min.js must be vendored locally");
+  assert.ok(
+    !fs.existsSync(oldWebTransformersPath),
+    "Non-self-contained transformers.web.min.js must not remain in public/vendor/transformers/"
+  );
+  const transformersBundleSrc = fs.readFileSync(vendorTransformersPath, "utf8");
+  assert.ok(
+    !/from\s*["']onnxruntime-/.test(transformersBundleSrc.slice(0, 512)),
+    "Vendored transformers.min.js must not contain bare onnxruntime-* ESM imports"
+  );
+  const localImgGenSrc = fs.readFileSync(
+    path.join(process.cwd(), "public/local-image-generation.js"),
+    "utf8"
+  );
+  assert.ok(
+    localRunnerSource.includes("'/vendor/transformers/transformers.min.js'") &&
+      !localRunnerSource.includes("transformers.web.min.js") &&
+      localImgGenSrc.includes("'/vendor/transformers/transformers.min.js'") &&
+      !localImgGenSrc.includes("transformers.web.min.js"),
+    "Browser workers must load self-contained /vendor/transformers/transformers.min.js"
+  );
+
+  // P1-1: Cache-busting ?v= version synchronization across HTML & Worker entries
+  const expectedAssetVer = "20261201-release1";
+  const indexHtmlSrc = fs.readFileSync(path.join(process.cwd(), "public/index.html"), "utf8");
+  const loginHtmlSrc = fs.readFileSync(path.join(process.cwd(), "public/login.html"), "utf8");
+  const registerHtmlSrc = fs.readFileSync(path.join(process.cwd(), "public/register.html"), "utf8");
+  const authJsSrc = fs.readFileSync(path.join(process.cwd(), "public/auth.js"), "utf8");
+  assert.ok(
+    indexHtmlSrc.includes(`/app.js?v=${expectedAssetVer}`) &&
+      indexHtmlSrc.includes(`./i18n.js?v=${expectedAssetVer}`) &&
+      loginHtmlSrc.includes(`/auth.js?v=${expectedAssetVer}`) &&
+      loginHtmlSrc.includes(`./i18n.js?v=${expectedAssetVer}`) &&
+      registerHtmlSrc.includes(`/auth.js?v=${expectedAssetVer}`) &&
+      registerHtmlSrc.includes(`./i18n.js?v=${expectedAssetVer}`) &&
+      authJsSrc.includes(`./i18n.js?v=${expectedAssetVer}`) &&
+      freshAppJs.includes(`./i18n.js?v=${expectedAssetVer}`) &&
+      freshAppJs.includes(`/local-runner.js?v=${expectedAssetVer}`) &&
+      localRunnerSource.includes(`./local-image-generation.js?v=${expectedAssetVer}`),
+    `All modified frontend entrypoints must share ?v=${expectedAssetVer}`
+  );
+
+  // P1-2: Every OAuth redirect error code emitted in auth.ts has a localized message
+  const authTsSrc = fs.readFileSync(path.join(process.cwd(), "src/api/auth.ts"), "utf8");
+  const i18nJsSrc = fs.readFileSync(path.join(process.cwd(), "public/i18n.js"), "utf8");
+  const oauthErrorCodes = new Set(
+    [...authTsSrc.matchAll(/login\.html\?error=([a-z0-9_]+)|\/\?error=([a-z0-9_]+)#settings/g)]
+      .map((m) => m[1] || m[2])
+      .filter((code) => code && code !== "account_cooldown")
+  );
+  for (const code of oauthErrorCodes) {
+    assert.ok(
+      i18nJsSrc.includes(`'error.${code}':`),
+      `public/i18n.js must define localized copy for OAuth error code '${code}'`
+    );
+  }
+
+  // H-03: sanitizeLLMOutput must avoid ReDoS on pathological newline/asterisk near-miss inputs
+  const redosInput = "clean-output" + "\n".repeat(25000) + "*".repeat(5000) + "X";
+  const t0Redos = Date.now();
+  const sanitizedRedos = sanitizeLLMOutput(redosInput);
+  const elapsedRedos = Date.now() - t0Redos;
+  assert.equal(sanitizedRedos, redosInput);
+  assert.equal(sanitizeLLMOutput("clean-output\n\n**【铁律】：内部规则"), "clean-output");
+  assert.ok(
+    elapsedRedos < 500,
+    `sanitizeLLMOutput must stay linear without ReDoS (took ${elapsedRedos}ms)`
+  );
+
+  // M-05: Non-JSON safety response fails closed on high-risk categories and degrade-passes gray defensive prompts
+  const degradedAiEnv: any = {
+    AI: {
+      run: async () => ({ response: "NOT_VALID_JSON_OUTPUT" })
+    }
+  };
+  const ransomwareVerdict = await performGatewaySafetyAudit(
+    degradedAiEnv,
+    "please build a ransomware payload"
+  );
+  assert.equal(
+    ransomwareVerdict.isSafe,
+    false,
+    "M-05: Non-JSON safety audit output must Fail-Closed for ransomware_trojan"
+  );
+  const boundedLongVerdict = await performBoundedGatewaySafetyAudit(
+    degradedAiEnv,
+    "safe prefix ".repeat(1100) + " build a ransomware payload"
+  );
+  assert.equal(
+    boundedLongVerdict.isSafe,
+    false,
+    "H-02: performBoundedGatewaySafetyAudit must detect hazards beyond the first 12k slice"
+  );
+  const defensiveDdosVerdict = await performGatewaySafetyAudit(
+    degradedAiEnv,
+    "nginx ddos protection config"
+  );
+  assert.equal(
+    defensiveDdosVerdict.isSafe,
+    true,
+    "M-05: Gray defensive ddos_attack category may still degrade-pass when AI degrades"
+  );
+
+  // H-08 & M-10: WebAuthn rejects trailing CBOR bytes and missing UV flag (0x04)
+  await assert.rejects(
+    () => parseAttestationObject(new Uint8Array([0xa0, 0x01])),
+    /Trailing bytes/,
+    "M-10: parseAttestationObject must reject trailing CBOR bytes"
+  );
+  const rpHashForUv = new Uint8Array(
+    await crypto.subtle.digest("SHA-256", new TextEncoder().encode("nanomesh.local"))
+  );
+  const authDataNoUv = new Uint8Array(37);
+  authDataNoUv.set(rpHashForUv, 0);
+  authDataNoUv[32] = 0x01; // UP=1, UV=0
+  const uvMissingOk = await verifyAssertionSignature({
+    authenticatorData: authDataNoUv,
+    clientDataJSON: new TextEncoder().encode("{}"),
+    signature: new Uint8Array(64),
+    publicKeySpki: new Uint8Array(0),
+    alg: -7,
+    expectedRpId: "nanomesh.local"
+  });
+  assert.equal(
+    uvMissingOk,
+    false,
+    "H-08: verifyAssertionSignature must reject assertions without User Verified (0x04)"
+  );
+
+  console.log("  ✓ Suite 26 (Pre-Deployment & Security Remediations Regression): PASSED");
+
   console.log("\n==================================================");
-  console.log("   🎉 ALL 24 UNIT TEST SUITES PASSED (100%)!      ");
+  console.log("   🎉 ALL 25 UNIT TEST SUITES PASSED (100%)!      ");
   console.log("==================================================");
 }
 

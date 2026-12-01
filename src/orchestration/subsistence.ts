@@ -10,6 +10,7 @@ export function hardFilterModels(
   estimatedTokens: number = 512,
   disableBrowser: boolean = false
 ): ModelMetadata[] {
+  const safeEstimatedTokens = Number.isFinite(estimatedTokens) ? Math.max(0, estimatedTokens) : 512;
   return models.filter((m) => {
     // 0. Disable browser inference filter
     if (disableBrowser && m.inference_target === "browser") return false;
@@ -18,7 +19,7 @@ export function hardFilterModels(
     if ((m.user_rating || 5.0) < 1.0) return false;
 
     // 2. Physical context window check: token budget must fit within model's context window
-    if (m.context_window < estimatedTokens) return false;
+    if (m.context_window < safeEstimatedTokens) return false;
 
     // 3. Status active
     if (m.status !== "active") return false;

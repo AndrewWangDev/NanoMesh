@@ -1747,9 +1747,7 @@
             const toggleActionText = n.status === 'active' ? '下线' : (isRetired ? '更换端点' : '启用');
             const toggleNewStatus = n.status === 'active' ? 'disabled' : 'active';
             const isDanger = n.status === 'active';
-            const toggleActionAttr = isRetired && n.status !== 'active'
-              ? `openEditNodeModal('${escapeHtml(n.model_id)}')`
-              : `toggleNodeStatus('${escapeHtml(n.model_id)}', '${toggleNewStatus}')`;
+            const toggleActionName = isRetired && n.status !== 'active' ? 'edit-node' : 'toggle-node';
 
             html += `<tr>
               <td>
@@ -1771,15 +1769,27 @@
               <td><span class="badge-pill ${statusClass}">${statusText}</span></td>
               <td style="text-align:right;">
                 <div class="action-buttons-wrap">
-                  <button class="btn btn-outline btn-sm" onclick="openEditNodeModal('${escapeHtml(n.model_id)}')">编辑</button>
-                  <button class="btn ${isDanger ? 'btn-danger-outline' : (isRetired ? 'btn-outline' : 'btn-primary')} btn-sm" onclick="${toggleActionAttr}">${toggleActionText}</button>
-                  <button class="btn btn-danger-outline btn-sm" onclick="deleteNode('${escapeHtml(n.model_id)}')">删除</button>
+                  <button class="btn btn-outline btn-sm" data-action="edit-node" data-id="${escapeHtml(n.model_id)}">编辑</button>
+                  <button class="btn ${isDanger ? 'btn-danger-outline' : (isRetired ? 'btn-outline' : 'btn-primary')} btn-sm" data-action="${toggleActionName}" data-id="${escapeHtml(n.model_id)}" data-status="${escapeHtml(toggleNewStatus)}">${toggleActionText}</button>
+                  <button class="btn btn-danger-outline btn-sm" data-action="delete-node" data-id="${escapeHtml(n.model_id)}">删除</button>
                 </div>
               </td>
             </tr>`;
           });
         }
-        document.getElementById('nodes-tbody').innerHTML = html;
+        const nodesTbodyEl = document.getElementById('nodes-tbody');
+        nodesTbodyEl.innerHTML = html;
+        if (!nodesTbodyEl.dataset.delegatedClick) {
+          nodesTbodyEl.dataset.delegatedClick = '1';
+          nodesTbodyEl.addEventListener('click', (e) => {
+            const btn = e.target.closest('button[data-action]');
+            if (!btn) return;
+            const id = btn.dataset.id;
+            if (btn.dataset.action === 'edit-node') openEditNodeModal(id);
+            else if (btn.dataset.action === 'toggle-node') toggleNodeStatus(id, btn.dataset.status);
+            else if (btn.dataset.action === 'delete-node') deleteNode(id);
+          });
+        }
       } catch (err) {
         showToast('加载节点失败: ' + err.message);
       }
@@ -2203,14 +2213,22 @@
             </div>
             ${item.health_status !== 'healthy' ? `
             <div style="margin-top:10px; display:flex; justify-content:flex-end;">
-              <button class="btn btn-outline btn-sm" onclick="quickRegisterForRole('${escapeHtml(item.role_id)}')" style="font-size:0.75rem; padding:4px 8px; display:flex; align-items:center; gap:4px;">
+              <button class="btn btn-outline btn-sm" data-action="quick-register-role" data-role-id="${escapeHtml(item.role_id)}" style="font-size:0.75rem; padding:4px 8px; display:flex; align-items:center; gap:4px;">
                 + 为此岗位配置算力
               </button>
             </div>` : ''}
           </div>`;
         });
 
-        document.getElementById('matrix-container').innerHTML = html;
+        const matrixContainerEl = document.getElementById('matrix-container');
+        matrixContainerEl.innerHTML = html;
+        if (!matrixContainerEl.dataset.delegatedClick) {
+          matrixContainerEl.dataset.delegatedClick = '1';
+          matrixContainerEl.addEventListener('click', (e) => {
+            const btn = e.target.closest('button[data-action="quick-register-role"]');
+            if (btn) quickRegisterForRole(btn.dataset.roleId);
+          });
+        }
 
         // Badge in sidebar
         const badgeEl = document.getElementById('sidebar-matrix-badge');
@@ -2295,15 +2313,27 @@
               <td><span class="badge-pill ${statusClass}">${statusText}</span></td>
               <td style="text-align:right;">
                 <div class="action-buttons-wrap">
-                  <button class="btn btn-outline btn-sm" onclick="openEditTemplateModal('${escapeHtml(t.template_id)}')">编辑</button>
-                  <button class="btn btn-outline btn-sm" onclick="toggleTemplateActive('${escapeHtml(t.template_id)}', ${isTplActive ? 1 : 0})">${toggleActionText}</button>
-                  <button class="btn btn-danger-outline btn-sm" onclick="deleteTemplate('${escapeHtml(t.template_id)}')">删除</button>
+                  <button class="btn btn-outline btn-sm" data-action="edit-tpl" data-id="${escapeHtml(t.template_id)}">编辑</button>
+                  <button class="btn btn-outline btn-sm" data-action="toggle-tpl" data-id="${escapeHtml(t.template_id)}" data-active="${isTplActive ? 1 : 0}">${toggleActionText}</button>
+                  <button class="btn btn-danger-outline btn-sm" data-action="delete-tpl" data-id="${escapeHtml(t.template_id)}">删除</button>
                 </div>
               </td>
             </tr>`;
           });
         }
-        document.getElementById('templates-tbody').innerHTML = html;
+        const templatesTbodyEl = document.getElementById('templates-tbody');
+        templatesTbodyEl.innerHTML = html;
+        if (!templatesTbodyEl.dataset.delegatedClick) {
+          templatesTbodyEl.dataset.delegatedClick = '1';
+          templatesTbodyEl.addEventListener('click', (e) => {
+            const btn = e.target.closest('button[data-action]');
+            if (!btn) return;
+            const id = btn.dataset.id;
+            if (btn.dataset.action === 'edit-tpl') openEditTemplateModal(id);
+            else if (btn.dataset.action === 'toggle-tpl') toggleTemplateActive(id, Number(btn.dataset.active));
+            else if (btn.dataset.action === 'delete-tpl') deleteTemplate(id);
+          });
+        }
       } catch (err) {
         showToast('加载工作流模板失败: ' + err.message);
       }
@@ -2630,7 +2660,7 @@
 
             let actions = '';
             if (c.computed_status === 'active') {
-              actions = `<button class="btn btn-danger-outline btn-sm" onclick="revokeSingleCode('${escapeHtml(c.code_id)}', '${escapeHtml(c.code_hint)}', ${c.amount})">吊销</button>`;
+              actions = `<button class="btn btn-danger-outline btn-sm" data-action="revoke-code" data-id="${escapeHtml(c.code_id)}" data-hint="${escapeHtml(c.code_hint)}" data-amount="${Number(c.amount)}">吊销</button>`;
             } else {
               actions = `<button class="btn btn-outline btn-sm" style="opacity:0.4; cursor:not-allowed;" disabled>已失效</button>`;
             }
@@ -2649,7 +2679,15 @@
             </tr>`;
           });
         }
-        document.getElementById('codes-tbody').innerHTML = html;
+        const codesTbodyEl = document.getElementById('codes-tbody');
+        codesTbodyEl.innerHTML = html;
+        if (!codesTbodyEl.dataset.delegatedClick) {
+          codesTbodyEl.dataset.delegatedClick = '1';
+          codesTbodyEl.addEventListener('click', (e) => {
+            const btn = e.target.closest('button[data-action="revoke-code"]');
+            if (btn) revokeSingleCode(btn.dataset.id, btn.dataset.hint, Number(btn.dataset.amount));
+          });
+        }
       } catch (err) {
         if (requestId !== giftCodeListRequest) return;
         showToast('加载兑换码失败: ' + err.message);
@@ -2976,12 +3014,20 @@
               <td style="font-weight:500;">${titleDisplay}</td>
               <td style="font-size:0.82rem; color:var(--text-secondary); max-width:280px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${escapeHtml(n.content_zh)}">${escapeHtml(n.content_zh)}</td>
               <td style="text-align:right;">
-                <button class="btn btn-danger-outline btn-sm" onclick="revokeNotification('${escapeHtml(n.notification_id)}')">撤回</button>
+                <button class="btn btn-danger-outline btn-sm" data-action="revoke-notif" data-id="${escapeHtml(n.notification_id)}">撤回</button>
               </td>
             </tr>`;
           });
         }
-        document.getElementById('notifs-tbody').innerHTML = html;
+        const notifsTbodyEl = document.getElementById('notifs-tbody');
+        notifsTbodyEl.innerHTML = html;
+        if (!notifsTbodyEl.dataset.delegatedClick) {
+          notifsTbodyEl.dataset.delegatedClick = '1';
+          notifsTbodyEl.addEventListener('click', (e) => {
+            const btn = e.target.closest('button[data-action="revoke-notif"]');
+            if (btn) revokeNotification(btn.dataset.id);
+          });
+        }
       } catch (err) {
         showToast('加载推送历史失败: ' + err.message);
       }

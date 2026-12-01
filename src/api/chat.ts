@@ -2,6 +2,8 @@
 import { Env } from "../types";
 import { getSession } from "../auth/middleware";
 import { verifyJWT } from "../auth/jwt";
+import { readJsonWithSizeLimit } from "../lib/utils";
+import { performBoundedGatewaySafetyAudit } from "../orchestration/safety";
 import {
   TemplateMediaError,
   runOrchestrationPipeline,
@@ -195,15 +197,22 @@ export async function handleChat(
     };
   };
 
-  try {
-    body = await request.json();
-    if (!body || typeof body !== "object") throw new Error("Not an object");
-  } catch (err) {
-    return new Response(JSON.stringify({ error: "Invalid JSON" }), {
-      status: 400,
-      headers: { "Content-Type": "application/json" }
-    });
+  const parsedBody = await readJsonWithSizeLimit<any>(request, 1024 * 1024);
+  if (!parsedBody.ok) {
+    return new Response(
+      JSON.stringify({
+        error: parsedBody.status === 413 ? "payload_too_large" : "Invalid JSON",
+        ...(parsedBody.status === 413
+          ? { message: "Request body exceeds maximum allowed limit (1MB)" }
+          : {})
+      }),
+      {
+        status: parsedBody.status,
+        headers: { "Content-Type": "application/json" }
+      }
+    );
   }
+  body = parsedBody.data;
 
   const envelope = body.envelope;
   if (
@@ -238,9 +247,31 @@ export async function handleChat(
     );
   }
 
-  // Normalize assets_manifest to ensure an array is always provided to the orchestrator
+  // Normalize & bound assets_manifest to prevent unbounded attachment processing
   if (!Array.isArray(envelope.assets_manifest)) {
     envelope.assets_manifest = [];
+  } else if (envelope.assets_manifest.length > 32) {
+    return new Response(
+      JSON.stringify({
+        error: "too_many_assets",
+        message: "assets_manifest exceeds maximum allowed items (32)"
+      }),
+      {
+        status: 400,
+        headers: { "Content-Type": "application/json" }
+      }
+    );
+  }
+
+  // Clamp client-supplied estimated_input_tokens so negative or absurd values cannot bias routing/filtering (L-01)
+  const serverEstimatedTokens = Math.max(1, Math.ceil(envelope.instruction_payload.length / 3));
+  if (envelope.metadata && typeof envelope.metadata === "object") {
+    const rawEst = Number(envelope.metadata.estimated_input_tokens);
+    const maxReasonableTokens = Math.max(32768, serverEstimatedTokens * 4);
+    envelope.metadata.estimated_input_tokens =
+      Number.isFinite(rawEst) && rawEst > 0
+        ? Math.min(maxReasonableTokens, Math.max(serverEstimatedTokens, Math.floor(rawEst)))
+        : serverEstimatedTokens;
   }
 
   const rawSessionId = typeof envelope.session_id === "string" ? envelope.session_id.trim() : "";
@@ -724,7 +755,7 @@ export async function handleChat(
   if (!dag.is_security_violation && !dag.is_unreachable && !dag.is_clarification_required) {
     dag.node_cache_version = 2;
     dag.browser_media_version = 1;
-    planHash = await computePlanHash(dag);
+    planHash = await computePlanHash(dag, envelope);
     dag.reasoning_trace.plan_hash = planHash;
 
     const targetBranchId = dag.reasoning_trace?.target_branch_id || "main";
@@ -889,7 +920,9 @@ export async function handleChat(
         expectedCloudCost = 1;
       }
     }
+  }
 
+  try {
     if (expectedCloudCost > 0) {
       // Cloud / Multi-Node / Fallback execution: atomic reservation of expected credits
       const reserveResult = await reservePhaseCredits(
@@ -900,8 +933,15 @@ export async function handleChat(
         "initial",
         expectedCloudCost
       );
-      if (reserveResult === "conflict")
+      if (reserveResult === "conflict") {
+        await releaseLockOnAbort({
+          outcome: "ABORTED",
+          failureStatus: 409,
+          failureCode: "phase_already_reserved",
+          failureMessage: "阶段积分预占冲突，请重试。"
+        });
         return Response.json({ error: "phase_already_reserved" }, { status: 409 });
+      }
       if (reserveResult === "insufficient_quota") {
         const quotaMsg = `可用积分不足，执行该工作流需预扣 ${expectedCloudCost} 积分，请先充值额度。`;
         await releaseLockOnAbort({
@@ -923,9 +963,7 @@ export async function handleChat(
       }
       hasReservedCredit = true;
     }
-  }
 
-  try {
     // 5. Return SSE Stream (with pre-deduction tracking for atomic billing + plan identity + occupancy lifecycle)
     const stream = await executeDAGStream(env, dag, envelope, {
       userId: session.userId,
@@ -1078,15 +1116,22 @@ export async function handleChatContinue(
     orchestration_options?: OrchestrationOptions;
   };
 
-  try {
-    body = await request.json();
-    if (!body || typeof body !== "object") throw new Error("Not an object");
-  } catch (err) {
-    return new Response(JSON.stringify({ error: "Invalid JSON" }), {
-      status: 400,
-      headers: { "Content-Type": "application/json" }
-    });
+  const parsedContinue = await readJsonWithSizeLimit<any>(request, 1280 * 1024);
+  if (!parsedContinue.ok) {
+    return new Response(
+      JSON.stringify({
+        error: parsedContinue.status === 413 ? "payload_too_large" : "Invalid JSON",
+        ...(parsedContinue.status === 413
+          ? { message: "Continuation payload exceeds maximum allowed limit" }
+          : {})
+      }),
+      {
+        status: parsedContinue.status,
+        headers: { "Content-Type": "application/json" }
+      }
+    );
   }
+  body = parsedContinue.data;
 
   if (!body.continuation_token || !body.status || !body.envelope) {
     return new Response(JSON.stringify({ error: "Missing required continuation parameters" }), {
@@ -1293,6 +1338,7 @@ export async function handleChatContinue(
 
   let startStepIndex = Number(claims.nxt);
   let injectedUpstreamText = "";
+  let hasClientSuppliedContinuationText = false;
   const phase1Bundle = extractHandoverBundleFromStepOutputs(storedStepOutputs);
   const allowStandbyFailover =
     phase1Bundle.allowStandbyFailover !== undefined ? phase1Bundle.allowStandbyFailover : true;
@@ -1371,11 +1417,19 @@ export async function handleChatContinue(
     const prevNode = failedStepIdx > 0 ? dag.nodes[failedStepIdx - 1] : undefined;
     const prevNodeId = prevNode ? prevNode.node_id || prevNode.role.role_id : "";
     const serverPrevOutput = prevNodeId ? phase1Bundle.nodeTextOutputs[prevNodeId] : undefined;
-    injectedUpstreamText =
-      serverPrevOutput || sanitizeClientStepOutput(body.upstream_context || "");
+    // Never accept client-supplied upstream_context when Step-0 itself failed (there is no prior step output)
+    if (failedStepIdx === 0) {
+      injectedUpstreamText = "";
+    } else if (serverPrevOutput) {
+      injectedUpstreamText = serverPrevOutput;
+    } else {
+      injectedUpstreamText = sanitizeClientStepOutput(body.upstream_context || "");
+      hasClientSuppliedContinuationText = !!injectedUpstreamText.trim();
+    }
   } else {
     // Success path: Sanitize client step output before feeding downstream and record it in stepOutputs for reducer_merge
     injectedUpstreamText = sanitizeClientStepOutput(body.client_step_output || "");
+    hasClientSuppliedContinuationText = !!injectedUpstreamText.trim();
     const completedIdx = startStepIndex - 1;
     if (completedIdx >= 0 && dag.nodes[completedIdx]) {
       const completedNodeId =
@@ -1397,6 +1451,34 @@ export async function handleChatContinue(
         phase1Bundle.generatedMedia.push(media);
       }
       storedStepOutputs[completedNodeId] = injectedUpstreamText;
+    }
+  }
+
+  if (hasClientSuppliedContinuationText) {
+    const contAudit = await performBoundedGatewaySafetyAudit(env, injectedUpstreamText);
+    if (!contAudit.isSafe) {
+      if (planRunId) {
+        await finishRunWithoutCommit(env, {
+          userId: session.userId,
+          sessionId: effectiveEnvelope.session_id,
+          runId: planRunId,
+          outcome: "ABORTED",
+          failureStatus: 403,
+          failureCode: "security_policy_violation",
+          failureMessage: "续跑提交内容违反安全策略，已被边界网关拦截。"
+        });
+      }
+      return new Response(
+        JSON.stringify({
+          error: "security_policy_violation",
+          reason: contAudit.reason || "SECURITY_POLICY_VIOLATION",
+          message: "续跑提交内容违反安全策略，已被边界网关拦截。"
+        }),
+        {
+          status: 403,
+          headers: { "Content-Type": "application/json" }
+        }
+      );
     }
   }
 

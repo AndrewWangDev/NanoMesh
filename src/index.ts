@@ -33,9 +33,18 @@ function applySecurityHeaders(res: Response, isAdmin: boolean = false): Response
   res.headers.set("X-Frame-Options", isAdmin ? "DENY" : "SAMEORIGIN");
   res.headers.set("Referrer-Policy", "strict-origin-when-cross-origin");
   res.headers.set("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
-  res.headers.set(
-    "Content-Security-Policy",
-    "default-src 'self'; " +
+  const csp = isAdmin
+    ? "default-src 'self'; " +
+      "script-src 'self' 'unsafe-inline'; " +
+      "worker-src 'none'; " +
+      "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; " +
+      "font-src 'self' https://fonts.gstatic.com; " +
+      "img-src 'self' data: blob:; " +
+      "connect-src 'self' https://*.r2.cloudflarestorage.com; " +
+      "frame-src 'none'; " +
+      "frame-ancestors 'none'; " +
+      "object-src 'none'; base-uri 'self';"
+    : "default-src 'self'; " +
       "script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' https://challenges.cloudflare.com https://cdn.jsdelivr.net; " +
       "worker-src 'self' blob: https://cdn.jsdelivr.net; " +
       "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; " +
@@ -43,9 +52,9 @@ function applySecurityHeaders(res: Response, isAdmin: boolean = false): Response
       "img-src 'self' data: blob: https:; " +
       "connect-src 'self' https://challenges.cloudflare.com https://huggingface.co https://*.huggingface.co https://*.hf.co https://hf-mirror.com https://cdn.jsdelivr.net https://*.r2.cloudflarestorage.com; " +
       "frame-src https://challenges.cloudflare.com; " +
-      `frame-ancestors ${isAdmin ? "'none'" : "'self'"}; ` +
-      "object-src 'none'; base-uri 'self';"
-  );
+      "frame-ancestors 'self'; " +
+      "object-src 'none'; base-uri 'self';";
+  res.headers.set("Content-Security-Policy", csp);
   return res;
 }
 

@@ -7,7 +7,12 @@ export async function getGitHubAuthURL(
   action: string = "login",
   userId?: string
 ): Promise<string> {
-  const payload: any = { typ: "oauth_state", nonce: crypto.randomUUID(), action };
+  const payload: any = {
+    typ: "oauth_state",
+    provider: "github",
+    nonce: crypto.randomUUID(),
+    action
+  };
   if (action === "bind" && userId) {
     payload.userId = userId;
   }
@@ -35,9 +40,14 @@ export async function handleGitHubCallback(code: string, state: string, env: Env
       redirect_uri: `${env.FRONTEND_URL}/api/auth/callback/github`
     })
   });
+  if (!tokenRes.ok) {
+    throw new Error("oauth_token_exchange_failed");
+  }
 
-  const tokenData: any = await tokenRes.json();
-  if (tokenData.error) throw new Error(tokenData.error_description || tokenData.error);
+  const tokenData: any = await tokenRes.json().catch(() => ({}));
+  if (tokenData.error || !tokenData.access_token) {
+    throw new Error("oauth_token_exchange_failed");
+  }
 
   const accessToken = tokenData.access_token;
 
@@ -48,7 +58,13 @@ export async function handleGitHubCallback(code: string, state: string, env: Env
       "User-Agent": "NanoMesh-Auth"
     }
   });
-  const userData: any = await userRes.json();
+  if (!userRes.ok) {
+    throw new Error("oauth_userinfo_failed");
+  }
+  const userData: any = await userRes.json().catch(() => ({}));
+  if (!userData || !userData.id) {
+    throw new Error("oauth_userinfo_failed");
+  }
 
   // Fetch user emails
   const emailsRes = await fetch("https://api.github.com/user/emails", {
@@ -57,12 +73,18 @@ export async function handleGitHubCallback(code: string, state: string, env: Env
       "User-Agent": "NanoMesh-Auth"
     }
   });
-  const emailsData: any[] = await emailsRes.json();
+  if (!emailsRes.ok) {
+    throw new Error("oauth_userinfo_failed");
+  }
+  const emailsData: any = await emailsRes.json().catch(() => []);
+  if (!Array.isArray(emailsData)) {
+    throw new Error("oauth_userinfo_failed");
+  }
   const verifiedPrimary =
     emailsData.find((e) => e.primary && e.verified)?.email ||
     emailsData.find((e) => e.verified)?.email;
   if (!verifiedPrimary) {
-    throw new Error("GitHub account has no verified email address");
+    throw new Error("oauth_no_verified_email");
   }
 
   return {
@@ -79,7 +101,12 @@ export async function getGoogleAuthURL(
   action: string = "login",
   userId?: string
 ): Promise<string> {
-  const payload: any = { typ: "oauth_state", nonce: crypto.randomUUID(), action };
+  const payload: any = {
+    typ: "oauth_state",
+    provider: "google",
+    nonce: crypto.randomUUID(),
+    action
+  };
   if (action === "bind" && userId) {
     payload.userId = userId;
   }
@@ -107,19 +134,27 @@ export async function handleGoogleCallback(code: string, state: string, env: Env
       redirect_uri: `${env.FRONTEND_URL}/api/auth/callback/google`
     }).toString()
   });
+  if (!tokenRes.ok) {
+    throw new Error("oauth_token_exchange_failed");
+  }
 
-  const tokenData: any = await tokenRes.json();
-  if (tokenData.error) throw new Error(tokenData.error_description || tokenData.error);
+  const tokenData: any = await tokenRes.json().catch(() => ({}));
+  if (tokenData.error || !tokenData.access_token) {
+    throw new Error("oauth_token_exchange_failed");
+  }
 
   const accessToken = tokenData.access_token;
 
   const userRes = await fetch("https://www.googleapis.com/oauth2/v2/userinfo", {
     headers: { Authorization: `Bearer ${accessToken}` }
   });
-  const userData: any = await userRes.json();
+  if (!userRes.ok) {
+    throw new Error("oauth_userinfo_failed");
+  }
+  const userData: any = await userRes.json().catch(() => ({}));
 
-  if (!userData.verified_email) {
-    throw new Error("Google account has no verified email address");
+  if (!userData?.verified_email || !userData?.email || !userData?.id) {
+    throw new Error("oauth_no_verified_email");
   }
 
   return {

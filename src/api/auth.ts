@@ -31,6 +31,59 @@ export function isValidEmailDomain(email: unknown): boolean {
 }
 
 const SESSION_TTL_SECONDS = 30 * 24 * 3600; // 30 days (2,592,000s)
+const MAX_REFERRAL_REWARDS_PER_USER = 20;
+
+function constantTimeEqualStrings(a: string, b: string): boolean {
+  const enc = new TextEncoder();
+  const aBytes = enc.encode(a);
+  const bBytes = enc.encode(b);
+  const len = Math.max(aBytes.length, bBytes.length);
+  let diff = aBytes.length ^ bBytes.length;
+  for (let i = 0; i < len; i++) {
+    diff |= (aBytes[i] ?? 0) ^ (bBytes[i] ?? 0);
+  }
+  return diff === 0;
+}
+
+async function sha256HexString(input: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(input));
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+function getCookieValue(req: Request, name: string): string | null {
+  const cookieHeader = req.headers.get("Cookie");
+  if (!cookieHeader) return null;
+  for (const part of cookieHeader.split(";")) {
+    const trimmed = part.trim();
+    if (trimmed.startsWith(`${name}=`)) {
+      return trimmed.slice(name.length + 1);
+    }
+  }
+  return null;
+}
+
+function buildOAuthStateCookieHeader(nonceHash: string | null): string {
+  return nonceHash
+    ? `oauth_state=${nonceHash}; HttpOnly; Path=/api/auth/callback; Max-Age=300; SameSite=Lax; Secure`
+    : `oauth_state=; HttpOnly; Path=/api/auth/callback; Max-Age=0; SameSite=Lax; Secure`;
+}
+
+async function reserveAtomicCounter(env: Env, key: string, maxLimit: number): Promise<boolean> {
+  const existing = await env.DB.prepare("SELECT value FROM system_counters WHERE key = ?")
+    .bind(key)
+    .first<{ value: number }>();
+  if (existing && existing.value >= maxLimit) {
+    return false;
+  }
+  const res = await env.DB.prepare(
+    "INSERT INTO system_counters (key, value) VALUES (?, 1) ON CONFLICT(key) DO UPDATE SET value = value + 1 WHERE system_counters.value < ?"
+  )
+    .bind(key, maxLimit)
+    .run();
+  return !!res.meta?.changes;
+}
 
 function setCookieHeaders(token: string | null): Headers {
   const headers = new Headers();
@@ -173,7 +226,7 @@ export async function handleRegister(req: Request, env: Env) {
     return Response.json({ error: "error.codeLockedTooManyAttempts" }, { status: 400 });
   }
 
-  if (activeCode.code !== code.trim()) {
+  if (!constantTimeEqualStrings(activeCode.code, code.trim())) {
     return Response.json({ error: "error.invalidCode" }, { status: 400 });
   }
 
@@ -204,8 +257,9 @@ export async function handleRegister(req: Request, env: Env) {
     return Response.json({ error: "error.userOrEmailExists" }, { status: 400 });
   }
 
-  // Validate referral code if provided
+  // Validate referral code if provided and cap per-referrer cumulative rewards
   let referrerId: string | null = null;
+  let awardReferralBonus = false;
   if (referral_code && typeof referral_code === "string" && referral_code.trim()) {
     const referrer = await env.DB.prepare(
       "SELECT user_id FROM users WHERE referral_code = ? AND email NOT LIKE 'deleted_%'"
@@ -216,12 +270,18 @@ export async function handleRegister(req: Request, env: Env) {
       return Response.json({ error: "error.invalidReferralCode" }, { status: 400 });
     }
     referrerId = referrer.user_id;
+    const priorRewards = await env.DB.prepare(
+      "SELECT ledger_id FROM credit_ledger WHERE user_id = ? AND category = 'referral_reward' LIMIT 21"
+    )
+      .bind(referrerId)
+      .all<{ ledger_id: string }>();
+    awardReferralBonus = (priorRewards.results || []).length < MAX_REFERRAL_REWARDS_PER_USER;
   }
 
   const hash = await hashPasswordPBKDF2(password);
   const userId = crypto.randomUUID();
   const newReferralCode = await generateUniqueReferralCode(env.DB);
-  const initialCredits = referrerId ? 150 : 100;
+  const initialCredits = referrerId && awardReferralBonus ? 150 : 100;
 
   const statements = [
     env.DB.prepare(
@@ -248,8 +308,8 @@ export async function handleRegister(req: Request, env: Env) {
     ).bind(crypto.randomUUID(), userId)
   ];
 
-  // If referred, reward both the new user (+50) and the referrer (+50) atomically
-  if (referrerId) {
+  // If referred and within cap, reward both the new user (+50) and the referrer (+50) atomically
+  if (referrerId && awardReferralBonus) {
     statements.push(
       // 1. Reward the new user +50 (bringing balance to 150)
       env.DB.prepare(
@@ -309,17 +369,51 @@ export async function handleLogin(req: Request, env: Env) {
     return Response.json({ error: "Invalid credentials" }, { status: 401 });
   }
 
+  const window15m = Math.floor(Date.now() / (15 * 60 * 1000));
+  const loginIpFailKey = `login_ip_fail_${window15m}_${rawIp}`;
+  const loginEmailFailKey = `login_email_fail_${window15m}_${await sha256HexString(email)}`;
+  const [ipFailRow, emailFailRow] = await Promise.all([
+    env.DB.prepare("SELECT value FROM system_counters WHERE key = ?")
+      .bind(loginIpFailKey)
+      .first<{ value: number }>(),
+    env.DB.prepare("SELECT value FROM system_counters WHERE key = ?")
+      .bind(loginEmailFailKey)
+      .first<{ value: number }>()
+  ]);
+  if ((ipFailRow && ipFailRow.value >= 20) || (emailFailRow && emailFailRow.value >= 10)) {
+    return Response.json({ error: "error.rateLimited" }, { status: 429 });
+  }
+
+  const recordLoginFailure = async () => {
+    await Promise.all([
+      env.DB.prepare(
+        "INSERT INTO system_counters (key, value) VALUES (?, 1) ON CONFLICT(key) DO UPDATE SET value = value + 1"
+      )
+        .bind(loginIpFailKey)
+        .run()
+        .catch(() => {}),
+      env.DB.prepare(
+        "INSERT INTO system_counters (key, value) VALUES (?, 1) ON CONFLICT(key) DO UPDATE SET value = value + 1"
+      )
+        .bind(loginEmailFailKey)
+        .run()
+        .catch(() => {})
+    ]);
+  };
+
   const user = await env.DB.prepare("SELECT * FROM users WHERE LOWER(email) = ?")
     .bind(email || "")
     .first<User & { password_hash: string | null; token_version: number | null }>();
-  if (!user) return Response.json({ error: "Invalid credentials" }, { status: 401 });
-
-  if (!user.password_hash) {
+  if (!user || !user.password_hash) {
+    await recordLoginFailure();
     return Response.json({ error: "Invalid credentials" }, { status: 401 });
   }
 
   const { valid, needsUpgrade } = await verifyPassword(password, user.password_hash);
-  if (!valid) return Response.json({ error: "Invalid credentials" }, { status: 401 });
+  if (!valid) {
+    await recordLoginFailure();
+    return Response.json({ error: "Invalid credentials" }, { status: 401 });
+  }
 
   // Transparently upgrade legacy bcrypt password hashes to native PBKDF2-SHA256 on successful login
   if (needsUpgrade) {
@@ -395,25 +489,8 @@ export async function handleSendCode(req: Request, env: Env, ctx?: ExecutionCont
 
   const currentHourStr = new Date().toISOString().slice(0, 13); // YYYY-MM-DDTHH
   const ipHourlyKey = `ip_code_rate_${currentHourStr}_${clientIp}`;
-
-  if (clientIp !== "unknown") {
-    const ipCounter = await env.DB.prepare("SELECT value FROM system_counters WHERE key = ?")
-      .bind(ipHourlyKey)
-      .first<{ value: number }>();
-    if (ipCounter && ipCounter.value >= 5) {
-      return Response.json({ error: "error.ipRateLimit" }, { status: 429 });
-    }
-  }
-
   const todayStr = new Date().toISOString().slice(0, 10); // YYYY-MM-DD
   const dailyKey = `emails_sent_${todayStr}`;
-
-  const counter = await env.DB.prepare("SELECT value FROM system_counters WHERE key = ?")
-    .bind(dailyKey)
-    .first<{ value: number }>();
-  if (counter && counter.value >= 500) {
-    return Response.json({ error: "error.dailyEmailLimit" }, { status: 429 });
-  }
 
   const recent = await env.DB.prepare(
     "SELECT id FROM verification_codes WHERE LOWER(email) = ? AND created_at > datetime('now', '-60 seconds')"
@@ -422,6 +499,14 @@ export async function handleSendCode(req: Request, env: Env, ctx?: ExecutionCont
     .first();
   if (recent) {
     return Response.json({ error: "error.wait60s" }, { status: 429 });
+  }
+
+  if (!(await reserveAtomicCounter(env, ipHourlyKey, 5))) {
+    return Response.json({ error: "error.ipRateLimit" }, { status: 429 });
+  }
+
+  if (!(await reserveAtomicCounter(env, dailyKey, 500))) {
+    return Response.json({ error: "error.dailyEmailLimit" }, { status: 429 });
   }
 
   // Anti-account enumeration privacy preservation:
@@ -460,14 +545,6 @@ export async function handleSendCode(req: Request, env: Env, ctx?: ExecutionCont
       .bind(email, noticeToken)
       .run();
 
-    if (clientIp !== "unknown") {
-      await env.DB.prepare(
-        "INSERT INTO system_counters (key, value) VALUES (?, 1) ON CONFLICT(key) DO UPDATE SET value = value + 1"
-      )
-        .bind(ipHourlyKey)
-        .run();
-    }
-
     const isZh = lang === "zh";
     const noticeSubject = isZh ? "[NanoMesh] 账户注册提醒" : "[NanoMesh] Account Notice";
     const noticeGreeting = isZh ? "您好！" : "Hello!";
@@ -505,15 +582,11 @@ export async function handleSendCode(req: Request, env: Env, ctx?: ExecutionCont
       return null;
     });
 
-    if (resendRes && resendRes.ok) {
-      await env.DB.prepare(
-        "INSERT INTO system_counters (key, value) VALUES (?, 1) ON CONFLICT(key) DO UPDATE SET value = value + 1"
-      )
-        .bind(dailyKey)
-        .run();
+    if (!resendRes || !resendRes.ok) {
+      return Response.json({ error: "error.emailSendFailed" }, { status: 500 });
     }
 
-    return Response.json({ success: true, message: "Code sent" });
+    return Response.json({ success: true });
   }
 
   const code = generateSecureVerificationCode();
@@ -571,20 +644,6 @@ export async function handleSendCode(req: Request, env: Env, ctx?: ExecutionCont
     return Response.json({ error: "error.emailSendFailed" }, { status: 500 });
   }
 
-  await env.DB.prepare(
-    "INSERT INTO system_counters (key, value) VALUES (?, 1) ON CONFLICT(key) DO UPDATE SET value = value + 1"
-  )
-    .bind(dailyKey)
-    .run();
-
-  if (clientIp !== "unknown") {
-    await env.DB.prepare(
-      "INSERT INTO system_counters (key, value) VALUES (?, 1) ON CONFLICT(key) DO UPDATE SET value = value + 1"
-    )
-      .bind(ipHourlyKey)
-      .run();
-  }
-
   return Response.json({ success: true });
 }
 
@@ -621,34 +680,42 @@ export async function handleMe(req: Request, env: Env) {
   return Response.json({ ...user, has_password: !!user.has_password });
 }
 
-export async function handleGitHubRedirect(req: Request, env: Env) {
+async function buildOAuthRedirectResponse(
+  req: Request,
+  env: Env,
+  providerUrlBuilder: (env: Env, action: string, userId?: string) => Promise<string>
+): Promise<Response> {
   const urlObj = new URL(req.url);
   const action = urlObj.searchParams.get("action") || "login";
   let userId: string | undefined;
   if (action === "bind") {
+    const fetchSite = (req.headers.get("Sec-Fetch-Site") || "").toLowerCase();
+    if (fetchSite === "cross-site" || fetchSite === "same-site") {
+      return Response.redirect(`${env.FRONTEND_URL}/login.html?error=bind_csrf_rejected`);
+    }
     const session = await getSession(req, env);
     if (!session || !session.userId) {
       return Response.redirect(`${env.FRONTEND_URL}/login.html?error=unauthorized`);
     }
     userId = session.userId;
   }
-  const url = await getGitHubAuthURL(env, action, userId);
-  return Response.redirect(url, 302);
+  const url = await providerUrlBuilder(env, action, userId);
+  const stateToken = new URL(url).searchParams.get("state") || "";
+  const statePayload = await verifyJWT(stateToken, env.JWT_SECRET);
+  const nonceHash = statePayload?.nonce ? await sha256HexString(String(statePayload.nonce)) : "";
+  const headers = new Headers({ Location: url });
+  if (nonceHash) {
+    headers.set("Set-Cookie", buildOAuthStateCookieHeader(nonceHash));
+  }
+  return new Response(null, { status: 302, headers });
+}
+
+export async function handleGitHubRedirect(req: Request, env: Env) {
+  return buildOAuthRedirectResponse(req, env, getGitHubAuthURL);
 }
 
 export async function handleGoogleRedirect(req: Request, env: Env) {
-  const urlObj = new URL(req.url);
-  const action = urlObj.searchParams.get("action") || "login";
-  let userId: string | undefined;
-  if (action === "bind") {
-    const session = await getSession(req, env);
-    if (!session || !session.userId) {
-      return Response.redirect(`${env.FRONTEND_URL}/login.html?error=unauthorized`);
-    }
-    userId = session.userId;
-  }
-  const url = await getGoogleAuthURL(env, action, userId);
-  return Response.redirect(url, 302);
+  return buildOAuthRedirectResponse(req, env, getGoogleAuthURL);
 }
 
 async function handleOAuthCallback(
@@ -660,13 +727,42 @@ async function handleOAuthCallback(
   const url = new URL(req.url);
   const code = url.searchParams.get("code");
   const state = url.searchParams.get("state");
+  const clearStateRedirect = (location: string): Response =>
+    new Response(null, {
+      status: 302,
+      headers: {
+        Location: location,
+        "Set-Cookie": buildOAuthStateCookieHeader(null)
+      }
+    });
 
-  if (!code || !state)
-    return Response.redirect(`${env.FRONTEND_URL}/login.html?error=missing_params`);
+  if (!code || !state) {
+    return clearStateRedirect(`${env.FRONTEND_URL}/login.html?error=missing_params`);
+  }
 
   const payload = await verifyJWT(state, env.JWT_SECRET);
-  if (!payload || !payload.nonce) {
-    return Response.redirect(`${env.FRONTEND_URL}/login.html?error=invalid_state`);
+  if (
+    !payload ||
+    !payload.nonce ||
+    payload.typ !== "oauth_state" ||
+    payload.provider !== provider
+  ) {
+    return clearStateRedirect(`${env.FRONTEND_URL}/login.html?error=invalid_state`);
+  }
+
+  const expectedNonceHash = await sha256HexString(String(payload.nonce));
+  const cookieNonceHash = getCookieValue(req, "oauth_state") || "";
+  if (!cookieNonceHash || !constantTimeEqualStrings(cookieNonceHash, expectedNonceHash)) {
+    return clearStateRedirect(`${env.FRONTEND_URL}/login.html?error=invalid_state`);
+  }
+
+  const replayCas = await env.DB.prepare(
+    "INSERT OR IGNORE INTO system_counters (key, value) VALUES (?, ?)"
+  )
+    .bind(`oauth_used_${payload.nonce}`, Math.floor(Date.now() / 1000))
+    .run();
+  if (!replayCas.meta?.changes) {
+    return clearStateRedirect(`${env.FRONTEND_URL}/login.html?error=state_replayed`);
   }
 
   const isBindAction = payload.action === "bind";
@@ -692,7 +788,7 @@ async function handleOAuthCallback(
       .bind(oauthHash || "")
       .first();
     if (tombstone) {
-      return Response.redirect(`${env.FRONTEND_URL}/login.html?error=account_cooldown`);
+      return clearStateRedirect(`${env.FRONTEND_URL}/login.html?error=account_cooldown`);
     }
 
     // Check tombstone cooldown for profile email
@@ -708,7 +804,7 @@ async function handleOAuthCallback(
         .bind(emailHash)
         .first();
       if (emailTombstone) {
-        return Response.redirect(`${env.FRONTEND_URL}/login.html?error=account_cooldown`);
+        return clearStateRedirect(`${env.FRONTEND_URL}/login.html?error=account_cooldown`);
       }
     }
 
@@ -723,11 +819,11 @@ async function handleOAuthCallback(
       // CSRF and session hijacking prevention:
       // State payload must contain a valid userId that matches the authenticated session
       if (!payload.userId || !session || !session.userId || payload.userId !== session.userId) {
-        return Response.redirect(`${env.FRONTEND_URL}/?error=bind_csrf_rejected#settings`);
+        return clearStateRedirect(`${env.FRONTEND_URL}/?error=bind_csrf_rejected#settings`);
       }
 
       if (!activeUser) {
-        return Response.redirect(`${env.FRONTEND_URL}/?error=user_not_found#settings`);
+        return clearStateRedirect(`${env.FRONTEND_URL}/?error=user_not_found#settings`);
       }
 
       // Track 2: User explicitly clicked "Bind" from Settings while logged in
@@ -741,7 +837,7 @@ async function handleOAuthCallback(
         .first<{ provider_id: string }>();
 
       if (existingUserBinding) {
-        return Response.redirect(`${env.FRONTEND_URL}/?error=oauth_already_bound#settings`);
+        return clearStateRedirect(`${env.FRONTEND_URL}/?error=oauth_already_bound#settings`);
       }
 
       // 2. Insert new binding record
@@ -753,7 +849,7 @@ async function handleOAuthCallback(
 
       // 3. Guard against provider_id already bound by another user
       if (!bindResult.meta.changes || bindResult.meta.changes === 0) {
-        return Response.redirect(`${env.FRONTEND_URL}/?error=oauth_already_bound#settings`);
+        return clearStateRedirect(`${env.FRONTEND_URL}/?error=oauth_already_bound#settings`);
       }
 
       if (avatarToSet && !activeUser.avatar_url) {
@@ -790,17 +886,27 @@ async function handleOAuthCallback(
           .first<any>();
         if (existingUser) {
           userId = existingUser.user_id;
+          // Bind to existing user and verify the provider slot is not already bound to another provider_id
+          const autoBindResult = await env.DB.prepare(
+            "INSERT OR IGNORE INTO user_oauth_bindings (user_id, provider, provider_id) VALUES (?, ?, ?)"
+          )
+            .bind(userId || "", provider, String(profile.id || ""))
+            .run();
+          if (!autoBindResult.meta?.changes || autoBindResult.meta.changes === 0) {
+            const boundForProvider = await env.DB.prepare(
+              "SELECT provider_id FROM user_oauth_bindings WHERE user_id = ? AND provider = ?"
+            )
+              .bind(userId || "", provider)
+              .first<{ provider_id: string }>();
+            if (!boundForProvider || boundForProvider.provider_id !== String(profile.id || "")) {
+              return clearStateRedirect(`${env.FRONTEND_URL}/login.html?error=oauth_already_bound`);
+            }
+          }
           if (avatarToSet && !existingUser.avatar_url) {
             await env.DB.prepare("UPDATE users SET avatar_url = ? WHERE user_id = ?")
               .bind(avatarToSet, userId || "")
               .run();
           }
-          // Bind to existing user
-          await env.DB.prepare(
-            "INSERT OR IGNORE INTO user_oauth_bindings (user_id, provider, provider_id) VALUES (?, ?, ?)"
-          )
-            .bind(userId || "", provider, String(profile.id || ""))
-            .run();
         } else {
           userId = crypto.randomUUID();
           const oauthReferralCode = await generateUniqueReferralCode(env.DB);
@@ -847,17 +953,22 @@ async function handleOAuthCallback(
     );
     // Cannot use Response.redirect() — it returns an immutable response.
     // Must manually construct response with Location + Set-Cookie.
-    return new Response(null, {
-      status: 302,
-      headers: {
-        Location: `${env.FRONTEND_URL}/`,
-        "Set-Cookie": `session=${token}; HttpOnly; Path=/; Max-Age=${SESSION_TTL_SECONDS}; SameSite=Lax; Secure`
-      }
+    const headers = new Headers({
+      Location: `${env.FRONTEND_URL}/`,
+      "Set-Cookie": `session=${token}; HttpOnly; Path=/; Max-Age=${SESSION_TTL_SECONDS}; SameSite=Lax; Secure`
     });
+    headers.append("Set-Cookie", buildOAuthStateCookieHeader(null));
+    return new Response(null, { status: 302, headers });
   } catch (e: any) {
-    return Response.redirect(
-      `${env.FRONTEND_URL}/login.html?error=${encodeURIComponent(e.message)}`
-    );
+    const rawCode = String(e?.message || "");
+    const safeErrorCode = [
+      "oauth_token_exchange_failed",
+      "oauth_userinfo_failed",
+      "oauth_no_verified_email"
+    ].includes(rawCode)
+      ? rawCode
+      : "oauth_failed";
+    return clearStateRedirect(`${env.FRONTEND_URL}/login.html?error=${safeErrorCode}`);
   }
 }
 
@@ -962,29 +1073,13 @@ export async function handleForgotPassword(
     return Response.json({ error: "error.unsupportedEmailDomain" }, { status: 400 });
   }
 
-  // Rate limiting (IP rate limit)
+  // Rate limiting (IP rate limit, global daily limit, and 60s email cooldown)
   const currentHourStr = new Date().toISOString().slice(0, 13);
   const ipHourlyKey = `ip_pwd_rate_${currentHourStr}_${clientIp}`;
-  if (clientIp !== "unknown") {
-    const ipCounter = await env.DB.prepare("SELECT value FROM system_counters WHERE key = ?")
-      .bind(ipHourlyKey)
-      .first<{ value: number }>();
-    if (ipCounter && ipCounter.value >= 5) {
-      return Response.json({ error: "error.ipRateLimit" }, { status: 429 });
-    }
-  }
-
-  // Global daily email sending limit
   const todayStr = new Date().toISOString().slice(0, 10); // YYYY-MM-DD
   const dailyKey = `emails_sent_${todayStr}`;
-  const counter = await env.DB.prepare("SELECT value FROM system_counters WHERE key = ?")
-    .bind(dailyKey)
-    .first<{ value: number }>();
-  if (counter && counter.value >= 500) {
-    return Response.json({ error: "error.dailyEmailLimit" }, { status: 429 });
-  }
 
-  // 60-second cooldown per email
+  // 60-second cooldown per email (runs before consuming rate counters)
   const recent = await env.DB.prepare(
     "SELECT id FROM verification_codes WHERE LOWER(email) = ? AND created_at > datetime('now', '-60 seconds')"
   )
@@ -994,6 +1089,13 @@ export async function handleForgotPassword(
     return Response.json({ error: "error.wait60s" }, { status: 429 });
   }
 
+  if (!(await reserveAtomicCounter(env, ipHourlyKey, 5))) {
+    return Response.json({ error: "error.ipRateLimit" }, { status: 429 });
+  }
+  if (!(await reserveAtomicCounter(env, dailyKey, 500))) {
+    return Response.json({ error: "error.dailyEmailLimit" }, { status: 429 });
+  }
+
   // Check if user exists and has a password
   const user = await env.DB.prepare(
     "SELECT user_id, email, password_hash FROM users WHERE LOWER(email) = LOWER(?)"
@@ -1001,21 +1103,18 @@ export async function handleForgotPassword(
     .bind(email)
     .first<{ user_id: string; email: string; password_hash: string | null }>();
 
-  // If user does not exist or has deleted account, return success to prevent account enumeration
+  // If user does not exist or has deleted account, record cooldown notice to eliminate 60s enumeration oracle
   if (!user || user.email.startsWith("deleted_")) {
+    const noticeToken = "NOTICE_UNREGISTERED_" + crypto.randomUUID();
+    await env.DB.prepare(
+      "INSERT INTO verification_codes (email, code, expires_at) VALUES (?, ?, datetime('now', '+10 minutes'))"
+    )
+      .bind(email, noticeToken)
+      .run();
     return Response.json({
       success: true,
       message: "If this email is registered, a reset code has been sent."
     });
-  }
-
-  // Update IP hourly counter
-  if (clientIp !== "unknown") {
-    await env.DB.prepare(
-      "INSERT INTO system_counters (key, value) VALUES (?, 1) ON CONFLICT(key) DO UPDATE SET value = value + 1"
-    )
-      .bind(ipHourlyKey)
-      .run();
   }
 
   const isZh = lang === "zh";
@@ -1064,12 +1163,8 @@ export async function handleForgotPassword(
       return null;
     });
 
-    if (resendRes && resendRes.ok) {
-      await env.DB.prepare(
-        "INSERT INTO system_counters (key, value) VALUES (?, 1) ON CONFLICT(key) DO UPDATE SET value = value + 1"
-      )
-        .bind(dailyKey)
-        .run();
+    if (!resendRes || !resendRes.ok) {
+      return Response.json({ error: "error.emailSendFailed" }, { status: 500 });
     }
 
     return Response.json({
@@ -1128,12 +1223,8 @@ export async function handleForgotPassword(
     return null;
   });
 
-  if (resendRes && resendRes.ok) {
-    await env.DB.prepare(
-      "INSERT INTO system_counters (key, value) VALUES (?, 1) ON CONFLICT(key) DO UPDATE SET value = value + 1"
-    )
-      .bind(dailyKey)
-      .run();
+  if (!resendRes || !resendRes.ok) {
+    return Response.json({ error: "error.emailSendFailed" }, { status: 500 });
   }
 
   return Response.json({
@@ -1239,7 +1330,7 @@ export async function handleResetPassword(
     return Response.json({ error: "error.codeLockedTooManyAttempts" }, { status: 400 });
   }
 
-  if (activeCode.code !== code.trim()) {
+  if (!constantTimeEqualStrings(activeCode.code, code.trim())) {
     return Response.json({ error: "error.invalidCode" }, { status: 400 });
   }
 

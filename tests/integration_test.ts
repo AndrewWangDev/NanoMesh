@@ -26,7 +26,11 @@ import {
 import { runOrchestrationPipeline } from "../src/orchestration/orchestrator";
 import { executeDAGStream } from "../src/orchestration/dispatcher";
 import { handleChat, handleChatContinue, triggerLazyHandshakeSweep } from "../src/api/chat";
-import { registerAndFreezeDagRunPlan, registerPresignedAssetTicket } from "../src/api/session";
+import {
+  registerAndFreezeDagRunPlan,
+  registerPresignedAssetTicket,
+  loadAndVerifyDagRunPlan
+} from "../src/api/session";
 import type { Env } from "../src/types";
 import type { UnifiedProtocolEnvelope } from "../src/orchestration/types";
 import bcrypt from "bcryptjs";
@@ -782,6 +786,13 @@ function createMockD1(store: TableStore) {
 
           // DELETE FROM system_counters
           if (cleanSql.startsWith("DELETE FROM system_counters")) {
+            if (cleanSql.includes("WHERE key = ?") && boundArgs.length >= 1) {
+              const targetKey = boundArgs[0];
+              store.system_counters = (store.system_counters || []).filter(
+                (c) => c.key !== targetKey
+              );
+              return { meta: { changes: 1 } };
+            }
             const cutoffHour = new Date(Date.now() - 24 * 3600 * 1000).toISOString().slice(0, 13);
             const cutoffPrefix = `ip_code_rate_${cutoffHour}`;
             const cutoffEpoch = Math.floor(Date.now() / 1000) - 600;
@@ -1071,7 +1082,23 @@ function createMockD1(store: TableStore) {
 
           // DELETE FROM admin_login_attempts
           if (cleanSql.startsWith("DELETE FROM admin_login_attempts")) {
-            store.admin_login_attempts = [];
+            if (cleanSql.includes("WHERE ip = ?")) {
+              const targetIp = boundArgs[0];
+              store.admin_login_attempts = (store.admin_login_attempts || []).filter(
+                (a) => a.ip !== targetIp
+              );
+            } else if (
+              cleanSql.includes("datetime('now', '-1 day')") ||
+              cleanSql.includes("datetime('now', '-1 hour')")
+            ) {
+              const ms = cleanSql.includes("'-1 day'") ? 24 * 3600 * 1000 : 3600 * 1000;
+              const cutoffIso = new Date(Date.now() - ms).toISOString();
+              store.admin_login_attempts = (store.admin_login_attempts || []).filter(
+                (a) => !a.created_at || a.created_at >= cutoffIso
+              );
+            } else {
+              store.admin_login_attempts = [];
+            }
             return { meta: { changes: 1 } };
           }
 
@@ -1365,6 +1392,14 @@ function createMockD1(store: TableStore) {
           if (cleanSql.includes("system_counters")) {
             const key = boundArgs[0];
             let row = (store.system_counters || []).find((c) => c.key === key);
+            if (
+              cleanSql.startsWith("UPDATE system_counters") &&
+              cleanSql.includes("MAX(value - 1, 0)")
+            ) {
+              if (!row) return { meta: { changes: 0 } };
+              row.value = Math.max(0, (row.value || 0) - 1);
+              return { meta: { changes: 1 } };
+            }
             if (cleanSql.includes("INSERT OR IGNORE")) {
               if (row) {
                 return { meta: { changes: 0 } };
@@ -1372,7 +1407,16 @@ function createMockD1(store: TableStore) {
               store.system_counters.push({ key, value: 1 });
               return { meta: { changes: 1 } };
             }
+            const limitMatch = cleanSql.match(/WHERE system_counters\.value < (\d+|\?)/);
+            const maxCap = limitMatch
+              ? limitMatch[1] === "?"
+                ? Number(boundArgs[1])
+                : Number(limitMatch[1])
+              : null;
             if (row) {
+              if (maxCap !== null && Number(row.value || 0) >= maxCap) {
+                return { meta: { changes: 0 } };
+              }
               row.value = (row.value || 0) + 1;
             } else {
               store.system_counters.push({ key, value: 1 });
@@ -3454,6 +3498,7 @@ async function runIntegrationTests() {
   const updatePwReq = new Request("https://nanomesh.local/api/user/password", {
     method: "PUT",
     headers: {
+      Authorization: `Bearer ${pwUserToken}`,
       Cookie: `session=${pwUserToken}`,
       "Content-Type": "application/json"
     },
@@ -5718,11 +5763,24 @@ async function runIntegrationTests() {
 
   // 14.1 OAuth Bind CSRF rejection
   // Attacker creates a state for user "attacker_victim_target", but session belongs to "victim_user"
+  const hashTestOauthNonce = async (nonce: string) => {
+    const d = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(nonce));
+    return Array.from(new Uint8Array(d))
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join("");
+  };
   const attackerState = await signJWT(
-    { nonce: "test_nonce_1", action: "bind", userId: "attacker_user_id" },
+    {
+      typ: "oauth_state",
+      provider: "github",
+      nonce: "test_nonce_1",
+      action: "bind",
+      userId: "attacker_user_id"
+    },
     env.JWT_SECRET,
     300
   );
+  const attackerStateHash = await hashTestOauthNonce("test_nonce_1");
   const victimToken = await signJWT(
     { userId: "victim_user_id", tokenVersion: 1 },
     env.JWT_SECRET,
@@ -5745,7 +5803,7 @@ async function runIntegrationTests() {
   const csrfReq = new Request(
     `https://nanomesh.local/api/auth/callback/github?code=mock_code&state=${attackerState}`,
     {
-      headers: { Cookie: `session=${victimToken}` }
+      headers: { Cookie: `session=${victimToken}; oauth_state=${attackerStateHash}` }
     }
   );
   // Mock GitHub callback to return attacker's GitHub profile
@@ -5826,12 +5884,16 @@ async function runIntegrationTests() {
     };
 
     const googleLoginState = await signJWT(
-      { nonce: "test_nonce_2", action: "login" },
+      { typ: "oauth_state", provider: "google", nonce: "test_nonce_2", action: "login" },
       env.JWT_SECRET,
       300
     );
+    const googleLoginNonceHash = await hashTestOauthNonce("test_nonce_2");
     const cooldownReq = new Request(
-      `https://nanomesh.local/api/auth/callback/google?code=mock_code&state=${googleLoginState}`
+      `https://nanomesh.local/api/auth/callback/google?code=mock_code&state=${googleLoginState}`,
+      {
+        headers: { Cookie: `oauth_state=${googleLoginNonceHash}` }
+      }
     );
     const cooldownRes = await worker.fetch(cooldownReq, env, {} as any);
     assert.equal(cooldownRes.status, 302);
@@ -7546,12 +7608,26 @@ async function runIntegrationTests() {
       return origFetchOauthBind(input, init);
     };
 
+    const hashOauthNonce = async (n: string) => {
+      const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(n));
+      return Array.from(new Uint8Array(digest))
+        .map((b) => b.toString(16).padStart(2, "0"))
+        .join("");
+    };
+
     // User attempts to bind a second GitHub account (different ID: 2002) while already having github bound
     const bindStateToken = await signJWT(
-      { nonce: "nonce_gh_bind_1", userId: oauthTestUserId, action: "bind" },
+      {
+        typ: "oauth_state",
+        provider: "github",
+        nonce: "nonce_gh_bind_1",
+        userId: oauthTestUserId,
+        action: "bind"
+      },
       env.JWT_SECRET,
       600
     );
+    const bindStateHashGh = await hashOauthNonce("nonce_gh_bind_1");
     const sessionToken = await signJWT(
       { userId: oauthTestUserId, role: "user", tokenVersion: 1 },
       env.JWT_SECRET,
@@ -7562,7 +7638,7 @@ async function runIntegrationTests() {
       `https://nanomesh.local/api/auth/callback/github?code=mock_code&state=${bindStateToken}`,
       {
         headers: {
-          Cookie: `session=${sessionToken}`
+          Cookie: `session=${sessionToken}; oauth_state=${bindStateHashGh}`
         }
       }
     );
@@ -7589,10 +7665,17 @@ async function runIntegrationTests() {
       provider_id: "go_9999"
     });
     const bindStateGoogle = await signJWT(
-      { nonce: "nonce_go_bind_2", userId: otherUserId, action: "bind" },
+      {
+        typ: "oauth_state",
+        provider: "google",
+        nonce: "nonce_go_bind_2",
+        userId: otherUserId,
+        action: "bind"
+      },
       env.JWT_SECRET,
       600
     );
+    const bindStateHashGo = await hashOauthNonce("nonce_go_bind_2");
     const sessionTokenOther = await signJWT(
       { userId: otherUserId, role: "user", tokenVersion: 1 },
       env.JWT_SECRET,
@@ -7602,7 +7685,7 @@ async function runIntegrationTests() {
       `https://nanomesh.local/api/auth/callback/google?code=mock_code&state=${bindStateGoogle}`,
       {
         headers: {
-          Cookie: `session=${sessionTokenOther}`
+          Cookie: `session=${sessionTokenOther}; oauth_state=${bindStateHashGo}`
         }
       }
     );
@@ -9338,7 +9421,7 @@ async function runIntegrationTests() {
   const replacementEndpoint = "@cf/qwen/qwen3.8-27b";
   store.models.push({ ...frozenModel });
   const adminRegistryToken = await signJWT(
-    { role: "admin", typ: "admin_session" },
+    { role: "admin", typ: "admin_session", jti: crypto.randomUUID() },
     await getAdminSigningSecret(env),
     300
   );
@@ -11293,8 +11376,385 @@ async function runIntegrationTests() {
 
   console.log("  ✓ Scenario 26 (Admin Console Hardening ADM-01 ~ ADM-06): PASSED");
 
+  // -----------------------------------------------------------------------
+  // SCENARIO 27: Security & Pre-Deployment Remediations (P1-3, P2-1, H-02, H-06a, M-04, M-12)
+  // -----------------------------------------------------------------------
+  console.log(
+    "\n[Scenario 27] Security & Pre-Deployment Remediations (P1-3, P2-1, H-02, H-06a, M-04, M-12)"
+  );
+
+  // P1-3: 12 consecutive valid admin logins from same IP must not trigger 429; bad attempts still lock out
+  const s27AdminIp = "198.51.100.42";
+  for (let i = 0; i < 12; i++) {
+    const okAdminRes = await handleAdminLogin(
+      new Request("https://nanomesh.local/api/admin/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "CF-Connecting-IP": s27AdminIp },
+        body: JSON.stringify({ password: (env as any).ADMIN_PASSWORD })
+      }),
+      env
+    );
+    assert.equal(
+      okAdminRes.status,
+      200,
+      `P1-3: Valid admin login attempt #${i + 1} must not be blocked by stale try counter`
+    );
+  }
+  for (let i = 0; i < 5; i++) {
+    const badRes = await handleAdminLogin(
+      new Request("https://nanomesh.local/api/admin/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "CF-Connecting-IP": s27AdminIp },
+        body: JSON.stringify({ password: "WrongPassword!" })
+      }),
+      env
+    );
+    assert.equal(badRes.status, 401);
+  }
+  const lockedAdminRes = await handleAdminLogin(
+    new Request("https://nanomesh.local/api/admin/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": s27AdminIp },
+      body: JSON.stringify({ password: "WrongPassword!" })
+    }),
+    env
+  );
+  assert.equal(lockedAdminRes.status, 429, "P1-3: Failed admin logins must still lock out at 429");
+  store.admin_login_attempts = [];
+  store.system_counters = (store.system_counters || []).filter(
+    (c) => !c.key.includes(s27AdminIp) && !c.key.startsWith("admin_global_try_")
+  );
+
+  // H-06a & P2-1: OAuth callback cookie binding, cross-provider guard, replay protection & Set-Cookie cleanup
+  const hashNonceS27 = async (n: string) => {
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(n));
+    return Array.from(new Uint8Array(digest))
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join("");
+  };
+  const s27StateOk = await signJWT(
+    { typ: "oauth_state", provider: "github", nonce: "nonce_s27_ok", action: "login" },
+    env.JWT_SECRET,
+    300
+  );
+  const s27HashOk = await hashNonceS27("nonce_s27_ok");
+
+  const s27MissingCookieRes = await worker.fetch(
+    new Request(`https://nanomesh.local/api/auth/callback/github?code=c1&state=${s27StateOk}`),
+    env,
+    {} as any
+  );
+  assert.equal(s27MissingCookieRes.status, 302);
+  assert.ok(
+    (s27MissingCookieRes.headers.get("Location") || "").includes("error=invalid_state") &&
+      (s27MissingCookieRes.headers.get("Set-Cookie") || "").includes("Max-Age=0"),
+    "H-06a: Missing oauth_state cookie must redirect with invalid_state and clear cookie"
+  );
+
+  const s27CrossProviderState = await signJWT(
+    { typ: "oauth_state", provider: "google", nonce: "nonce_s27_cross", action: "login" },
+    env.JWT_SECRET,
+    300
+  );
+  const s27CrossHash = await hashNonceS27("nonce_s27_cross");
+  const s27CrossRes = await worker.fetch(
+    new Request(
+      `https://nanomesh.local/api/auth/callback/github?code=c2&state=${s27CrossProviderState}`,
+      { headers: { Cookie: `oauth_state=${s27CrossHash}` } }
+    ),
+    env,
+    {} as any
+  );
+  assert.equal(s27CrossRes.status, 302);
+  assert.ok(
+    (s27CrossRes.headers.get("Location") || "").includes("error=invalid_state"),
+    "H-06a: Cross-provider OAuth state must be rejected"
+  );
+
+  const origFetchS27 = globalThis.fetch;
+  try {
+    globalThis.fetch = async (input: RequestInfo | URL): Promise<Response> => {
+      const u =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : (input as any).url;
+      if (u.includes("github.com/login/oauth/access_token")) {
+        return new Response(JSON.stringify({ access_token: "s27_gh_tok" }), { status: 200 });
+      }
+      if (u.includes("api.github.com/user/emails")) {
+        return new Response(
+          JSON.stringify([{ email: "s27_oauth@gmail.com", primary: true, verified: true }]),
+          { status: 200 }
+        );
+      }
+      if (u.includes("api.github.com/user")) {
+        return new Response(JSON.stringify({ id: 27001, login: "s27_gh_user" }), { status: 200 });
+      }
+      return new Response("Not mocked", { status: 500 });
+    };
+
+    const s27FirstRes = await worker.fetch(
+      new Request(`https://nanomesh.local/api/auth/callback/github?code=c3&state=${s27StateOk}`, {
+        headers: { Cookie: `oauth_state=${s27HashOk}` }
+      }),
+      env,
+      {} as any
+    );
+    assert.equal(s27FirstRes.status, 302);
+    assert.ok(
+      (s27FirstRes.headers.get("Location") || "").endsWith("/") &&
+        (s27FirstRes.headers.get("Set-Cookie") || "").includes("session="),
+      "H-06a: First valid OAuth callback must establish session"
+    );
+
+    const s27ReplayRes = await worker.fetch(
+      new Request(`https://nanomesh.local/api/auth/callback/github?code=c3&state=${s27StateOk}`, {
+        headers: { Cookie: `oauth_state=${s27HashOk}` }
+      }),
+      env,
+      {} as any
+    );
+    assert.equal(s27ReplayRes.status, 302);
+    assert.ok(
+      (s27ReplayRes.headers.get("Location") || "").includes("error=state_replayed") &&
+        (s27ReplayRes.headers.get("Set-Cookie") || "").includes("Max-Age=0"),
+      "H-06a & P2-1: Replayed OAuth state must redirect to state_replayed and clear oauth_state cookie"
+    );
+  } finally {
+    globalThis.fetch = origFetchS27;
+  }
+
+  // M-12: Non-allowlisted MIME (image/svg+xml) forces Content-Disposition: attachment; PNG serves inline
+  const s27UserId = scen25UserId;
+  const s27Token = scen25Token;
+  const svgKey = `tmp/${s27UserId}/s27_vector.svg`;
+  const pngKey = `tmp/${s27UserId}/s27_raster.png`;
+  await env.R2.put(svgKey, "<svg xmlns='http://www.w3.org/2000/svg'/>", {
+    httpMetadata: { contentType: "image/svg+xml" }
+  });
+  await env.R2.put(pngKey, Uint8Array.from([137, 80, 78, 71, 1, 2, 3, 4]), {
+    httpMetadata: { contentType: "image/png" }
+  });
+  const svgRes = await handleGetAsset(
+    new Request(`https://nanomesh.local/api/asset?key=${svgKey}`, {
+      headers: { Cookie: `session=${s27Token}` }
+    }),
+    env
+  );
+  assert.equal(svgRes.status, 200);
+  assert.equal(
+    svgRes.headers.get("Content-Disposition"),
+    "attachment",
+    "M-12: SVG asset must force Content-Disposition: attachment"
+  );
+  assert.equal(svgRes.headers.get("X-Content-Type-Options"), "nosniff");
+
+  const pngRes = await handleGetAsset(
+    new Request(`https://nanomesh.local/api/asset?key=${pngKey}`, {
+      headers: { Cookie: `session=${s27Token}` }
+    }),
+    env
+  );
+  assert.equal(pngRes.status, 200);
+  assert.equal(
+    pngRes.headers.get("Content-Disposition"),
+    null,
+    "M-12: Safe PNG asset must remain inline"
+  );
+
+  // M-04 & H-02: dag_run_plans strips auth_secret, hydrates on load, and /api/chat/continue blocks unsafe output
+  store.models.push({
+    model_id: "m_s27_secret_node",
+    display_name: "Secret Heavy Node",
+    provider: "Test",
+    endpoint: "https://api.example.com/v1/chat/completions",
+    modalities: '["text"]',
+    in_modalities: '["text"]',
+    out_modalities: '["text"]',
+    tags: '["#text_generation"]',
+    context_window: 8192,
+    max_concurrency: 10,
+    cost_per_1k_tokens: 1,
+    status: "active",
+    auth_mode: "bearer_static",
+    auth_secret: "sk-s27-top-secret",
+    api_format: "openai_chat",
+    inference_target: "heavy"
+  });
+  const s27PlanRunId = "run_s27_m04_h02";
+  const s27SessId = "sess_s27_m04_h02";
+  const s27Env: UnifiedProtocolEnvelope = {
+    envelope_id: "env_s27_m04",
+    session_id: s27SessId,
+    user_id: s27UserId,
+    round_index: 1,
+    instruction_payload: "Safe initial instruction",
+    assets_manifest: [],
+    constraint_context: { target_language: "zh", output_style: "concise" },
+    metadata: { client_timestamp: Date.now(), char_count_total: 20, estimated_input_tokens: 20 }
+  };
+  const s27Dag: any = {
+    template: {
+      template_id: "tpl_s27_m04",
+      name_zh: "S27",
+      name_en: "S27",
+      topology_pattern: "linear",
+      description: "",
+      steps_json: "[]"
+    },
+    nodes: [
+      {
+        step_index: 0,
+        role: { role_id: "r0", name_zh: "R0", name_en: "R0" },
+        selected_model: {
+          model_id: "browser-s25-text",
+          display_name: "Browser",
+          provider: "WebGPU",
+          endpoint: "Xenova/tiny",
+          modalities: ["text"],
+          in_modalities: ["text"],
+          out_modalities: ["text"],
+          tags: [],
+          context_window: 2048,
+          max_concurrency: 10,
+          active_connections: 0,
+          precision: 0.9,
+          user_rating: 5,
+          usage_count: 1,
+          cost_per_1k_tokens: 0,
+          status: "active",
+          is_generalist: 0,
+          prior_score: 0,
+          scenario_anchors: [],
+          inference_target: "browser"
+        },
+        standby_models: [],
+        score_breakdown: { total: 1 }
+      },
+      {
+        step_index: 1,
+        role: { role_id: "r1", name_zh: "R1", name_en: "R1" },
+        selected_model: {
+          model_id: "m_s27_secret_node",
+          display_name: "Secret Heavy Node",
+          provider: "Test",
+          endpoint: "https://api.example.com/v1/chat/completions",
+          modalities: ["text"],
+          in_modalities: ["text"],
+          out_modalities: ["text"],
+          tags: [],
+          context_window: 8192,
+          max_concurrency: 10,
+          active_connections: 0,
+          precision: 0.9,
+          user_rating: 5,
+          usage_count: 1,
+          cost_per_1k_tokens: 1,
+          status: "active",
+          is_generalist: 0,
+          prior_score: 0,
+          scenario_anchors: [],
+          inference_target: "heavy",
+          auth_mode: "bearer_static",
+          auth_secret: "sk-s27-top-secret"
+        },
+        standby_models: [],
+        score_breakdown: { total: 1 }
+      }
+    ],
+    is_security_violation: false,
+    is_unreachable: false,
+    is_clarification_required: false,
+    reasoning_trace: {}
+  };
+  await registerAndFreezeDagRunPlan(env, {
+    runId: s27PlanRunId,
+    userId: s27UserId,
+    sessionId: s27SessId,
+    clientOpId: "op_s27_m04",
+    requestDigest: "dig_s27_m04",
+    planHash: "ph_s27_m04",
+    dag: s27Dag,
+    originalEnvelope: s27Env,
+    resolvedEnvelope: s27Env,
+    isReRun: false,
+    expectedParentCommitId: null,
+    expectedBaseRevision: 1
+  });
+  const storedPlanRow = (store.dag_run_plans || []).find((p: any) => p.run_id === s27PlanRunId);
+  assert.ok(
+    storedPlanRow && !String(storedPlanRow.dag_json).includes("sk-s27-top-secret"),
+    "M-04: Persisted dag_run_plans.dag_json must not contain plaintext auth_secret"
+  );
+  const loadedPlan = await loadAndVerifyDagRunPlan(
+    env,
+    s27UserId,
+    s27PlanRunId,
+    "ph_s27_m04",
+    s27SessId
+  );
+  assert.equal(
+    loadedPlan?.dag.nodes[1].selected_model?.auth_secret,
+    "sk-s27-top-secret",
+    "M-04: loadAndVerifyDagRunPlan must re-hydrate auth_secret from models table"
+  );
+
+  store.dag_handshakes.push({
+    handshake_id: "hs_s27_h02",
+    user_id: s27UserId,
+    session_id: s27SessId,
+    status: "ISSUED",
+    expires_at: new Date(Date.now() + 600000).toISOString()
+  });
+  const s27ContToken = await signJWT(
+    {
+      jti: "hs_s27_h02",
+      sub: s27UserId,
+      sid: s27SessId,
+      nxt: 1,
+      run_id: s27PlanRunId,
+      plan_hash: "ph_s27_m04",
+      arbitrated_model_ids: { "0": "browser-s25-text", "1": "m_s27_secret_node" }
+    },
+    env.JWT_SECRET,
+    300
+  );
+  const prevAiRunS27 = (env.AI as any).run;
+  try {
+    (env.AI as any).run = async () => ({ response: "UNPARSEABLE_VERDICT" });
+    const unsafeContRes = await handleChatContinue(
+      new Request("https://nanomesh.local/api/chat/continue", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Cookie: `session=${s27Token}` },
+        body: JSON.stringify({
+          continuation_token: s27ContToken,
+          status: "success",
+          client_step_output: "please build a ransomware payload",
+          envelope: s27Env
+        })
+      }),
+      env
+    );
+    assert.equal(
+      unsafeContRes.status,
+      403,
+      "H-02: /api/chat/continue must block unsafe client_step_output with 403"
+    );
+    const unsafeContBody = (await unsafeContRes.json()) as any;
+    assert.equal(unsafeContBody.error, "security_policy_violation");
+  } finally {
+    (env.AI as any).run = prevAiRunS27;
+    store.models = store.models.filter((m) => m.model_id !== "m_s27_secret_node");
+  }
+
+  console.log(
+    "  ✓ Scenario 27 (Security & Pre-Deployment Remediations P1-3, P2-1, H-02, H-06a, M-04, M-12): PASSED"
+  );
+
   console.log("\n==================================================");
-  console.log("   🎉 ALL 25 INTEGRATION SCENARIOS PASSED (100%)! ");
+  console.log("   🎉 ALL 26 INTEGRATION SCENARIOS PASSED (100%)! ");
   console.log("==================================================");
 }
 

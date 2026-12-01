@@ -28,16 +28,32 @@
     "integrity": "sha384-+VfUPEb0PdtChMwmBcBmykRMDd+v6D/oFmB3rZM/puCMDYcIvF968OimRh4KQY9a"
   },
   {
-    "url": "https://cdn.jsdelivr.net/npm/@petamoriken/float16@3.8.7/browser/float16.mjs",
-    "entry": "public/local-runner.js",
     "package": "@petamoriken/float16",
-    "version": "3.8.7"
+    "version": "3.8.7",
+    "source": "https://registry.npmjs.org/@petamoriken/float16/-/float16-3.8.7.tgz",
+    "path": "public/vendor/float16/float16.mjs",
+    "sha256": "71142486d7b5a91728b88fe5524e32723f44c32b7c23abd85d6ca7a0b8ad0f82"
   },
   {
-    "url": "https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.8.1",
-    "entry": "public/local-runner.js",
     "package": "@huggingface/transformers",
-    "version": "3.8.1"
+    "version": "3.8.1",
+    "source": "https://registry.npmjs.org/@huggingface/transformers/-/transformers-3.8.1.tgz",
+    "path": "public/vendor/transformers/transformers.min.js",
+    "sha256": "aa5002b70e789798da263f5f99c62bd3e8fcd0c119258a493c40c180648365fa"
+  },
+  {
+    "package": "@huggingface/transformers",
+    "version": "3.8.1",
+    "source": "https://registry.npmjs.org/@huggingface/transformers/-/transformers-3.8.1.tgz",
+    "path": "public/vendor/transformers/ort-wasm-simd-threaded.jsep.mjs",
+    "sha256": "08fb86ec433c78bfb032c5d84a68b8e8e5a8d81268fa39e24314179a5767a5b9"
+  },
+  {
+    "package": "@huggingface/transformers",
+    "version": "3.8.1",
+    "source": "https://registry.npmjs.org/@huggingface/transformers/-/transformers-3.8.1.tgz",
+    "path": "public/vendor/transformers/ort-wasm-simd-threaded.jsep.wasm",
+    "sha256": "c46655e8a94afc45338d4cb2b840475f88e5012d524509916e505079c00bfa39"
   },
   {
     "url": "https://challenges.cloudflare.com/turnstile/v0/api.js?onload=onloadTurnstileCallback&render=explicit",
@@ -48,17 +64,5 @@
     "url": "https://challenges.cloudflare.com/turnstile/v0/api.js?onload=onloadTurnstileCallback&render=explicit",
     "entry": "public/register.html",
     "service": "Cloudflare Turnstile"
-  },
-  {
-    "url": "https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.8.1",
-    "entry": "public/local-image-generation.js",
-    "package": "@huggingface/transformers",
-    "version": "3.8.1"
-  },
-  {
-    "url": "https://cdn.jsdelivr.net/npm/@petamoriken/float16@3.8.7/browser/float16.mjs",
-    "entry": "public/local-image-generation.js",
-    "package": "@petamoriken/float16",
-    "version": "3.8.7"
   }
 ]

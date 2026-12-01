@@ -82,16 +82,19 @@ function normalizeModalityTag(m: string | undefined): string {
 }
 
 function extractSearchTerms(text: string): string[] {
-  const lower = (text || "").toLowerCase();
+  const lower = (text || "").slice(0, 4096).toLowerCase();
   const terms = new Set<string>();
   const words = lower.match(/[a-z0-9_.-]{2,}|[\u4e00-\u9fa5]{2,}/g) || [];
   for (const w of words) {
     terms.add(w);
+    if (terms.size >= 256) break;
     if (/^[\u4e00-\u9fa5]{3,}$/.test(w)) {
       for (let i = 0; i <= w.length - 2; i++) {
         terms.add(w.slice(i, i + 2));
+        if (terms.size >= 256) break;
       }
     }
+    if (terms.size >= 256) break;
   }
   return Array.from(terms);
 }

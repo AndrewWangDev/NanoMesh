@@ -79,7 +79,7 @@ export async function handlePasskeyRegisterOptions(request: Request, env: Env): 
     authenticatorSelection: {
       residentKey: "preferred",
       requireResidentKey: false,
-      userVerification: "preferred"
+      userVerification: "required"
     },
     excludeCredentials
   };
@@ -163,8 +163,8 @@ export async function handlePasskeyRegisterVerify(request: Request, env: Env): P
     }
   }
 
-  // 4. Verify user present flag (bit 0)
-  if (!(parsedAttestation.flags & 0x01)) {
+  // 4. Verify User Present (bit 0) and User Verified (bit 2) flags
+  if (!(parsedAttestation.flags & 0x01) || !(parsedAttestation.flags & 0x04)) {
     return Response.json({ error: "error.passkeyUserNotPresent" }, { status: 400 });
   }
 
@@ -309,7 +309,7 @@ export async function handlePasskeyLoginOptions(request: Request, env: Env): Pro
     challenge,
     rpId,
     timeout: 60000,
-    userVerification: "preferred",
+    userVerification: "required",
     allowCredentials
   };
 
@@ -449,15 +449,18 @@ export async function handlePasskeyLoginVerify(request: Request, env: Env): Prom
     return Response.json({ error: "error.clonedAuthenticatorDetected" }, { status: 403 });
   }
 
-  await env.DB.prepare(
+  const counterUpdate = await env.DB.prepare(
     `
     UPDATE user_passkeys
     SET counter = ?, last_used_at = datetime('now')
-    WHERE credential_id = ?
+    WHERE credential_id = ? AND ((counter = 0 AND ? = 0) OR counter < ?)
   `
   )
-    .bind(newCounter, passkey.credential_id)
+    .bind(newCounter, passkey.credential_id, newCounter, newCounter)
     .run();
+  if (!counterUpdate.meta?.changes) {
+    return Response.json({ error: "error.clonedAuthenticatorDetected" }, { status: 403 });
+  }
 
   // 6. Issue JWT session token
   const token = await signJWT(

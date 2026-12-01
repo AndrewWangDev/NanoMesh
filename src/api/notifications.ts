@@ -101,7 +101,7 @@ export async function handleGetNotifications(req: Request, env: Env): Promise<Re
 
   const url = new URL(req.url);
   const filter = url.searchParams.get("filter") || "all";
-  const page = safeParseInt(url.searchParams.get("page"), 1, 1);
+  const page = safeParseInt(url.searchParams.get("page"), 1, 1, 10000);
   const limit = safeParseInt(url.searchParams.get("limit"), 20, 1, 50);
   const offset = (page - 1) * limit;
 
@@ -299,20 +299,59 @@ export async function handleAdminSendNotification(req: Request, env: Env): Promi
     return Response.json({ error: "Title and content (Chinese) are required" }, { status: 400 });
   }
 
+  const ALLOWED_CATEGORIES = new Set(["system", "model", "billing", "quota", "task"]);
+  const ALLOWED_PRIORITIES = new Set(["normal", "urgent"]);
+  const ALLOWED_ACTION_TYPES = new Set(["none", "route", "url"]);
+
+  const category = (body.category ?? "system") as "system" | "model" | "billing" | "quota" | "task";
+  if (!ALLOWED_CATEGORIES.has(category)) {
+    return Response.json({ error: "Invalid notification category" }, { status: 400 });
+  }
+  const priority = (body.priority ?? "normal") as "normal" | "urgent";
+  if (!ALLOWED_PRIORITIES.has(priority)) {
+    return Response.json({ error: "Invalid notification priority" }, { status: 400 });
+  }
+  const actionType = (body.actionType ?? "none") as "none" | "route" | "url";
+  if (!ALLOWED_ACTION_TYPES.has(actionType)) {
+    return Response.json({ error: "Invalid notification actionType" }, { status: 400 });
+  }
+
+  let actionPayload: string | undefined =
+    typeof body.actionPayload === "string" && body.actionPayload.trim()
+      ? body.actionPayload.trim().slice(0, 512)
+      : undefined;
+  if (actionType === "none") {
+    actionPayload = undefined;
+  } else if (actionType === "url") {
+    if (
+      !actionPayload ||
+      (!actionPayload.startsWith("https://") && !actionPayload.startsWith("/"))
+    ) {
+      return Response.json(
+        { error: "Notification URL actionPayload must start with https:// or /" },
+        { status: 400 }
+      );
+    }
+  } else if (actionType === "route") {
+    if (!actionPayload || /^\s*javascript:/i.test(actionPayload)) {
+      return Response.json({ error: "Invalid route actionPayload" }, { status: 400 });
+    }
+  }
+
   const titleEn = body.titleEn?.trim() || titleZh;
   const contentEn = body.contentEn?.trim() || contentZh;
 
   const id = await dispatchNotification(env, {
     userId: targetUserId,
-    category: body.category || "system",
+    category,
     eventType: target === "all" ? "admin_broadcast" : "admin_direct",
-    priority: body.priority || "normal",
+    priority,
     titleZh,
     titleEn,
     contentZh,
     contentEn,
-    actionType: body.actionType || "none",
-    actionPayload: body.actionPayload || undefined
+    actionType,
+    actionPayload
   });
 
   return Response.json({ success: true, notificationId: id });

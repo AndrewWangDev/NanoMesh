@@ -3,7 +3,7 @@ import { getSession } from "../auth/middleware";
 import { signJWT } from "../auth/jwt";
 import { getPersistentSalt } from "./billing";
 import { hashPasswordPBKDF2, verifyPassword } from "../lib/password";
-import { safeJsonBody } from "../lib/utils";
+import { parseMultipartWithLimit, safeJsonBody } from "../lib/utils";
 import { sweepPendingR2Cleanups } from "./session";
 
 export async function handleUpdateProfile(req: Request, env: Env) {
@@ -65,8 +65,26 @@ export async function handleUpdatePassword(req: Request, env: Env) {
     if (!oldPassword) {
       return Response.json({ error: "error.oldPasswordRequired" }, { status: 400 });
     }
+    // Rate-limit online oldPassword guesses per user (max 5 attempts / 15-min bucket)
+    const window15m = Math.floor(Date.now() / (15 * 60 * 1000));
+    const pwdTryKey = `pwd_change_try_${window15m}_${session.userId}`;
+    const existingTry = await env.DB.prepare("SELECT value FROM system_counters WHERE key = ?")
+      .bind(pwdTryKey)
+      .first<{ value: number }>();
+    if (existingTry && existingTry.value >= 5) {
+      return Response.json({ error: "error.rateLimited" }, { status: 429 });
+    }
+    const trySlot = await env.DB.prepare(
+      "INSERT INTO system_counters (key, value) VALUES (?, 1) ON CONFLICT(key) DO UPDATE SET value = value + 1 WHERE system_counters.value < 5"
+    )
+      .bind(pwdTryKey)
+      .run();
+    if (!trySlot.meta?.changes) {
+      return Response.json({ error: "error.rateLimited" }, { status: 429 });
+    }
     const { valid } = await verifyPassword(oldPassword, user.password_hash);
     if (!valid) return Response.json({ error: "error.incorrectOldPassword" }, { status: 400 });
+    await env.DB.prepare("DELETE FROM system_counters WHERE key = ?").bind(pwdTryKey).run();
   }
 
   const newHash = await hashPasswordPBKDF2(newPassword);
@@ -80,7 +98,10 @@ export async function handleUpdatePassword(req: Request, env: Env) {
     env.JWT_SECRET,
     30 * 24 * 3600
   );
-  const response = Response.json({ success: true, token: newToken });
+  const isBearerClient = Boolean(req.headers.get("Authorization")?.startsWith("Bearer "));
+  const response = Response.json(
+    isBearerClient ? { success: true, token: newToken } : { success: true }
+  );
   response.headers.set(
     "Set-Cookie",
     `session=${newToken}; HttpOnly; Path=/; Max-Age=${30 * 24 * 3600}; SameSite=Lax; Secure`
@@ -109,17 +130,14 @@ export async function handleUpdateAvatar(req: Request, env: Env, ctx?: Execution
     }
   }
 
-  // Check Content-Length BEFORE buffering multipart FormData into Worker memory (NM-AUD-02)
-  const rawContentLength = req.headers.get("Content-Length");
-  if (rawContentLength) {
-    const contentLen = Number(rawContentLength);
-    if (Number.isFinite(contentLen) && contentLen > 5 * 1024 * 1024 + 65536) {
-      return Response.json({ error: "error.fileTooLarge" }, { status: 413 });
-    }
+  // Enforce streaming byte ceiling BEFORE buffering multipart FormData into Worker memory (NM-AUD-02)
+  const parsedMultipart = await parseMultipartWithLimit(req, 5 * 1024 * 1024 + 65536);
+  if (!parsedMultipart.ok) {
+    return parsedMultipart.status === 413
+      ? Response.json({ error: "error.fileTooLarge" }, { status: 413 })
+      : Response.json({ error: "error.invalidRequest" }, { status: 400 });
   }
-
-  const formData = await req.formData().catch(() => null);
-  if (!formData) return Response.json({ error: "error.invalidRequest" }, { status: 400 });
+  const formData = parsedMultipart.formData;
 
   const file = formData.get("file") as File;
   if (!file || !file.size) return Response.json({ error: "error.noFile" }, { status: 400 });

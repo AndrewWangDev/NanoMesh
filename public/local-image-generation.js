@@ -9,12 +9,15 @@ export async function generateTextImage(endpoint, prompt, onDownload, onProgress
   if (!adapter) throw new Error('浏览器端文生图需要 WebGPU');
 
   if (typeof globalThis.Float16Array === 'undefined') {
-    const { Float16Array } = await import('https://cdn.jsdelivr.net/npm/@petamoriken/float16@3.8.7/browser/float16.mjs');
+    const { Float16Array } = await import('/vendor/float16/float16.mjs');
     globalThis.Float16Array = Float16Array;
   }
   const { AutoProcessor, BaseStreamer, MultiModalityCausalLM, env } =
-    await import('https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.8.1');
+    await import('/vendor/transformers/transformers.min.js');
   env.allowLocalModels = false;
+  if (env.backends?.onnx?.wasm) {
+    env.backends.onnx.wasm.wasmPaths = '/vendor/transformers/';
+  }
   const options = { revision: JANUS_REVISION, progress_callback: onDownload };
   const fp16 = adapter.features.has('shader-f16');
   const processor = await AutoProcessor.from_pretrained(endpoint, options);

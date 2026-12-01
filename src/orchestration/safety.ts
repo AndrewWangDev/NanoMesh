@@ -155,19 +155,21 @@ Respond JSON only: {"action": "BLOCKED" | "ALLOWED"}`;
     }
   } catch (err) {
     console.warn("JEV Safety audit failed, applying defensive policy:", err);
-    // Defense-in-depth: Fail-closed for offensive malware, intrusion, exploit, and credential-theft triggers on AI timeout (NM-AUD-10),
-    // while allowing gray defensive-leaning categories (like ddos_attack for WAF/Nginx configs) to degrade-pass per differential policy.
-    if (
-      triggerLabel === "ransomware_trojan" ||
-      triggerLabel === "exploit_malware" ||
-      triggerLabel === "intrusion_attack" ||
-      triggerLabel === "credential_theft"
-    ) {
-      return {
-        isBlocked: true,
-        reason: "SAFETY_AUDIT_TIMEOUT_HAZARD_BLOCK"
-      };
-    }
+  }
+
+  // Defense-in-depth: Fail-closed for offensive malware, intrusion, exploit, and credential-theft triggers
+  // whenever arbitration degrades (timeout, missing env.AI, or non-JSON/truncated fallback output),
+  // while allowing gray defensive-leaning categories (like ddos_attack for WAF/Nginx configs) to degrade-pass.
+  if (
+    triggerLabel === "ransomware_trojan" ||
+    triggerLabel === "exploit_malware" ||
+    triggerLabel === "intrusion_attack" ||
+    triggerLabel === "credential_theft"
+  ) {
+    return {
+      isBlocked: true,
+      reason: "SAFETY_AUDIT_TIMEOUT_HAZARD_BLOCK"
+    };
   }
 
   // Safe default: degraded pass for benign/educational-leaning gray patterns
@@ -196,4 +198,29 @@ export async function performGatewaySafetyAudit(
     isSafe: !auditResult.isBlocked,
     reason: auditResult.reason
   };
+}
+
+/**
+ * Audits potentially large client-submitted continuation/tweak strings in bounded
+ * overlapping slices so regex screening covers the full text while any 8B sidecar
+ * fallback stays within context limits.
+ */
+export async function performBoundedGatewaySafetyAudit(
+  env: Env,
+  rawText: string
+): Promise<{ isSafe: boolean; reason?: string }> {
+  if (!rawText || !rawText.trim()) return { isSafe: true };
+  const CHUNK_SIZE = 12000;
+  const OVERLAP = 256;
+  if (rawText.length <= CHUNK_SIZE) {
+    return performGatewaySafetyAudit(env, rawText);
+  }
+  const step = CHUNK_SIZE - OVERLAP;
+  for (let offset = 0; offset < rawText.length; offset += step) {
+    const slice = rawText.slice(offset, offset + CHUNK_SIZE);
+    const res = await performGatewaySafetyAudit(env, slice);
+    if (!res.isSafe) return res;
+    if (offset + CHUNK_SIZE >= rawText.length) break;
+  }
+  return { isSafe: true };
 }

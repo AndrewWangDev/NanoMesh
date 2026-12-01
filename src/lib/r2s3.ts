@@ -145,9 +145,16 @@ export async function getSinglePresignedPutUrl(
   contentLength?: number,
   expiresInSeconds: number = 300
 ): Promise<string> {
+  const segments = String(objectKey || "")
+    .split("/")
+    .filter(Boolean);
+  if (segments.length === 0 || segments.some((s) => s === "." || s === ".." || s.includes("\\"))) {
+    throw new Error("Invalid R2 object key: path traversal sequences prohibited");
+  }
+  const encodedKey = segments.map((s) => encodeURIComponent(s)).join("/");
   const aws = getClient(env);
   const endpoint = getEndpoint(env);
-  const url = new URL(`${endpoint}/${objectKey}`);
+  const url = new URL(`${endpoint}/${encodedKey}`);
   url.searchParams.set("X-Amz-Expires", String(expiresInSeconds));
 
   const headers: Record<string, string> = {

@@ -48,7 +48,7 @@ export async function handleGetLedger(req: Request, env: Env) {
 
   const url = new URL(req.url);
   const category = url.searchParams.get("category") || "all";
-  const page = safeParseInt(url.searchParams.get("page"), 1, 1);
+  const page = safeParseInt(url.searchParams.get("page"), 1, 1, 10000);
   const limit = safeParseInt(url.searchParams.get("limit"), 20, 1, 50);
   const offset = (page - 1) * limit;
 
@@ -119,7 +119,24 @@ export async function handleRedeem(
     return Response.json({ error: "error.redeem.empty" }, { status: 400 });
   }
 
-  // 1. Rate-limit check: 5 failed attempts in last 10 minutes
+  // 1. Atomic + historical rate-limit check: prevent concurrent TOCTOU bursts and 5 failed attempts / 10m
+  const window10m = Math.floor(Date.now() / (10 * 60 * 1000));
+  const redeemTryKey = `redeem_try_${window10m}_${session.userId}`;
+  const existingTries = await env.DB.prepare("SELECT value FROM system_counters WHERE key = ?")
+    .bind(redeemTryKey)
+    .first<{ value: number }>();
+  if (existingTries && existingTries.value >= 10) {
+    return Response.json({ error: "error.redeem.rateLimited" }, { status: 429 });
+  }
+  const trySlot = await env.DB.prepare(
+    "INSERT INTO system_counters (key, value) VALUES (?, 1) ON CONFLICT(key) DO UPDATE SET value = value + 1 WHERE system_counters.value < 10"
+  )
+    .bind(redeemTryKey)
+    .run();
+  if (!trySlot.meta?.changes) {
+    return Response.json({ error: "error.redeem.rateLimited" }, { status: 429 });
+  }
+
   const recentFails = await env.DB.prepare(
     "SELECT COUNT(*) as count FROM redeem_attempts WHERE user_id = ? AND created_at > datetime('now', '-10 minutes')"
   )
