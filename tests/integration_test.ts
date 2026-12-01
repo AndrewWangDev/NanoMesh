@@ -21,8 +21,10 @@ import {
   handleAdminCreateOrUpdateTemplate,
   handleAdminToggleTemplate,
   handleAdminDeleteTemplate,
-  handleAdminUpdateModel
+  handleAdminUpdateModel,
+  handleAdminDownload
 } from "../src/api/admin";
+import { handleAdminSendNotification } from "../src/api/notifications";
 import { runOrchestrationPipeline } from "../src/orchestration/orchestrator";
 import { executeDAGStream } from "../src/orchestration/dispatcher";
 import { handleChat, handleChatContinue, triggerLazyHandshakeSweep } from "../src/api/chat";
@@ -11749,8 +11751,90 @@ async function runIntegrationTests() {
     store.models = store.models.filter((m) => m.model_id !== "m_s27_secret_node");
   }
 
+  // R-01: Notification url action must reject protocol-relative // and /\ while allowing / and https://
+  for (const badUrl of ["//evil.example/phish", "/\\evil.example/phish"]) {
+    const badNotifRes = await handleAdminSendNotification(
+      new Request("https://nanomesh.local/api/admin/notifications", {
+        method: "POST",
+        headers: adminReqHeaders,
+        body: JSON.stringify({
+          target: "all",
+          titleZh: "Test",
+          contentZh: "Body",
+          actionType: "url",
+          actionPayload: badUrl
+        })
+      }),
+      env
+    );
+    assert.equal(
+      badNotifRes.status,
+      400,
+      `R-01: Notification url action must reject protocol-relative path '${badUrl}'`
+    );
+  }
+  const okNotifRes = await handleAdminSendNotification(
+    new Request("https://nanomesh.local/api/admin/notifications", {
+      method: "POST",
+      headers: adminReqHeaders,
+      body: JSON.stringify({
+        target: "all",
+        titleZh: "Test",
+        contentZh: "Body",
+        actionType: "url",
+        actionPayload: "/settings"
+      })
+    }),
+    env
+  );
+  assert.equal(okNotifRes.status, 200, "R-01: Same-origin path '/settings' must be allowed");
+
+  // R-03b: handleAdminDownload enforces models/ prefix, blocks traversal, and sets response-content-disposition=attachment
+  store.user_uploaded_models.push(
+    {
+      upload_id: "uum_r03b_bad_prefix",
+      user_id: s27UserId,
+      r2_object_key: "tmp/other/secret.onnx"
+    },
+    {
+      upload_id: "uum_r03b_bad_trav",
+      user_id: s27UserId,
+      r2_object_key: "models/../tmp/secret.onnx"
+    },
+    {
+      upload_id: "uum_r03b_good",
+      user_id: s27UserId,
+      r2_object_key: "models/u1/up1/demo.onnx"
+    }
+  );
+  for (const badId of ["uum_r03b_bad_prefix", "uum_r03b_bad_trav"]) {
+    const badDlRes = await handleAdminDownload(
+      new Request(`https://nanomesh.local/api/admin/models/${badId}/download`, {
+        headers: adminReqHeaders
+      }),
+      env
+    );
+    assert.equal(badDlRes.status, 400, `R-03b: Unsafe r2_object_key (${badId}) must return 400`);
+  }
+  const okDlRes = await handleAdminDownload(
+    new Request("https://nanomesh.local/api/admin/models/uum_r03b_good/download", {
+      headers: adminReqHeaders
+    }),
+    env
+  );
+  assert.equal(okDlRes.status, 200);
+  const okDlBody = (await okDlRes.json()) as any;
+  assert.ok(
+    typeof okDlBody.url === "string" &&
+      okDlBody.url.includes("response-content-disposition=attachment"),
+    "R-03b: Admin model download URL must include response-content-disposition=attachment"
+  );
+  store.user_uploaded_models = store.user_uploaded_models.filter(
+    (m) => !String(m.upload_id || "").startsWith("uum_r03b_")
+  );
+
   console.log(
-    "  ✓ Scenario 27 (Security & Pre-Deployment Remediations P1-3, P2-1, H-02, H-06a, M-04, M-12): PASSED"
+    "  ✓ Scenario 27 (Security & Pre-Deployment Remediations P1-3, P2-1, H-02, H-06a, M-04, M-12, R-01, R-03b): PASSED"
   );
 
   console.log("\n==================================================");

@@ -1726,6 +1726,23 @@ export async function handleAdminDownload(request: Request, env: Env): Promise<R
     .first<{ r2_object_key: string }>();
   if (!model) return new Response("Not found", { status: 404 });
 
+  const key = typeof model.r2_object_key === "string" ? model.r2_object_key : "";
+  const hasUnsafeControlChar = [...key].some((ch) => {
+    const code = ch.charCodeAt(0);
+    return code < 32 || code === 127;
+  });
+  if (
+    !key.startsWith("models/") ||
+    key.includes("..") ||
+    key.includes("\\") ||
+    key.includes("//") ||
+    key.includes("?") ||
+    key.includes("#") ||
+    hasUnsafeControlChar
+  ) {
+    return Response.json({ error: "Invalid model object key" }, { status: 400 });
+  }
+
   const aws = new AwsClient({
     accessKeyId: env.R2_ACCESS_KEY_ID,
     secretAccessKey: env.R2_SECRET_ACCESS_KEY,
@@ -1734,10 +1751,15 @@ export async function handleAdminDownload(request: Request, env: Env): Promise<R
   });
   const bucket = (env as any).R2_BUCKET_NAME || "nanomesh-assets";
   const accountId = getCloudflareAccountId(env);
+  const encodedKey = key
+    .split("/")
+    .map((seg) => encodeURIComponent(seg))
+    .join("/");
   const objectUrl = new URL(
-    `https://${accountId}.r2.cloudflarestorage.com/${bucket}/${model.r2_object_key}`
+    `https://${accountId}.r2.cloudflarestorage.com/${bucket}/${encodedKey}`
   );
   objectUrl.searchParams.set("X-Amz-Expires", "3600");
+  objectUrl.searchParams.set("response-content-disposition", "attachment");
   const req = await aws.sign(objectUrl, {
     method: "GET",
     aws: { signQuery: true }

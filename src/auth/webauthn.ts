@@ -100,7 +100,7 @@ export async function verifyChallenge(
   const cookieHeader = request.headers.get("Cookie");
   if (!cookieHeader) return false;
 
-  const match = cookieHeader.match(/passkey_challenge=([^;]+)/);
+  const match = cookieHeader.match(/(?:^|;\s*)passkey_challenge=([^;]+)/);
   if (!match) return false;
 
   let cookieVal: string;

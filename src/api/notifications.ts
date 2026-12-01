@@ -325,7 +325,10 @@ export async function handleAdminSendNotification(req: Request, env: Env): Promi
   } else if (actionType === "url") {
     if (
       !actionPayload ||
-      (!actionPayload.startsWith("https://") && !actionPayload.startsWith("/"))
+      (!actionPayload.startsWith("https://") &&
+        (!actionPayload.startsWith("/") ||
+          actionPayload.startsWith("//") ||
+          actionPayload.startsWith("/\\")))
     ) {
       return Response.json(
         { error: "Notification URL actionPayload must start with https:// or /" },

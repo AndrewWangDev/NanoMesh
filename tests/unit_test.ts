@@ -43,7 +43,9 @@ import {
   verifyAssertionSignature,
   isOriginAllowed,
   getRpId,
-  base64UrlToBuffer
+  base64UrlToBuffer,
+  createChallenge,
+  verifyChallenge
 } from "../src/auth/webauthn";
 import type {
   DAGRole,
@@ -5087,6 +5089,26 @@ async function runUnitTests() {
     uvMissingOk,
     false,
     "H-08: verifyAssertionSignature must reject assertions without User Verified (0x04)"
+  );
+
+  // R-03a: verifyChallenge cookie regex must anchor on cookie name boundary
+  const chRes = await createChallenge("login", "unit-secret-r03a");
+  const chVal = chRes.cookieHeader.split(";")[0].split("=")[1];
+  const badSuffixCookieReq = new Request("https://nanomesh.local/api/passkey/login/verify", {
+    headers: { Cookie: `evil_passkey_challenge=${chVal}` }
+  });
+  assert.equal(
+    await verifyChallenge(badSuffixCookieReq, "login", chRes.challenge, "unit-secret-r03a"),
+    false,
+    "R-03a: verifyChallenge must ignore suffix-colliding cookie names"
+  );
+  const validWithNoiseReq = new Request("https://nanomesh.local/api/passkey/login/verify", {
+    headers: { Cookie: `evil_passkey_challenge=fake; passkey_challenge=${chVal}` }
+  });
+  assert.equal(
+    await verifyChallenge(validWithNoiseReq, "login", chRes.challenge, "unit-secret-r03a"),
+    true,
+    "R-03a: verifyChallenge must extract exact passkey_challenge cookie after another cookie"
   );
 
   console.log("  ✓ Suite 26 (Pre-Deployment & Security Remediations Regression): PASSED");

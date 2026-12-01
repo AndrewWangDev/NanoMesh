@@ -593,7 +593,11 @@ export default {
     }
 
     if (env.DB) {
-      const nowEpoch = Math.floor(Date.now() / 1000);
+      const nowMs = Date.now();
+      const nowEpoch = Math.floor(nowMs / 1000);
+      const cutoffHourStr = new Date(nowMs - 24 * 60 * 60 * 1000).toISOString().slice(0, 13);
+      const cutoffWindow15m = Math.floor((nowMs - 24 * 60 * 60 * 1000) / (15 * 60 * 1000));
+      const cutoffWindow10m = Math.floor((nowMs - 24 * 60 * 60 * 1000) / (10 * 60 * 1000));
       await Promise.all([
         retryPendingBillingSettlements(env).catch((err) =>
           console.error("[Cron] Billing retry failed:", err)
@@ -613,8 +617,39 @@ export default {
         )
           .run()
           .catch(() => {}),
-        env.DB.prepare("DELETE FROM system_counters WHERE key LIKE 'admin_revoked_%' AND value < ?")
-          .bind(nowEpoch)
+        env.DB.prepare(
+          "DELETE FROM system_counters WHERE (key LIKE 'admin_revoked_%' AND value < ?) OR (key LIKE 'oauth_used_%' AND value < ?) OR (key LIKE 'pk_used_%' AND value < ?)"
+        )
+          .bind(nowEpoch, nowEpoch - 3600, nowEpoch - 3600)
+          .run()
+          .catch(() => {}),
+        env.DB.prepare(
+          "DELETE FROM system_counters WHERE (key LIKE 'ip_code_rate_20%' AND key < ?) OR (key LIKE 'ip_pwd_rate_20%' AND key < ?) OR (key LIKE 'email_pwd_rate_20%' AND key < ?)"
+        )
+          .bind(
+            `ip_code_rate_${cutoffHourStr}`,
+            `ip_pwd_rate_${cutoffHourStr}`,
+            `email_pwd_rate_${cutoffHourStr}`
+          )
+          .run()
+          .catch(() => {}),
+        env.DB.prepare(
+          `DELETE FROM system_counters
+           WHERE (key LIKE 'login_ip_fail_%' AND CAST(substr(key, 15) AS INTEGER) > 0 AND CAST(substr(key, 15) AS INTEGER) < ?)
+              OR (key LIKE 'login_email_fail_%' AND CAST(substr(key, 18) AS INTEGER) > 0 AND CAST(substr(key, 18) AS INTEGER) < ?)
+              OR (key LIKE 'admin_ip_try_%' AND CAST(substr(key, 14) AS INTEGER) > 0 AND CAST(substr(key, 14) AS INTEGER) < ?)
+              OR (key LIKE 'admin_global_try_%' AND CAST(substr(key, 18) AS INTEGER) > 0 AND CAST(substr(key, 18) AS INTEGER) < ?)
+              OR (key LIKE 'pwd_change_try_%' AND CAST(substr(key, 16) AS INTEGER) > 0 AND CAST(substr(key, 16) AS INTEGER) < ?)
+              OR (key LIKE 'redeem_try_%' AND CAST(substr(key, 12) AS INTEGER) > 0 AND CAST(substr(key, 12) AS INTEGER) < ?)`
+        )
+          .bind(
+            cutoffWindow15m,
+            cutoffWindow15m,
+            cutoffWindow15m,
+            cutoffWindow15m,
+            cutoffWindow15m,
+            cutoffWindow10m
+          )
           .run()
           .catch(() => {})
       ]);

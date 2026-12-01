@@ -1500,6 +1500,52 @@ async function runRealSqliteClosureSuite() {
     assert.ok(await env.R2.get(key), `Cron must retain ${key}`);
   }
   assert.equal(await env.R2.get(cronOrphan), null);
+
+  // R-02: Verify Cron cleans expired system_counters rate/replay keys without deleting active ones
+  const r02NowMs = Date.now();
+  const r02NowEpoch = Math.floor(r02NowMs / 1000);
+  const r02Cur15m = Math.floor(r02NowMs / (15 * 60 * 1000));
+  const r02Old15m = r02Cur15m - 120;
+  const r02Cur10m = Math.floor(r02NowMs / (10 * 60 * 1000));
+  const r02Old10m = r02Cur10m - 160;
+  const r02OldHour = new Date(r02NowMs - 48 * 3600 * 1000).toISOString().slice(0, 13);
+  const r02CurHour = new Date(r02NowMs).toISOString().slice(0, 13);
+  const r02Counters: Array<[string, number, boolean]> = [
+    ["oauth_used_r02_old", r02NowEpoch - 7200, true],
+    ["oauth_used_r02_fresh", r02NowEpoch - 60, false],
+    ["pk_used_r02_old", r02NowEpoch - 7200, true],
+    ["pk_used_r02_fresh", r02NowEpoch - 60, false],
+    [`login_ip_fail_${r02Old15m}_1.2.3.4`, 5, true],
+    [`login_ip_fail_${r02Cur15m}_1.2.3.4`, 5, false],
+    [`login_email_fail_${r02Old15m}_abc`, 4, true],
+    [`login_email_fail_${r02Cur15m}_abc`, 4, false],
+    [`admin_ip_try_${r02Old15m}_1.2.3.4`, 3, true],
+    [`admin_ip_try_${r02Cur15m}_1.2.3.4`, 3, false],
+    [`admin_global_try_${r02Old15m}`, 8, true],
+    [`admin_global_try_${r02Cur15m}`, 8, false],
+    [`pwd_change_try_${r02Old15m}_u1`, 2, true],
+    [`pwd_change_try_${r02Cur15m}_u1`, 2, false],
+    [`redeem_try_${r02Old10m}_u1`, 6, true],
+    [`redeem_try_${r02Cur10m}_u1`, 6, false],
+    [`ip_code_rate_${r02OldHour}_1.2.3.4`, 3, true],
+    [`ip_code_rate_${r02CurHour}_1.2.3.4`, 3, false],
+    [`ip_pwd_rate_${r02OldHour}_1.2.3.4`, 3, true],
+    [`ip_pwd_rate_${r02CurHour}_1.2.3.4`, 3, false],
+    [`email_pwd_rate_${r02OldHour}:00_a@b.com`, 3, true],
+    [`email_pwd_rate_${r02CurHour}:00_a@b.com`, 3, false]
+  ];
+  for (const [k, v] of r02Counters) {
+    await env.DB.prepare("INSERT OR REPLACE INTO system_counters (key, value) VALUES (?, ?)")
+      .bind(k, v)
+      .run();
+  }
+  await worker.scheduled({} as ScheduledEvent, cronEnv, {} as ExecutionContext);
+  for (const [k, , shouldDelete] of r02Counters) {
+    const row = await env.DB.prepare("SELECT value FROM system_counters WHERE key = ?")
+      .bind(k)
+      .first<{ value: number }>();
+    assert.equal(Boolean(row), !shouldDelete, `R-02 cron cleanup mismatch for ${k}`);
+  }
   const recalledAfterCleanup = [{ ...docRecallList[0], in_memory_text: undefined }];
   await hydrateDocumentTextBodies(env, userA, largeDocSess, recalledAfterCleanup);
   assert.equal(recalledAfterCleanup[0].in_memory_text, largeDocText);
