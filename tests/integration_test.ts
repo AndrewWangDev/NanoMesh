@@ -3,9 +3,9 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import worker from "../src/index";
 import { signJWT, verifyJWT } from "../src/auth/jwt";
-import { handleGetAsset } from "../src/api/presign";
+import { handleGetAsset, handleChatUpload } from "../src/api/presign";
 import { handleDeleteAccount, handleUpdatePassword } from "../src/api/user";
-import { handleUnbindOAuth, handleSendCode } from "../src/api/auth";
+import { handleUnbindOAuth, handleSendCode, handleRegister } from "../src/api/auth";
 import { getPersistentSalt } from "../src/api/billing";
 import { handleSaveHistory } from "../src/api/history";
 import {
@@ -21,17 +21,19 @@ import {
   handleAdminCreateOrUpdateTemplate,
   handleAdminToggleTemplate,
   handleAdminDeleteTemplate,
+  handleAdminUploadLightNode,
   handleAdminUpdateModel,
   handleAdminDownload
 } from "../src/api/admin";
 import { handleAdminSendNotification } from "../src/api/notifications";
 import { runOrchestrationPipeline } from "../src/orchestration/orchestrator";
-import { executeDAGStream } from "../src/orchestration/dispatcher";
+import { executeDAGStream, calculateExpectedNodeCost } from "../src/orchestration/dispatcher";
 import { handleChat, handleChatContinue, triggerLazyHandshakeSweep } from "../src/api/chat";
 import {
   registerAndFreezeDagRunPlan,
   registerPresignedAssetTicket,
-  loadAndVerifyDagRunPlan
+  loadAndVerifyDagRunPlan,
+  handleCommitSessionTurn
 } from "../src/api/session";
 import type { Env } from "../src/types";
 import type { UnifiedProtocolEnvelope } from "../src/orchestration/types";
@@ -67,6 +69,7 @@ interface TableStore {
   asset_perceptual_cache?: any[];
   dag_execution_cache?: any[];
   phase_reservations?: any[];
+  pending_billing_settlements?: any[];
   run_billing_settlements?: any[];
   pending_r2_deletions?: any[];
   pending_r2_prefix_purges?: any[];
@@ -224,7 +227,11 @@ function createMockD1(store: TableStore) {
 
           // 1. SELECT COUNT FROM admin_login_attempts
           if (cleanSql.includes("FROM admin_login_attempts")) {
-            return { results: [{ count: store.admin_login_attempts.length }] as any };
+            let rows = store.admin_login_attempts || [];
+            if (cleanSql.includes("WHERE ip = ?")) {
+              rows = rows.filter((a) => a.ip === boundArgs[0]);
+            }
+            return { results: [{ count: rows.length }] as any };
           }
 
           // 2. SELECT * FROM models
@@ -300,8 +307,19 @@ function createMockD1(store: TableStore) {
           // 6. SELECT credit_ledger
           if (cleanSql.includes("FROM credit_ledger")) {
             let res = [...store.credit_ledger];
-            if (cleanSql.includes("WHERE user_id = ?")) {
-              res = res.filter((l) => l.user_id === boundArgs[0]);
+            let argIdx = 0;
+            if (cleanSql.includes("user_id = ?")) {
+              const uid = boundArgs[argIdx++];
+              res = res.filter((l) => l.user_id === uid);
+            }
+            if (cleanSql.includes("category = 'referral_reward'")) {
+              res = res.filter((l) => l.category === "referral_reward");
+            }
+            if (cleanSql.includes("title = 'Referral Reward'")) {
+              res = res.filter((l) => l.title === "Referral Reward");
+            }
+            if (cleanSql.includes("COUNT(*) AS cnt")) {
+              return { results: [{ cnt: res.length }] as any };
             }
             return { results: res as any };
           }
@@ -908,17 +926,44 @@ function createMockD1(store: TableStore) {
             return { meta: checkAndInsertRow("user_oauth_bindings", newRow, cleanSql, store) };
           }
 
-          // UPDATE users (anonymization)
+          // UPDATE users (anonymization with atomic frozen/settlement/reservation guards)
           if (cleanSql.startsWith("UPDATE users") && cleanSql.includes("SET email = 'deleted_'")) {
             const userId = boundArgs[0];
             const u = store.users.find((usr) => usr.user_id === userId);
-            if (u) {
-              u.email = "deleted_" + userId;
-              u.username = "del_" + userId.slice(0, 12);
-              u.credits = 0;
-              u.referral_code = null;
-              u.token_version = (u.token_version || 1) + 1;
+            if (!u) return { meta: { changes: 0 } };
+            if (
+              cleanSql.includes("email NOT LIKE 'deleted_%'") &&
+              String(u.email || "").startsWith("deleted_")
+            ) {
+              return { meta: { changes: 0 } };
             }
+            if (
+              cleanSql.includes("COALESCE(frozen_credits, 0) <= 0") &&
+              Number(u.frozen_credits || 0) > 0
+            ) {
+              return { meta: { changes: 0 } };
+            }
+            if (
+              cleanSql.includes("NOT EXISTS (SELECT 1 FROM pending_billing_settlements") &&
+              (store.pending_billing_settlements || []).some((p) => p.user_id === userId)
+            ) {
+              return { meta: { changes: 0 } };
+            }
+            if (
+              cleanSql.includes("NOT EXISTS (SELECT 1 FROM phase_reservations") &&
+              (store.phase_reservations || []).some((r) => r.user_id === userId)
+            ) {
+              return { meta: { changes: 0 } };
+            }
+            u.email = "deleted_" + userId;
+            u.oauth_id = null;
+            u.oauth_provider = null;
+            u.username = "del_" + userId.slice(0, 12);
+            u.password_hash = null;
+            u.avatar_url = null;
+            u.referral_code = null;
+            u.credits = 0;
+            u.token_version = (u.token_version || 1) + 1;
             return { meta: { changes: 1 } };
           }
 
@@ -1406,7 +1451,8 @@ function createMockD1(store: TableStore) {
               if (row) {
                 return { meta: { changes: 0 } };
               }
-              store.system_counters.push({ key, value: 1 });
+              const initVal = cleanSql.includes("VALUES (?, ?)") ? Number(boundArgs[1] ?? 1) : 1;
+              store.system_counters.push({ key, value: initVal });
               return { meta: { changes: 1 } };
             }
             const limitMatch = cleanSql.match(/WHERE system_counters\.value < (\d+|\?)/);
@@ -1421,19 +1467,57 @@ function createMockD1(store: TableStore) {
               }
               row.value = (row.value || 0) + 1;
             } else {
+              if (maxCap !== null && maxCap <= 0) {
+                return { meta: { changes: 0 } };
+              }
               store.system_counters.push({ key, value: 1 });
             }
             return { meta: { changes: 1 } };
           }
 
-          // INSERT INTO user_chat_sessions (composite (user_id, session_id))
+          // UPDATE user_chat_sessions (handleSaveHistory / handlePatchHistory)
+          if (cleanSql.startsWith("UPDATE user_chat_sessions")) {
+            const userId = boundArgs[boundArgs.length - 2];
+            const sessionId = boundArgs[boundArgs.length - 1];
+            const existing = store.user_chat_sessions.find(
+              (s) => s.user_id === userId && s.session_id === sessionId
+            );
+            if (!existing) {
+              return { meta: { changes: 0 } };
+            }
+            if (cleanSql.includes("SET pinned = ?, updated_at")) {
+              existing.pinned = boundArgs[0];
+            } else {
+              existing.trace_id = boundArgs[0];
+              existing.title = boundArgs[1];
+              existing.cost = boundArgs[2];
+              existing.duration = boundArgs[3];
+              existing.nodes_count = boundArgs[4];
+              existing.cached = boundArgs[5];
+              existing.pinned = boundArgs[6];
+              existing.rounds_json = boundArgs[7];
+            }
+            existing.updated_at = new Date().toISOString();
+            return { meta: { changes: 1 } };
+          }
+
+          // INSERT INTO user_chat_sessions (composite (user_id, session_id), supports capped SELECT < 200)
           if (cleanSql.startsWith("INSERT INTO user_chat_sessions")) {
             const sessionId = boundArgs[0];
             const userId = boundArgs[1];
+            if (cleanSql.includes("< 200")) {
+              const userCount = store.user_chat_sessions.filter((s) => s.user_id === userId).length;
+              if (userCount >= 200) {
+                return { meta: { changes: 0 } };
+              }
+            }
             const existing = store.user_chat_sessions.find(
               (s) => s.user_id === userId && s.session_id === sessionId
             );
             if (existing) {
+              if (cleanSql.includes("ON CONFLICT") && !cleanSql.includes("DO UPDATE")) {
+                return { meta: { changes: 0 } };
+              }
               existing.trace_id = boundArgs[2];
               existing.title = boundArgs[3];
               existing.cost = boundArgs[4];
@@ -11837,8 +11921,704 @@ async function runIntegrationTests() {
     "  ✓ Scenario 27 (Security & Pre-Deployment Remediations P1-3, P2-1, H-02, H-06a, M-04, M-12, R-01, R-03b): PASSED"
   );
 
+  // =========================================================================
+  // Scenario 28: Follow-up Security & State Closure Regressions (#1-#19, L-01..L-05)
+  // =========================================================================
+  console.log("\n[Scenario 28] Running follow-up security & state closure regressions...");
+  const s28UserId = "u_s28_security_user";
+  store.users.push({
+    user_id: s28UserId,
+    email: "s28@gmail.com",
+    username: "s28user",
+    credits: 500,
+    frozen_credits: 0,
+    token_version: 1
+  });
+  const s28Token = await signJWT(
+    { userId: s28UserId, tokenVersion: 1, typ: "session" },
+    env.JWT_SECRET,
+    300
+  );
+
+  // #1: score_details.model.auth_secret must be stripped before persistence and rehydrated on load
+  const s28PlanRunId = "run_s28_score_secret";
+  store.models.push({
+    model_id: "m_s27_secret_node",
+    display_name: "Secret Heavy Node",
+    provider: "Test",
+    endpoint: "https://api.example.com/v1/chat/completions",
+    modalities: JSON.stringify(["text"]),
+    in_modalities: JSON.stringify(["text"]),
+    out_modalities: JSON.stringify(["text"]),
+    tags: "[]",
+    context_window: 8192,
+    max_concurrency: 10,
+    active_connections: 0,
+    precision: 0.9,
+    user_rating: 5,
+    usage_count: 1,
+    cost_per_1k_tokens: 1,
+    status: "active",
+    auth_mode: "bearer_static",
+    auth_secret: "sk-s27-top-secret",
+    api_format: "openai_compat",
+    inference_target: "heavy"
+  });
+  const s28ScoreDag = structuredClone(s27Dag);
+  s28ScoreDag.nodes[0].score_details = {
+    total: 1,
+    model: structuredClone(s28ScoreDag.nodes[1].selected_model)
+  };
+  await registerAndFreezeDagRunPlan(env, {
+    runId: s28PlanRunId,
+    userId: s27UserId,
+    sessionId: s27SessId,
+    clientOpId: "op_s28_1",
+    requestDigest: "dig_s28_1",
+    planHash: "ph_s28_1",
+    dag: s28ScoreDag,
+    originalEnvelope: s27Env,
+    resolvedEnvelope: s27Env,
+    isReRun: false,
+    expectedParentCommitId: null,
+    expectedBaseRevision: 1
+  });
+  const s28StoredPlan = (store.dag_run_plans || []).find((p: any) => p.run_id === s28PlanRunId);
+  assert.ok(
+    s28StoredPlan && !String(s28StoredPlan.dag_json).includes("sk-s27-top-secret"),
+    "#1: score_details.model.auth_secret must not be stored in dag_run_plans.dag_json"
+  );
+  const s28LoadedPlan = await loadAndVerifyDagRunPlan(
+    env,
+    s27UserId,
+    s28PlanRunId,
+    "ph_s28_1",
+    s27SessId
+  );
+  assert.equal(
+    s28LoadedPlan?.dag.nodes[0].score_details?.model?.auth_secret,
+    "sk-s27-top-secret",
+    "#1: loadAndVerifyDagRunPlan must rehydrate score_details.model.auth_secret"
+  );
+  store.models = store.models.filter((m) => m.model_id !== "m_s27_secret_node");
+
+  // #2: handleSaveHistory enforces strict runId character whitelist
+  const badHistRunRes = await handleSaveHistory(
+    new Request("https://nanomesh.local/api/history", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Cookie: `session=${s27Token}`,
+        "X-History-Account": s27UserId
+      },
+      body: JSON.stringify({
+        sessionId: "sess_s28_hist",
+        title: "Hist XSS Guard",
+        rounds: [{ runId: 'x" onfocus="alert(1)', userText: "hi" }]
+      })
+    }),
+    env
+  );
+  assert.equal(
+    badHistRunRes.status,
+    400,
+    "#2: Invalid runId characters in history must return 400"
+  );
+  const okHistRunRes = await handleSaveHistory(
+    new Request("https://nanomesh.local/api/history", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Cookie: `session=${s27Token}`,
+        "X-History-Account": s27UserId
+      },
+      body: JSON.stringify({
+        sessionId: "sess_s28_hist",
+        title: "Valid Hist",
+        rounds: [{ runId: "run-valid_01:rev2", userText: "hi" }]
+      })
+    }),
+    env
+  );
+  assert.equal(okHistRunRes.status, 200, "#2: Legitimate runId formats must still save cleanly");
+
+  // #3: 3-IP failed admin login flood (30 attempts) must not lock out a clean 4th IP
+  const prevAdminCounters = [...store.system_counters];
+  const prevAdminAttempts = [...store.admin_login_attempts];
+  try {
+    for (const floodIp of ["198.51.100.1", "198.51.100.2", "198.51.100.3"]) {
+      for (let i = 0; i < 10; i++) {
+        await handleAdminLogin(
+          new Request("https://nanomesh.local/api/admin/login", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "CF-Connecting-IP": floodIp },
+            body: JSON.stringify({ password: "wrong-admin-password" })
+          }),
+          env
+        );
+      }
+    }
+    const cleanAdminRes = await handleAdminLogin(
+      new Request("https://nanomesh.local/api/admin/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.4" },
+        body: JSON.stringify({ password: env.ADMIN_PASSWORD })
+      }),
+      env
+    );
+    assert.equal(
+      cleanAdminRes.status,
+      200,
+      "#3: Unauthenticated 3-IP flood must not DoS valid admin IP"
+    );
+  } finally {
+    store.system_counters = prevAdminCounters;
+    store.admin_login_attempts = prevAdminAttempts;
+  }
+
+  // #5, #6, #19a, #19b, #19c, L-05: /api/chat & /api/chat/continue & /api/session validation
+  const tooManyPrompts: Record<string, string> = {};
+  for (let i = 0; i < 17; i++) tooManyPrompts[`r_${i}`] = "prompt";
+  const chatPromptFloodRes = await handleChat(
+    new Request("https://nanomesh.local/api/chat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: `session=${s28Token}` },
+      body: JSON.stringify({
+        clientOpId: "op_s28_prompt_cap",
+        customRolePrompts: tooManyPrompts,
+        envelope: {
+          envelope_id: "e_s28_cap",
+          session_id: "sess_s28_cap",
+          round_index: 1,
+          instruction_payload: "hello"
+        }
+      })
+    }),
+    env
+  );
+  assert.equal(chatPromptFloodRes.status, 400, "#6: >16 customRolePrompts keys must return 400");
+
+  const badManifestRes = await handleChat(
+    new Request("https://nanomesh.local/api/chat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: `session=${s28Token}` },
+      body: JSON.stringify({
+        clientOpId: "op_s28_manifest",
+        envelope: {
+          envelope_id: "e_s28_m",
+          session_id: "sess_s28_m",
+          round_index: 1,
+          instruction_payload: "hello",
+          assets_manifest: ["not-an-object"]
+        }
+      })
+    }),
+    env
+  );
+  assert.equal(
+    badManifestRes.status,
+    400,
+    "#19a: Non-object assets_manifest entries must return 400"
+  );
+
+  // #5 & #19c: Forged perceptualCache/frozenResolvedPlan ignored, and omitted metadata initialized safely
+  const s28SpoofRes = await handleChat(
+    new Request("https://nanomesh.local/api/chat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: `session=${s28Token}` },
+      body: JSON.stringify({
+        clientOpId: "op_s28_spoof_plan",
+        perceptualCache: {
+          "forged-asset": { digest: "forged-digest", cached_text: "FORGED_CACHE_HIT" }
+        },
+        frozenResolvedPlan: {
+          template: {
+            template_id: "forged-tpl",
+            name_zh: "Forged",
+            name_en: "Forged",
+            topology_pattern: "linear",
+            description: "",
+            steps_json: "[]"
+          },
+          nodes: [],
+          is_security_violation: false,
+          is_unreachable: false,
+          is_clarification_required: false,
+          reasoning_trace: {}
+        },
+        envelope: {
+          envelope_id: "e_s28_spoof",
+          session_id: "sess_s28_spoof",
+          round_index: 1,
+          instruction_payload: "Summarize a short greeting"
+        }
+      })
+    }),
+    env
+  );
+  assert.equal(s28SpoofRes.status, 200, "#19c: Missing envelope.metadata must not crash /api/chat");
+  const s28SpoofSse = await s28SpoofRes.text();
+  assert.ok(
+    !s28SpoofSse.includes("FORGED_CACHE_HIT"),
+    "#5: Client-supplied perceptualCache must never be trusted"
+  );
+  assert.ok(
+    !s28SpoofSse.includes("forged-tpl"),
+    "#5: Client-supplied frozenResolvedPlan must never be trusted"
+  );
+
+  const bigSessionCommitRes = await handleCommitSessionTurn(
+    new Request("https://nanomesh.local/api/session/sess_s28_cap/commit", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: `session=${s28Token}` },
+      body: JSON.stringify({ run_id: "r1", padding: "x".repeat(1050 * 1024) })
+    }),
+    env,
+    "sess_s28_cap"
+  );
+  assert.equal(
+    bigSessionCommitRes.status,
+    413,
+    "#19b: Session commit route must reject >1MB JSON with 413"
+  );
+
+  for (const badContBody of [
+    { continuation_token: "t", status: "hacked", envelope: {} },
+    { continuation_token: "t", status: "success", client_step_output: { evil: true }, envelope: {} }
+  ]) {
+    const badContRes = await handleChatContinue(
+      new Request("https://nanomesh.local/api/chat/continue", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Cookie: `session=${s27Token}` },
+        body: JSON.stringify(badContBody)
+      }),
+      env
+    );
+    assert.equal(
+      badContRes.status,
+      400,
+      "L-05: /api/chat/continue must validate status and string outputs"
+    );
+  }
+
+  // #8: Non-stream tail node disconnect AFTER emitting text_chunk must charge actual node cost, not 1-credit fallback
+  const s28ExpensiveModel: any = {
+    model_id: "m_s28_nonstream_expensive",
+    display_name: "Expensive Tail",
+    provider: "Test",
+    endpoint: "https://api.example.com/v1/chat/completions",
+    modalities: ["text"],
+    in_modalities: ["text"],
+    out_modalities: ["text"],
+    tags: [],
+    context_window: 8192,
+    max_concurrency: 10,
+    active_connections: 0,
+    precision: 0.9,
+    user_rating: 5,
+    usage_count: 1,
+    cost_per_1k_tokens: 1,
+    cost_per_invocation: 5,
+    status: "active",
+    is_generalist: 0,
+    prior_score: 0,
+    scenario_anchors: [],
+    inference_target: "heavy",
+    api_format: "openai_compat",
+    auth_mode: "none"
+  };
+  const s28ExpectedCost = calculateExpectedNodeCost(s28ExpensiveModel);
+  assert.ok(s28ExpectedCost >= 6);
+  const s28NonStreamDag: any = {
+    template: s27Dag.template,
+    nodes: [
+      {
+        role: {
+          role_id: "r0",
+          name_zh: "R0",
+          name_en: "R0",
+          in_modalities: ["text"],
+          out_modalities: ["text"],
+          in_degree: 0,
+          out_degree: 0,
+          requisition_tags: []
+        },
+        selected_model: s28ExpensiveModel,
+        standby_models: [],
+        score_details: {
+          model: s28ExpensiveModel,
+          score: 1,
+          sim: 1,
+          concurrency_penalty: 0,
+          specialist_score: 1
+        },
+        downgraded: false,
+        claimed_assets: []
+      }
+    ],
+    is_security_violation: false,
+    is_unreachable: false,
+    is_clarification_required: false,
+    reasoning_trace: {}
+  };
+  let s28SettledAmount = -1;
+  const origFetchS28 = globalThis.fetch;
+  const origDbPrepareS28 = env.DB.prepare.bind(env.DB);
+  try {
+    globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+      const u =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : (input as any).url;
+      if (u.includes("api.example.com/v1/chat/completions")) {
+        return new Response(
+          JSON.stringify({
+            choices: [{ message: { content: "Valuable complete non-stream answer" } }]
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      if (u.includes("turnstile")) {
+        return new Response(JSON.stringify({ success: true }), { status: 200 });
+      }
+      return origFetchS28(input, init);
+    };
+    // Slow down dag_execution_cache write slightly so client can cancel right after receiving text_chunk
+    env.DB.prepare = ((sql: string) => {
+      const prepared = origDbPrepareS28(sql);
+      if (sql.includes("INTO dag_execution_cache")) {
+        const delayRun = (target: any) => {
+          const origRun = target.run.bind(target);
+          target.run = async (...args: any[]) => {
+            await new Promise((r) => setTimeout(r, 40));
+            return (origRun as any)(...args);
+          };
+        };
+        delayRun(prepared);
+        const origBind = prepared.bind.bind(prepared);
+        prepared.bind = (...bArgs: any[]) => {
+          const bound = origBind(...bArgs);
+          delayRun(bound);
+          return bound;
+        };
+      }
+      return prepared;
+    }) as any;
+
+    const nonStreamSse = await executeDAGStream(
+      env,
+      s28NonStreamDag,
+      {
+        envelope_id: "e_s28_ns",
+        session_id: "sess_s28_ns",
+        user_id: s28UserId,
+        round_index: 1,
+        instruction_payload: "hi",
+        assets_manifest: [],
+        constraint_context: { target_language: "zh", output_style: "concise" },
+        metadata: { client_timestamp: Date.now(), char_count_total: 2, estimated_input_tokens: 10 }
+      } as any,
+      {
+        userId: s28UserId,
+        sessionId: "sess_s28_ns",
+        runId: "run_s28_ns",
+        preDeductedCredits: s28ExpectedCost,
+        hasPreDeducted: true,
+        clientCapabilities: { webgpu_handover_v3: false },
+        onSettlePhaseBilling: async ({ actualCost }) => {
+          s28SettledAmount = actualCost;
+          return "settled";
+        }
+      }
+    );
+
+    const nsReader = nonStreamSse.getReader();
+    const nsDec = new TextDecoder();
+    let sawNonStreamChunk = false;
+    while (true) {
+      const { value, done } = await nsReader.read();
+      if (done) break;
+      const chunkText = nsDec.decode(value, { stream: true });
+      if (chunkText.includes("Valuable complete non-stream answer")) {
+        sawNonStreamChunk = true;
+        await nsReader.cancel();
+        break;
+      }
+    }
+    assert.equal(sawNonStreamChunk, true, "#8: Must observe text_chunk before cancelling stream");
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(
+      s28SettledAmount,
+      s28ExpectedCost,
+      "#8: Disconnect after non-stream text_chunk emission must charge full node cost"
+    );
+  } finally {
+    globalThis.fetch = origFetchS28;
+    env.DB.prepare = origDbPrepareS28;
+  }
+
+  // #13: Notification url control-char/userinfo/backslash and route JSON validation
+  for (const [aType, badPayload] of [
+    ["url", "/\tevil.com"],
+    ["url", "https://user:pass@evil.com/path"],
+    ["route", "settings"],
+    ["route", JSON.stringify({ modal: "evil" })]
+  ] as const) {
+    const res = await handleAdminSendNotification(
+      new Request("https://nanomesh.local/api/admin/notifications", {
+        method: "POST",
+        headers: adminReqHeaders,
+        body: JSON.stringify({
+          target: "all",
+          titleZh: "T",
+          contentZh: "B",
+          actionType: aType,
+          actionPayload: badPayload
+        })
+      }),
+      env
+    );
+    assert.equal(res.status, 400, `#13: Must reject invalid ${aType} payload: ${badPayload}`);
+  }
+  const okRouteNotif = await handleAdminSendNotification(
+    new Request("https://nanomesh.local/api/admin/notifications", {
+      method: "POST",
+      headers: adminReqHeaders,
+      body: JSON.stringify({
+        target: "all",
+        titleZh: "T",
+        contentZh: "B",
+        actionType: "route",
+        actionPayload: JSON.stringify({ modal: "recharge" })
+      })
+    }),
+    env
+  );
+  assert.equal(okRouteNotif.status, 200, "#13: Valid route JSON must succeed");
+
+  // #14: Invited user keeps 'Referral Bonus' (+50 -> 150) while referrer's 20-cap stops 21st bonus
+  const s28ReferrerId = "s28_referrer_user";
+  store.users.push({
+    user_id: s28ReferrerId,
+    email: "s28ref@gmail.com",
+    username: "s28ref",
+    credits: 100,
+    referral_code: "NM-S28CAP"
+  });
+  for (let i = 0; i < 20; i++) {
+    store.credit_ledger.push({
+      ledger_id: `l_s28_ref_${i}`,
+      user_id: s28ReferrerId,
+      category: "referral_reward",
+      amount: 50,
+      balance: 100 + (i + 1) * 50,
+      title: "Referral Reward",
+      detail: `invite_${i}`,
+      related_id: `u_s28_${i}`
+    });
+  }
+  store.verification_codes.push({
+    id: "vc_s28_ref21",
+    email: "s28_invitee21@gmail.com",
+    code: "654321",
+    expires_at: new Date(Date.now() + 600000).toISOString()
+  });
+  globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+    const u =
+      typeof input === "string"
+        ? input
+        : input instanceof URL
+          ? input.toString()
+          : (input as any).url;
+    if (u.includes("turnstile"))
+      return new Response(JSON.stringify({ success: true }), { status: 200 });
+    return origFetchS28(input, init);
+  };
+  try {
+    const reg21Res = await handleRegister(
+      new Request("https://nanomesh.local/api/auth/register", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          username: "s28invitee21",
+          email: "s28_invitee21@gmail.com",
+          password: "Password123!",
+          code: "654321",
+          referral_code: "NM-S28CAP",
+          turnstile_token: "ok"
+        })
+      }),
+      env
+    );
+    assert.equal(reg21Res.status, 200);
+    const reg21Body = (await reg21Res.json()) as any;
+    assert.equal(
+      reg21Body.credits,
+      100,
+      "#14: Invitee beyond referrer 20-reward cap must receive base 100"
+    );
+  } finally {
+    globalThis.fetch = origFetchS28;
+  }
+
+  // #16b: Non-File and 0-byte uploads rejected BEFORE consuming daily upload quota
+  const quotaBefore = [...store.system_counters];
+  const textFieldFd = new FormData();
+  textFieldFd.append("file", "just-a-string");
+  textFieldFd.append("modality", "image");
+  assert.equal(
+    (
+      await handleChatUpload(
+        new Request("https://nanomesh.local/api/chat/upload", {
+          method: "POST",
+          headers: { Cookie: `session=${s27Token}` },
+          body: textFieldFd
+        }),
+        env
+      )
+    ).status,
+    400,
+    "#16b: String 'file' multipart field must return 400"
+  );
+  const emptyFileFd = new FormData();
+  emptyFileFd.append("file", new File([], "empty.png", { type: "image/png" }));
+  assert.equal(
+    (
+      await handleChatUpload(
+        new Request("https://nanomesh.local/api/chat/upload", {
+          method: "POST",
+          headers: { Cookie: `session=${s27Token}` },
+          body: emptyFileFd
+        }),
+        env
+      )
+    ).status,
+    400,
+    "#16b: Empty 0-byte upload must return 400"
+  );
+  assert.deepEqual(
+    store.system_counters,
+    quotaBefore,
+    "#16b: Malformed uploads must not consume presign_daily quota"
+  );
+
+  // #18 & L-01: handleAdminUpdateModel credential/publish-update/demote-template checks & upload-light filename type
+  const badLightRes = await handleAdminUploadLightNode(
+    new Request("https://nanomesh.local/api/admin/upload-light-node", {
+      method: "POST",
+      headers: adminReqHeaders,
+      body: JSON.stringify({ filename: { evil: true }, file_size: 1024 })
+    }),
+    env
+  );
+  assert.equal(badLightRes.status, 400, "L-01: Non-string filename must return 400");
+
+  store.user_uploaded_models.push({
+    upload_id: "uum_s28_cred",
+    user_id: s27UserId,
+    display_name: "S28 Cred Test",
+    status: "approved",
+    in_modalities: JSON.stringify(["text"]),
+    capability_tags: "[]"
+  });
+  const missingCredPubRes = await handleAdminUpdateModel(
+    new Request("https://nanomesh.local/api/admin/models/uum_s28_cred", {
+      method: "PATCH",
+      headers: adminReqHeaders,
+      body: JSON.stringify({
+        status: "published",
+        endpoint: "https://api.example.com/v1/chat/completions",
+        inference_target: "heavy",
+        auth_mode: "bearer_static"
+      })
+    }),
+    env
+  );
+  assert.equal(
+    missingCredPubRes.status,
+    400,
+    "#18: Publish bearer_static without auth_secret must fail"
+  );
+  const okCredPubRes = await handleAdminUpdateModel(
+    new Request("https://nanomesh.local/api/admin/models/uum_s28_cred", {
+      method: "PATCH",
+      headers: adminReqHeaders,
+      body: JSON.stringify({
+        status: "published",
+        endpoint: "https://api.example.com/v1/chat/completions",
+        inference_target: "heavy",
+        auth_mode: "bearer_static",
+        auth_secret: "sk-s28-live"
+      })
+    }),
+    env
+  );
+  assert.equal(okCredPubRes.status, 200);
+  // Updating an already published model's endpoint must also work now
+  const repubRes = await handleAdminUpdateModel(
+    new Request("https://nanomesh.local/api/admin/models/uum_s28_cred", {
+      method: "PATCH",
+      headers: adminReqHeaders,
+      body: JSON.stringify({
+        status: "published",
+        endpoint: "https://api.example.com/v2/chat/completions",
+        inference_target: "heavy"
+      })
+    }),
+    env
+  );
+  assert.equal(repubRes.status, 200, "#18: Updating already-published model metadata must succeed");
+  // Add unique exclusive role + active template depending solely on um-uum_s28_cred
+  store.dag_roles.push({
+    role_id: "role_s28_exclusive",
+    name_zh: "S28独占",
+    name_en: "S28 Exclusive",
+    in_modalities: JSON.stringify(["3d_mesh"]),
+    out_modalities: JSON.stringify(["3d_mesh"]),
+    requisition_tags: JSON.stringify(["#s28_only_tag"]),
+    compensation_prompts: "{}"
+  });
+  const liveS28Model = store.models.find((m) => m.model_id === "um-uum_s28_cred");
+  liveS28Model.modalities = JSON.stringify(["3d_mesh"]);
+  liveS28Model.in_modalities = JSON.stringify(["3d_mesh"]);
+  liveS28Model.out_modalities = JSON.stringify(["3d_mesh"]);
+  liveS28Model.tags = JSON.stringify(["#s28_only_tag"]);
+  store.dag_templates.push({
+    template_id: "tpl_s28_dependent",
+    name_zh: "S28依赖模板",
+    name_en: "S28 Dependent",
+    desc_zh: "",
+    desc_en: "",
+    role_sequence: JSON.stringify(["role_s28_exclusive"]),
+    status: "active"
+  });
+  const demoteBlockedRes = await handleAdminUpdateModel(
+    new Request("https://nanomesh.local/api/admin/models/uum_s28_cred", {
+      method: "PATCH",
+      headers: adminReqHeaders,
+      body: JSON.stringify({ status: "approved" })
+    }),
+    env
+  );
+  assert.equal(
+    demoteBlockedRes.status,
+    409,
+    "#18: Unpublishing unique model for active template must return 409"
+  );
+  assert.equal(((await demoteBlockedRes.json()) as any).code, "DEPENDENT_TEMPLATES_AFFECTED");
+  store.user_uploaded_models = store.user_uploaded_models.filter(
+    (m) => m.upload_id !== "uum_s28_cred"
+  );
+  store.models = store.models.filter((m) => m.model_id !== "um-uum_s28_cred");
+  store.dag_roles = store.dag_roles.filter((r) => r.role_id !== "role_s28_exclusive");
+  store.dag_templates = store.dag_templates.filter((t) => t.template_id !== "tpl_s28_dependent");
+
+  console.log("  ✓ Scenario 28 (Follow-up Security & State Closure Regressions): PASSED");
+
   console.log("\n==================================================");
-  console.log("   🎉 ALL 26 INTEGRATION SCENARIOS PASSED (100%)! ");
+  console.log("   🎉 ALL 28 INTEGRATION SCENARIOS PASSED (100%)! ");
   console.log("==================================================");
 }
 

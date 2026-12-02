@@ -44,6 +44,8 @@ import {
 import { handleDeleteHistoryItem, handleSaveHistory } from "../src/api/history";
 import { handleDeleteAccount } from "../src/api/user";
 import { handleChatUpload } from "../src/api/presign";
+import { handleRedeem } from "../src/api/billing";
+import { handleRegister } from "../src/api/auth";
 import {
   computeDeterministicSignature,
   lookupDeterministicCache,
@@ -3403,6 +3405,595 @@ async function runRealSqliteClosureSuite() {
   );
 
   console.log("  ✓ NM-A05 durable reservation, supplement, duplicate and crash refund: PASSED");
+
+  // =========================================================================
+  // Follow-up SQLite Closure Regressions (#7, #9, #12, #14, #15, #17, L-06)
+  // =========================================================================
+
+  // #7 (part A): Cron self-heals mismatched pending_billing_settlements against phase_reservations SUM(amount)
+  const mismatchRunId = "run_sqlite_s7_mismatch";
+  const creditsPreS7 = balance();
+  assert.equal(
+    await reservePhaseCredits(env, billingUser, mismatchRunId, "initial_stream", "initial", 4),
+    "reserved"
+  );
+  // Corrupt pending_billing_settlements with stale reserved_credits = 1 while real phase_reservations sum = 4
+  db.prepare(
+    `INSERT INTO pending_billing_settlements (user_id, run_id, phase, actual_cost, reserved_credits, detail_label)
+     VALUES (?, ?, 'initial_stream', 2, 1, 'reservation_mismatch')`
+  ).run(billingUser, mismatchRunId);
+  await retryPendingBillingSettlements(env);
+  assert.equal(
+    db
+      .prepare("SELECT COUNT(*) AS cnt FROM pending_billing_settlements WHERE run_id=?")
+      .get(mismatchRunId)?.cnt,
+    0,
+    "#7: Cron must reconcile reservation_mismatch against phase_reservations SUM(amount) and clear row"
+  );
+  assert.equal(
+    balance(),
+    creditsPreS7 - 2,
+    "#7: Reconciled settlement of reserved=4 vs settled=2 must refund 2 credits cleanly"
+  );
+
+  // #7 (part B): In-flight reserveAdditional + stream cancel waits and settles exact SUM without mismatch
+  const s7RaceSession = "sess_sqlite_s7_race";
+  const s7RaceRun = "run_sqlite_s7_race";
+  const s7PrimaryFailModel: any = {
+    model_id: "m_s7_primary_fail",
+    display_name: "Primary Fail",
+    provider: "Test",
+    endpoint: "https://fail-primary.example.test/v1/chat/completions",
+    modalities: ["text"],
+    in_modalities: ["text"],
+    out_modalities: ["text"],
+    tags: [],
+    context_window: 4096,
+    max_concurrency: 10,
+    active_connections: 0,
+    precision: 0.9,
+    user_rating: 5,
+    usage_count: 1,
+    cost_per_1k_tokens: 1,
+    cost_per_invocation: 0,
+    status: "active",
+    is_generalist: 0,
+    prior_score: 0,
+    scenario_anchors: [],
+    inference_target: "heavy",
+    api_format: "openai_compat",
+    auth_mode: "none"
+  };
+  const s7StandbyModel: any = {
+    ...s7PrimaryFailModel,
+    model_id: "m_s7_standby_costly",
+    endpoint: "https://standby-ok.example.test/v1/chat/completions",
+    cost_per_invocation: 3
+  };
+  const s7Role = {
+    role_id: "role-sql-chat",
+    name_zh: "R",
+    name_en: "R",
+    in_modalities: ["text"],
+    out_modalities: ["text"],
+    in_degree: 0,
+    out_degree: 0,
+    requisition_tags: []
+  };
+  const s7RaceDag = buildSampleDag({
+    nodes: [
+      {
+        ...buildSampleDag().nodes[0],
+        role: s7Role,
+        selected_model: s7PrimaryFailModel,
+        standby_models: [s7StandbyModel]
+      }
+    ]
+  });
+  const creditsPreRace = balance();
+  assert.equal(
+    await reservePhaseCredits(env, billingUser, s7RaceRun, "initial_stream", "initial", 1),
+    "reserved"
+  );
+  const origFetchS7 = globalThis.fetch;
+  let extraReserveEntered = false;
+  const s7RaceEnv = {
+    ...env,
+    DB: createRealSqliteD1(db, async (sql) => {
+      if (sql.includes("INTO phase_reservations")) {
+        extraReserveEntered = true;
+        await new Promise((r) => setTimeout(r, 35));
+      }
+    })
+  };
+  try {
+    globalThis.fetch = async (input: RequestInfo | URL): Promise<Response> => {
+      const u =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : (input as any).url;
+      if (u.includes("fail-primary.example.test")) return new Response("fail", { status: 500 });
+      if (u.includes("standby-ok.example.test")) {
+        await new Promise((r) => setTimeout(r, 40));
+        return new Response(JSON.stringify({ choices: [{ message: { content: "ok" } }] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" }
+        });
+      }
+      return origFetchS7(input);
+    };
+    const raceStream = await executeDAGStream(
+      s7RaceEnv,
+      s7RaceDag,
+      buildEnvelope(s7RaceSession, billingUser, "hi"),
+      {
+        userId: billingUser,
+        sessionId: s7RaceSession,
+        runId: s7RaceRun,
+        billingRunId: s7RaceRun,
+        preDeductedCredits: 1,
+        hasPreDeducted: true,
+        allowStandbyFailover: true,
+        clientCapabilities: { webgpu_handover_v3: false },
+        onSettlePhaseBilling: async ({ phase, actualCost, reservedCredits }) =>
+          settleOrQueueBillingPhase(env, {
+            userId: billingUser,
+            runId: s7RaceRun,
+            phase,
+            reservedCredits,
+            actualCost
+          })
+      }
+    );
+    const rReader = raceStream.getReader();
+    const waitDeadline = Date.now() + 1000;
+    while (!extraReserveEntered && Date.now() < waitDeadline) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    assert.equal(extraReserveEntered, true);
+    await rReader.cancel();
+    await new Promise((r) => setTimeout(r, 90));
+    assert.equal(
+      db
+        .prepare("SELECT COUNT(*) AS cnt FROM pending_billing_settlements WHERE run_id=?")
+        .get(s7RaceRun)?.cnt,
+      0,
+      "#7: cancel() waiting on in-flight reserveAdditional must settle without reservation_mismatch"
+    );
+    assert.equal(
+      balance(),
+      creditsPreRace,
+      "#7: Cancelled before standby output waits for reserveAdditional and refunds exact total reservation"
+    );
+  } finally {
+    globalThis.fetch = origFetchS7;
+  }
+
+  // #9: billing_unconfirmed aborts BEFORE saveCloudTailResult and blocks /commit-retry with 409
+  const s9Sess = "sess_sqlite_s9_unconfirmed";
+  const s9Run = "run_sqlite_s9_unconfirmed";
+  const s9Dag = buildSampleDag();
+  const s9EnvObj = buildEnvelope(s9Sess, billingUser, "s9");
+  await acquireSessionExecutionLock(env, {
+    userId: billingUser,
+    sessionId: s9Sess,
+    runId: s9Run,
+    clientOpId: s9Run
+  });
+  await registerAndFreezeDagRunPlan(env, {
+    userId: billingUser,
+    sessionId: s9Sess,
+    runId: s9Run,
+    clientOpId: s9Run,
+    requestDigest: s9Run,
+    planHash: await computePlanHash(s9Dag),
+    dag: s9Dag,
+    originalEnvelope: s9EnvObj,
+    resolvedEnvelope: s9EnvObj,
+    isReRun: false,
+    expectedParentCommitId: null,
+    expectedBaseRevision: null
+  });
+  let tailSavedCalled = false;
+  let failSettlementCount = 0;
+  const s9BaseDb = createRealSqliteD1(db, async (sql) => {
+    if (sql.includes("INTO pending_billing_settlements") && failSettlementCount < 3) {
+      failSettlementCount++;
+      throw new Error("Simulated transient pending settlement write error");
+    }
+  });
+  const s9Env = {
+    ...env,
+    DB: {
+      prepare: s9BaseDb.prepare.bind(s9BaseDb),
+      async batch(statements: any[]) {
+        if (failSettlementCount < 3) {
+          failSettlementCount++;
+          throw new Error("Simulated transient batch settlement write error");
+        }
+        return s9BaseDb.batch(statements);
+      }
+    } as unknown as D1Database
+  };
+  assert.equal(
+    await reservePhaseCredits(env, billingUser, s9Run, "initial_stream", "initial", 1),
+    "reserved"
+  );
+  const s9StandbyOkModel: any = { ...s7StandbyModel, cost_per_invocation: 0 };
+  const s9CloudDag = buildSampleDag({
+    nodes: [
+      {
+        ...buildSampleDag().nodes[0],
+        role: s7Role,
+        selected_model: s9StandbyOkModel,
+        standby_models: []
+      }
+    ]
+  });
+  globalThis.fetch = async (input: RequestInfo | URL): Promise<Response> => {
+    const u =
+      typeof input === "string"
+        ? input
+        : input instanceof URL
+          ? input.toString()
+          : (input as any).url;
+    if (u.includes("standby-ok.example.test")) {
+      return new Response(JSON.stringify({ choices: [{ message: { content: "Cloud output" } }] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" }
+      });
+    }
+    return origFetchS7(input);
+  };
+  try {
+    const s9Stream = await executeDAGStream(s9Env, s9CloudDag, s9EnvObj, {
+      userId: billingUser,
+      sessionId: s9Sess,
+      runId: s9Run,
+      preDeductedCredits: 1,
+      hasPreDeducted: true,
+      clientCapabilities: { webgpu_handover_v3: false },
+      onSettlePhaseBilling: async ({ phase, actualCost, reservedCredits }) =>
+        settleOrQueueBillingPhase(s9Env, {
+          userId: billingUser,
+          runId: s9Run,
+          phase,
+          reservedCredits,
+          actualCost
+        }),
+      onSaveCloudTailResult: async () => {
+        tailSavedCalled = true;
+        return { ok: true };
+      },
+      onCompleteStateCommit: async () => ({ committed: true, snapshot: null })
+    });
+    const s9Sse = await new Response(s9Stream).text();
+    assert.equal(
+      tailSavedCalled,
+      false,
+      "#9: Must not save tail result when settlement is unconfirmed"
+    );
+    assert.ok(
+      s9Sse.includes('"commit_error_code":"billing_unconfirmed"'),
+      "#9: dag_complete must flag billing_unconfirmed"
+    );
+  } finally {
+    globalThis.fetch = origFetchS7;
+  }
+  const s9RetryRes = await handleCommitRetrySessionTurn(
+    new Request(`https://nanomesh.local/api/session/${s9Sess}/commit-retry`, {
+      method: "POST",
+      headers: janusHeaders,
+      body: JSON.stringify({ run_id: s9Run })
+    }),
+    env,
+    s9Sess
+  );
+  assert.equal(
+    db.prepare("SELECT tail_result_json FROM dag_run_plans WHERE run_id=?").get(s9Run)
+      ?.tail_result_json,
+    null,
+    "#9: billing_unconfirmed must abort before saveCloudTailResult leaves tail_result_json unset"
+  );
+  assert.equal(
+    s9RetryRes.status,
+    409,
+    "#9: /commit-retry must reject unconfirmed/unstaged run with 409"
+  );
+  assert.equal((await s9RetryRes.json<any>()).error, "result_staging_failed");
+  await retryPendingBillingSettlements(env);
+  await finishRunWithoutCommit(env, {
+    userId: billingUser,
+    sessionId: s9Sess,
+    runId: s9Run,
+    outcome: "ABORTED",
+    failureCode: "cleanup"
+  });
+
+  // #12: 200-session history cap allows updating existing sessions & enforces atomic concurrent cap
+  const histUser = "sqlite-hist-cap-user";
+  db.prepare(
+    "INSERT INTO users(user_id,email,username,credits,token_version) VALUES (?,?,?,100,1)"
+  ).run(histUser, "histcap@example.test", "histcap");
+  const histToken = await signJWT(
+    { userId: histUser, tokenVersion: 1, typ: "session" },
+    env.JWT_SECRET,
+    300
+  );
+  const insertHistStmt = db.prepare(
+    "INSERT INTO user_chat_sessions (session_id, user_id, trace_id, title, cost, duration, nodes_count, cached, pinned, rounds_json) VALUES (?,?,?,?,0,0,1,0,0,'[]')"
+  );
+  for (let i = 0; i < 199; i++) {
+    insertHistStmt.run(`hist_s_${i}`, histUser, `tr_${i}`, `T${i}`);
+  }
+  const raceSaves = await Promise.all([
+    handleSaveHistory(
+      new Request("https://nanomesh.local/api/history", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Cookie: `session=${histToken}`,
+          "X-History-Account": histUser
+        },
+        body: JSON.stringify({ sessionId: "hist_s_race_a", title: "A", rounds: [] })
+      }),
+      env
+    ),
+    handleSaveHistory(
+      new Request("https://nanomesh.local/api/history", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Cookie: `session=${histToken}`,
+          "X-History-Account": histUser
+        },
+        body: JSON.stringify({ sessionId: "hist_s_race_b", title: "B", rounds: [] })
+      }),
+      env
+    )
+  ]);
+  const statuses12 = raceSaves.map((r) => r.status).sort();
+  assert.deepEqual(
+    statuses12,
+    [200, 429],
+    "#12: Concurrent 200th+201st inserts must serialize to one 200 and one 429"
+  );
+  const existingUpdate200 = await handleSaveHistory(
+    new Request("https://nanomesh.local/api/history", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Cookie: `session=${histToken}`,
+        "X-History-Account": histUser
+      },
+      body: JSON.stringify({ sessionId: "hist_s_0", title: "Updated Title 0", rounds: [] })
+    }),
+    env
+  );
+  assert.equal(
+    existingUpdate200.status,
+    200,
+    "#12: Updating existing session when at 200 limit must still succeed"
+  );
+
+  // #14 (concurrent SQLite race): Seed referrer with 18 rewards and fire 4 concurrent registrations -> cap strictly <= 20
+  const raceReferrer = "sqlite-ref-race-boss";
+  db.prepare(
+    "INSERT INTO users(user_id,email,username,credits,referral_code,token_version) VALUES (?,?,?,100,'NM-SQLREF',1)"
+  ).run(raceReferrer, "sqlref@gmail.com", "sqlref");
+  for (let i = 0; i < 18; i++) {
+    db.prepare(
+      "INSERT INTO credit_ledger (ledger_id,user_id,category,amount,balance,title,detail,related_id) VALUES (?,?,'referral_reward',50,100,'Referral Reward',?,?)"
+    ).run(`l_sqlref_${i}`, raceReferrer, `u${i}`, `u${i}`);
+  }
+  for (let i = 0; i < 4; i++) {
+    db.prepare(
+      "INSERT INTO verification_codes (email,code,expires_at) VALUES (?,'123456',datetime('now','+10 minutes'))"
+    ).run(`sql_invite_${i}@gmail.com`);
+  }
+  const origFetch14 = globalThis.fetch;
+  globalThis.fetch = async (input: RequestInfo | URL) => {
+    const u =
+      typeof input === "string"
+        ? input
+        : input instanceof URL
+          ? input.toString()
+          : (input as any).url;
+    if (u.includes("turnstile"))
+      return new Response(JSON.stringify({ success: true }), { status: 200 });
+    return origFetch14(input);
+  };
+  try {
+    await Promise.all(
+      [0, 1, 2, 3].map((i) =>
+        handleRegister(
+          new Request("https://nanomesh.local/api/auth/register", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              username: `sqlinv_${i}`,
+              email: `sql_invite_${i}@gmail.com`,
+              password: "Password123!",
+              code: "123456",
+              referral_code: "NM-SQLREF",
+              turnstile_token: "ok"
+            })
+          }),
+          env
+        )
+      )
+    );
+  } finally {
+    globalThis.fetch = origFetch14;
+  }
+  assert.equal(
+    db
+      .prepare(
+        "SELECT COUNT(*) AS cnt FROM credit_ledger WHERE user_id=? AND category='referral_reward' AND title='Referral Reward'"
+      )
+      .get(raceReferrer)?.cnt,
+    20,
+    "#14: Concurrent referral registrations must never exceed 20 Referral Reward cap"
+  );
+
+  // #15: User must be able to redeem 12 valid gift codes in 10m window without false lockout
+  const adminTok15 = await signJWT(
+    { role: "admin", typ: "admin_session", jti: crypto.randomUUID() },
+    await getAdminSigningSecret(env),
+    300
+  );
+  const giftBatch12 = await (
+    await handleAdminCreateGiftCodes(
+      new Request("https://nanomesh.local/api/admin/gift-codes", {
+        method: "POST",
+        headers: { Cookie: `admin_session=${adminTok15}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ amount: 1, count: 12, note: "s15-12-valid" })
+      }),
+      env
+    )
+  ).json<any>();
+  for (const gc of giftBatch12.codes as string[]) {
+    const redeemRes = await handleRedeem(
+      new Request("https://nanomesh.local/api/billing/redeem", {
+        method: "POST",
+        headers: janusHeaders,
+        body: JSON.stringify({ code: gc })
+      }),
+      env
+    );
+    assert.equal(
+      redeemRes.status,
+      200,
+      "#15: Every valid gift code redemption beyond 10 must succeed"
+    );
+  }
+
+  // #17: Active phase_reservations blocks handleDeleteAccount atomically even when frozen_credits = 0
+  const s17DelUser = "sqlite-del-guard-user";
+  db.prepare(
+    "INSERT INTO users(user_id,email,username,credits,frozen_credits,token_version) VALUES (?,?,?,50,0,1)"
+  ).run(s17DelUser, "delguard@gmail.com", "delguard");
+  const s17DelToken = await signJWT(
+    { userId: s17DelUser, tokenVersion: 1, typ: "session" },
+    env.JWT_SECRET,
+    300
+  );
+  db.prepare(
+    "INSERT INTO phase_reservations (user_id,run_id,phase,operation_id,amount) VALUES (?,'run_s17','p1','init',5)"
+  ).run(s17DelUser);
+  const tombstonesBefore17 = Number(
+    db.prepare("SELECT COUNT(*) AS cnt FROM account_tombstones").get()?.cnt || 0
+  );
+  const delGuardRes = await handleDeleteAccount(
+    new Request("https://nanomesh.local/api/user/delete", {
+      method: "POST",
+      headers: { Cookie: `session=${s17DelToken}` }
+    }),
+    env
+  );
+  assert.equal(
+    delGuardRes.status,
+    400,
+    "#17: Active phase_reservations must block account deletion"
+  );
+  assert.equal((await delGuardRes.json<any>()).error, "error.hasFrozenCredits");
+  assert.equal(
+    db.prepare("SELECT email FROM users WHERE user_id=?").get(s17DelUser)?.email,
+    "delguard@gmail.com",
+    "#17: Failed account delete must leave user un-anonymized and zero tombstones written"
+  );
+  assert.equal(
+    Number(db.prepare("SELECT COUNT(*) AS cnt FROM account_tombstones").get()?.cnt || 0),
+    tombstonesBefore17,
+    "#17: Aborted delete must not write orphan account_tombstones"
+  );
+
+  // L-06: !supportsHandover node failure calls onFinishWithoutCommit so session occupancy lock is released
+  const l06Sess = "sess_sqlite_l06_handover_off";
+  const l06Run = "run_sqlite_l06_handover_off";
+  const l06BrowserFailModel: any = {
+    ...s7PrimaryFailModel,
+    model_id: "browser-l06-fail",
+    inference_target: "browser",
+    endpoint: "Xenova/tiny",
+    cost_per_1k_tokens: 0
+  };
+  const l06Dag = buildSampleDag({
+    nodes: [
+      {
+        ...buildSampleDag().nodes[0],
+        node_id: "node-l06-mid",
+        role: { ...s7Role, out_degree: 1 },
+        selected_model: l06BrowserFailModel,
+        standby_models: []
+      },
+      {
+        ...buildSampleDag().nodes[0],
+        node_id: "node-l06-tail",
+        role: { ...s7Role, role_id: "role-l06-tail", in_degree: 1, out_degree: 0 }
+      }
+    ]
+  });
+  await acquireSessionExecutionLock(env, {
+    userId: billingUser,
+    sessionId: l06Sess,
+    runId: l06Run,
+    clientOpId: l06Run
+  });
+  await registerAndFreezeDagRunPlan(env, {
+    userId: billingUser,
+    sessionId: l06Sess,
+    runId: l06Run,
+    clientOpId: l06Run,
+    requestDigest: l06Run,
+    planHash: await computePlanHash(l06Dag),
+    dag: l06Dag,
+    originalEnvelope: buildEnvelope(l06Sess, billingUser, "l06"),
+    resolvedEnvelope: buildEnvelope(l06Sess, billingUser, "l06"),
+    isReRun: false,
+    expectedParentCommitId: null,
+    expectedBaseRevision: null
+  });
+  const l06Stream = await executeDAGStream(
+    env,
+    l06Dag,
+    buildEnvelope(l06Sess, billingUser, "l06"),
+    {
+      userId: billingUser,
+      sessionId: l06Sess,
+      runId: l06Run,
+      clientCapabilities: { webgpu_handover_v3: false },
+      onFinishWithoutCommit: async (info) => {
+        await finishRunWithoutCommit(env, {
+          userId: billingUser,
+          sessionId: l06Sess,
+          runId: l06Run,
+          outcome: info.outcome,
+          failureStatus: info.failureStatus,
+          failureCode: info.failureCode,
+          failureMessage: info.failureMessage
+        });
+      }
+    }
+  );
+  const l06Sse = await new Response(l06Stream).text();
+  assert.ok(
+    l06Sse.includes("event: error"),
+    `L-06: Must preserve event: error on !supportsHandover failure (got: ${l06Sse})`
+  );
+  assert.equal(
+    db
+      .prepare("SELECT active_run_id FROM chat_session_states WHERE user_id=? AND session_id=?")
+      .get(billingUser, l06Sess)?.active_run_id,
+    null,
+    "L-06: onFinishWithoutCommit must release session execution lock on !supportsHandover"
+  );
+
+  console.log(
+    "  ✓ Follow-up SQLite Closure Regressions (#7, #9, #12, #14, #15, #17, L-06): PASSED"
+  );
   console.log("\n==================================================");
   console.log("   🎉 REAL SQLITE STATE CLOSURE SUITE PASSED!     ");
   console.log("==================================================");
