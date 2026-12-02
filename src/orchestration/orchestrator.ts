@@ -533,16 +533,17 @@ export async function runOrchestrationPipeline(
   // Guardrail 1: Gateway safety audit (user directive + custom fine-tuning prompts, excluding history & attachments)
   // ----------------------------------------------------
   const pureDirective = envelope.instruction_payload;
-  let safetyAudit = await performGatewaySafetyAudit(env, pureDirective);
+  let safetyAudit = await performBoundedGatewaySafetyAudit(env, pureDirective);
   if (safetyAudit.isSafe) {
     const customTweakInputs: string[] = [];
     if (typeof options.customNodePrompt === "string" && options.customNodePrompt.trim()) {
-      customTweakInputs.push(options.customNodePrompt);
+      customTweakInputs.push(options.customNodePrompt.slice(0, 32768));
     }
     if (options.customRolePrompts && typeof options.customRolePrompts === "object") {
-      for (const val of Object.values(options.customRolePrompts)) {
+      const roleEntries = Object.values(options.customRolePrompts).slice(0, 16);
+      for (const val of roleEntries) {
         if (typeof val === "string" && val.trim()) {
-          customTweakInputs.push(val);
+          customTweakInputs.push(val.slice(0, 32768));
         }
       }
     }

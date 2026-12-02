@@ -1,5 +1,6 @@
 import { Env } from "../types";
 import { getSession } from "../auth/middleware";
+import { readJsonWithSizeLimit } from "../lib/utils";
 import { sweepPendingR2Cleanups, tombstoneAndPurgeSession } from "./session";
 
 function rejectMismatchedHistoryAccount(request: Request, userId: string): Response | null {
@@ -90,15 +91,20 @@ export async function handleSaveHistory(request: Request, env: Env): Promise<Res
   if (accountMismatch) return accountMismatch;
 
   try {
-    let rawBody: any;
-    try {
-      rawBody = await request.json();
-    } catch {
-      return new Response(JSON.stringify({ error: "Invalid JSON body" }), {
-        status: 400,
-        headers: { "Content-Type": "application/json" }
-      });
+    const parsedBody = await readJsonWithSizeLimit<any>(request, 1024 * 1024);
+    if (!parsedBody.ok) {
+      return new Response(
+        JSON.stringify({
+          error:
+            parsedBody.status === 413 ? "History payload too large (max 1MB)" : "Invalid JSON body"
+        }),
+        {
+          status: parsedBody.status,
+          headers: { "Content-Type": "application/json" }
+        }
+      );
     }
+    const rawBody = parsedBody.data;
     if (!rawBody || typeof rawBody !== "object" || Array.isArray(rawBody)) {
       return new Response(JSON.stringify({ error: "Invalid JSON object" }), {
         status: 400,
@@ -123,17 +129,53 @@ export async function handleSaveHistory(request: Request, env: Env): Promise<Res
     }
     const cleanSessionId = sessionId.trim();
 
-    const traceId = body.id || body.trace_id || "trace-" + Date.now();
+    const rawTraceId = body.id ?? body.trace_id;
+    if (
+      rawTraceId !== undefined &&
+      rawTraceId !== null &&
+      typeof rawTraceId !== "string" &&
+      typeof rawTraceId !== "number"
+    ) {
+      return new Response(JSON.stringify({ error: "Invalid traceId" }), {
+        status: 400,
+        headers: { "Content-Type": "application/json" }
+      });
+    }
+    const traceIdStr =
+      typeof rawTraceId === "string" || typeof rawTraceId === "number"
+        ? String(rawTraceId).trim()
+        : "";
+    const traceId = (traceIdStr || `trace-${Date.now()}`).slice(0, 128);
     const rawTitle = typeof body.title === "string" ? body.title.trim() : "";
     const title = (rawTitle || "多模态任务编排").slice(0, 100);
     const cost = String(body.cost ?? "0").slice(0, 32);
     const duration = String(body.duration ?? "0s").slice(0, 32);
-    const nodesCount = Number(body.nodesCount ?? body.nodes_count ?? 1);
+    const rawNodesCount = Number(body.nodesCount ?? body.nodes_count ?? 1);
+    const nodesCount = Number.isFinite(rawNodesCount)
+      ? Math.min(1000, Math.max(0, Math.floor(rawNodesCount)))
+      : 1;
     const cached = body.cached ? 1 : 0;
     const pinned = body.pinned ? 1 : 0;
 
     const fullRounds = Array.isArray(body.rounds) ? body.rounds : [];
     const rawRounds = fullRounds.slice(-100);
+    for (const rnd of rawRounds) {
+      if (rnd && typeof rnd === "object" && !Array.isArray(rnd)) {
+        for (const idKey of ["runId", "baseRunId"] as const) {
+          const val = (rnd as any)[idKey];
+          if (
+            val !== undefined &&
+            val !== null &&
+            (typeof val !== "string" || !/^[a-zA-Z0-9._:-]{1,128}$/.test(val))
+          ) {
+            return new Response(JSON.stringify({ error: `Invalid ${idKey} in history rounds` }), {
+              status: 400,
+              headers: { "Content-Type": "application/json" }
+            });
+          }
+        }
+      }
+    }
     const truncatedOlderCount = Math.max(0, fullRounds.length - rawRounds.length);
     const roundsJson = JSON.stringify(rawRounds);
     if (roundsJson.length > 512 * 1024) {
@@ -156,43 +198,13 @@ export async function handleSaveHistory(request: Request, env: Env): Promise<Res
       });
     }
 
-    const existingSessions = await env.DB.prepare(
-      "SELECT session_id FROM user_chat_sessions WHERE user_id = ? LIMIT 201"
-    )
-      .bind(session.userId)
-      .all<{ session_id: string }>();
-    const sessionList = existingSessions.results || [];
-    const alreadyExists = sessionList.some((r) => r.session_id === cleanSessionId);
-    if (!alreadyExists && sessionList.length >= 200) {
-      return new Response(
-        JSON.stringify({
-          error: "history_session_limit_exceeded",
-          message: "保存的历史会话数量已达上限（200 个），请清理旧会话后再试。"
-        }),
-        {
-          status: 429,
-          headers: { "Content-Type": "application/json" }
-        }
-      );
-    }
-
-    await env.DB.prepare(
-      `INSERT INTO user_chat_sessions (session_id, user_id, trace_id, title, cost, duration, nodes_count, cached, pinned, rounds_json, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
-       ON CONFLICT(user_id, session_id) DO UPDATE SET
-         trace_id = excluded.trace_id,
-         title = excluded.title,
-         cost = excluded.cost,
-         duration = excluded.duration,
-         nodes_count = excluded.nodes_count,
-         cached = excluded.cached,
-         pinned = excluded.pinned,
-         rounds_json = excluded.rounds_json,
-         updated_at = datetime('now')`
+    // Atomic update-first + capped insert avoids both TOCTOU >200 races and LIMIT 201 false 429s on updates
+    const updateRes = await env.DB.prepare(
+      `UPDATE user_chat_sessions
+       SET trace_id = ?, title = ?, cost = ?, duration = ?, nodes_count = ?, cached = ?, pinned = ?, rounds_json = ?, updated_at = datetime('now')
+       WHERE user_id = ? AND session_id = ?`
     )
       .bind(
-        cleanSessionId,
-        session.userId,
         traceId,
         title,
         cost,
@@ -200,9 +212,45 @@ export async function handleSaveHistory(request: Request, env: Env): Promise<Res
         nodesCount,
         cached,
         pinned,
-        roundsJson
+        roundsJson,
+        session.userId,
+        cleanSessionId
       )
       .run();
+
+    if (!updateRes.meta?.changes) {
+      const insertRes = await env.DB.prepare(
+        `INSERT INTO user_chat_sessions (session_id, user_id, trace_id, title, cost, duration, nodes_count, cached, pinned, rounds_json, updated_at)
+         SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now')
+         WHERE (SELECT COUNT(*) FROM user_chat_sessions WHERE user_id = ?) < 200`
+      )
+        .bind(
+          cleanSessionId,
+          session.userId,
+          traceId,
+          title,
+          cost,
+          duration,
+          nodesCount,
+          cached,
+          pinned,
+          roundsJson,
+          session.userId
+        )
+        .run();
+      if (!insertRes.meta?.changes) {
+        return new Response(
+          JSON.stringify({
+            error: "history_session_limit_exceeded",
+            message: "保存的历史会话数量已达上限（200 个），请清理旧会话后再试。"
+          }),
+          {
+            status: 429,
+            headers: { "Content-Type": "application/json" }
+          }
+        );
+      }
+    }
 
     return new Response(
       JSON.stringify({ success: true, sessionId, truncated_older_count: truncatedOlderCount }),
@@ -240,15 +288,19 @@ export async function handleUpdateHistoryItem(
   if (accountMismatch) return accountMismatch;
 
   try {
-    let rawBody: any;
-    try {
-      rawBody = await request.json();
-    } catch {
-      return new Response(JSON.stringify({ error: "Invalid JSON body" }), {
-        status: 400,
-        headers: { "Content-Type": "application/json" }
-      });
+    const parsedPatch = await readJsonWithSizeLimit<any>(request, 64 * 1024);
+    if (!parsedPatch.ok) {
+      return new Response(
+        JSON.stringify({
+          error: parsedPatch.status === 413 ? "Payload too large" : "Invalid JSON body"
+        }),
+        {
+          status: parsedPatch.status,
+          headers: { "Content-Type": "application/json" }
+        }
+      );
     }
+    const rawBody = parsedPatch.data;
     if (!rawBody || typeof rawBody !== "object" || Array.isArray(rawBody)) {
       return new Response(JSON.stringify({ error: "Invalid JSON object" }), {
         status: 400,

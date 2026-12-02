@@ -14,7 +14,7 @@ import {
   UnifiedProtocolEnvelope
 } from "../orchestration/types";
 import { extractHandoverBundleFromStepOutputs, HANDOVER_KEY_MEDIA } from "../orchestration/slicing";
-import { safeDecodeURIComponent } from "../lib/utils";
+import { safeDecodeURIComponent, readJsonWithSizeLimit } from "../lib/utils";
 
 export class StorageUnavailableError extends Error {
   constructor(message = "权威状态存储服务暂时不可用，请稍后重试。") {
@@ -366,7 +366,14 @@ export async function handleRenewSessionRun(
   const session = await getSession(request, env);
   if (!session) return Response.json({ error: "unauthorized" }, { status: 401 });
   try {
-    const body = await request.json<{ run_id?: string }>();
+    const parsedBody = await readJsonWithSizeLimit<{ run_id?: string }>(request, 64 * 1024);
+    if (!parsedBody.ok) {
+      return Response.json(
+        { error: parsedBody.status === 413 ? "payload_too_large" : "invalid_request" },
+        { status: parsedBody.status }
+      );
+    }
+    const body = parsedBody.data;
     if (typeof body?.run_id !== "string" || !body.run_id || body.run_id.length > 128) {
       return Response.json({ error: "invalid_run_id" }, { status: 400 });
     }
@@ -1439,7 +1446,11 @@ function stripDagSecretsForPersistence(dag: InstantiatedDAG): InstantiatedDAG {
     nodes: (dag.nodes || []).map((n) => ({
       ...n,
       selected_model: n.selected_model ? stripModel(n.selected_model) : n.selected_model,
-      standby_models: Array.isArray(n.standby_models) ? n.standby_models.map(stripModel) : []
+      standby_models: Array.isArray(n.standby_models) ? n.standby_models.map(stripModel) : [],
+      score_details:
+        n.score_details && typeof n.score_details === "object" && n.score_details.model
+          ? { ...n.score_details, model: stripModel(n.score_details.model) }
+          : n.score_details
     }))
   };
 }
@@ -1463,6 +1474,13 @@ async function hydrateDagModelSecrets(env: Env, dag: InstantiatedDAG): Promise<I
       }
       if (Array.isArray(node.standby_models)) {
         node.standby_models = node.standby_models.map(hydrateModel);
+      }
+      if (
+        node.score_details &&
+        typeof node.score_details === "object" &&
+        node.score_details.model
+      ) {
+        node.score_details.model = hydrateModel(node.score_details.model);
       }
     }
   } catch (err) {
@@ -1928,26 +1946,82 @@ export async function retryPendingBillingSettlements(env: Env): Promise<void> {
     detail_label: string;
   }>();
   for (const row of rows.results) {
-    if (
-      await settleRunBillingPhase(
-        env,
-        {
-          userId: row.user_id,
-          runId: row.run_id,
-          phase: row.phase,
-          actualCost: row.actual_cost,
-          reservedCredits: row.reserved_credits,
-          detailLabel: row.detail_label
-        },
-        true
-      )
-    ) {
+    const settled = await settleRunBillingPhase(
+      env,
+      {
+        userId: row.user_id,
+        runId: row.run_id,
+        phase: row.phase,
+        actualCost: row.actual_cost,
+        reservedCredits: row.reserved_credits,
+        detailLabel: row.detail_label
+      },
+      true
+    );
+    if (settled) {
       await env.DB.prepare(
         "DELETE FROM pending_billing_settlements WHERE user_id = ? AND run_id = ? AND phase = ?"
       )
         .bind(row.user_id, row.run_id, row.phase)
         .run();
-    } else {
+      continue;
+    }
+
+    // Reconcile against authoritative phase_reservations in case reserveAdditional() raced with cancel()
+    let reconciled = false;
+    try {
+      const sumRow = await env.DB.prepare(
+        "SELECT COALESCE(SUM(amount), 0) AS total FROM phase_reservations WHERE user_id = ? AND run_id = ? AND phase = ?"
+      )
+        .bind(row.user_id, row.run_id, row.phase)
+        .first<{ total: number }>();
+      const actualReserved = Number(sumRow?.total ?? row.reserved_credits);
+      if (actualReserved > 0 && actualReserved !== row.reserved_credits) {
+        const clampedActual = Math.min(row.actual_cost, actualReserved);
+        await env.DB.prepare(
+          "UPDATE pending_billing_settlements SET reserved_credits = ?, actual_cost = ? WHERE user_id = ? AND run_id = ? AND phase = ?"
+        )
+          .bind(actualReserved, clampedActual, row.user_id, row.run_id, row.phase)
+          .run();
+        if (
+          await settleRunBillingPhase(
+            env,
+            {
+              userId: row.user_id,
+              runId: row.run_id,
+              phase: row.phase,
+              actualCost: clampedActual,
+              reservedCredits: actualReserved,
+              detailLabel: row.detail_label
+            },
+            true
+          )
+        ) {
+          await env.DB.prepare(
+            "DELETE FROM pending_billing_settlements WHERE user_id = ? AND run_id = ? AND phase = ?"
+          )
+            .bind(row.user_id, row.run_id, row.phase)
+            .run();
+          reconciled = true;
+        }
+      } else if (actualReserved === 0) {
+        const alreadySettled = await env.DB.prepare(
+          "SELECT 1 AS ok FROM run_billing_settlements WHERE user_id = ? AND run_id = ? AND phase = ?"
+        )
+          .bind(row.user_id, row.run_id, row.phase)
+          .first<{ ok: number }>();
+        if (alreadySettled) {
+          await env.DB.prepare(
+            "DELETE FROM pending_billing_settlements WHERE user_id = ? AND run_id = ? AND phase = ?"
+          )
+            .bind(row.user_id, row.run_id, row.phase)
+            .run();
+          reconciled = true;
+        }
+      }
+    } catch {}
+
+    if (!reconciled) {
       await env.DB.prepare(
         "UPDATE pending_billing_settlements SET created_at = CURRENT_TIMESTAMP WHERE user_id = ? AND run_id = ? AND phase = ?"
       )
@@ -2981,15 +3055,19 @@ export async function handleCommitSessionTurn(
     });
   }
 
-  let body: any;
-  try {
-    body = await request.json();
-  } catch {
-    return new Response(JSON.stringify({ error: "Invalid JSON" }), {
-      status: 400,
-      headers: { "Content-Type": "application/json" }
-    });
+  const parsedCommit = await readJsonWithSizeLimit<any>(request, 1024 * 1024);
+  if (!parsedCommit.ok) {
+    return new Response(
+      JSON.stringify({
+        error: parsedCommit.status === 413 ? "payload_too_large" : "Invalid JSON"
+      }),
+      {
+        status: parsedCommit.status,
+        headers: { "Content-Type": "application/json" }
+      }
+    );
   }
+  const body: any = parsedCommit.data;
 
   const runId = String(body.run_id || "").trim();
   const clientCommitToken = String(body.client_commit_token || "").trim();
@@ -3164,15 +3242,19 @@ export async function handleCommitRetrySessionTurn(
     });
   }
 
-  let body: any;
-  try {
-    body = await request.json();
-  } catch {
-    return new Response(JSON.stringify({ error: "Invalid JSON" }), {
-      status: 400,
-      headers: { "Content-Type": "application/json" }
-    });
+  const parsedCommit = await readJsonWithSizeLimit<any>(request, 1024 * 1024);
+  if (!parsedCommit.ok) {
+    return new Response(
+      JSON.stringify({
+        error: parsedCommit.status === 413 ? "payload_too_large" : "Invalid JSON"
+      }),
+      {
+        status: parsedCommit.status,
+        headers: { "Content-Type": "application/json" }
+      }
+    );
   }
+  const body: any = parsedCommit.data;
 
   const runId = String(body.run_id || "").trim();
   if (!runId) {
@@ -3292,11 +3374,15 @@ export async function handleCancelBrowserDownload(
   } catch {
     return Response.json({ error: "invalid_session_id" }, { status: 400 });
   }
-  const body = (await request.json().catch(() => null)) as {
+  const parsedCancel = await readJsonWithSizeLimit<{
     run_id?: unknown;
     continuation_token?: unknown;
     client_commit_token?: unknown;
-  } | null;
+  }>(request, 64 * 1024);
+  if (!parsedCancel.ok && parsedCancel.status === 413) {
+    return Response.json({ error: "payload_too_large" }, { status: 413 });
+  }
+  const body = parsedCancel.ok ? parsedCancel.data : null;
   const runId = typeof body?.run_id === "string" ? body.run_id.trim() : "";
   const continuation = typeof body?.continuation_token === "string" ? body.continuation_token : "";
   const commitToken = typeof body?.client_commit_token === "string" ? body.client_commit_token : "";
@@ -3393,12 +3479,14 @@ export async function handleAbandonSessionRun(
     });
   }
 
-  let body: any = {};
-  try {
-    body = await request.json();
-  } catch {
-    body = {};
+  const parsedAbandon = await readJsonWithSizeLimit<any>(request, 64 * 1024);
+  if (!parsedAbandon.ok && parsedAbandon.status === 413) {
+    return new Response(JSON.stringify({ error: "payload_too_large" }), {
+      status: 413,
+      headers: { "Content-Type": "application/json" }
+    });
   }
+  const body: any = parsedAbandon.ok ? parsedAbandon.data : {};
 
   try {
     const stateRow = await env.DB.prepare(

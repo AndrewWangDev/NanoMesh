@@ -263,16 +263,147 @@ export async function handleChat(
     );
   }
 
-  // Clamp client-supplied estimated_input_tokens so negative or absurd values cannot bias routing/filtering (L-01)
-  const serverEstimatedTokens = Math.max(1, Math.ceil(envelope.instruction_payload.length / 3));
-  if (envelope.metadata && typeof envelope.metadata === "object") {
-    const rawEst = Number(envelope.metadata.estimated_input_tokens);
-    const maxReasonableTokens = Math.max(32768, serverEstimatedTokens * 4);
-    envelope.metadata.estimated_input_tokens =
-      Number.isFinite(rawEst) && rawEst > 0
-        ? Math.min(maxReasonableTokens, Math.max(serverEstimatedTokens, Math.floor(rawEst)))
-        : serverEstimatedTokens;
+  let totalManifestTextChars = 0;
+  for (const item of envelope.assets_manifest as any[]) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      return new Response(
+        JSON.stringify({
+          error: "invalid_assets_manifest",
+          message: "Each entry in assets_manifest must be an object"
+        }),
+        {
+          status: 400,
+          headers: { "Content-Type": "application/json" }
+        }
+      );
+    }
+    for (const strKey of [
+      "asset_id",
+      "modality",
+      "r2_key",
+      "filename",
+      "mime_type",
+      "source_type",
+      "in_memory_text"
+    ]) {
+      if (item[strKey] !== undefined && item[strKey] !== null && typeof item[strKey] !== "string") {
+        return new Response(
+          JSON.stringify({
+            error: "invalid_assets_manifest",
+            message: `Invalid field type for assets_manifest.${strKey}`
+          }),
+          {
+            status: 400,
+            headers: { "Content-Type": "application/json" }
+          }
+        );
+      }
+    }
+    if (typeof item.in_memory_text === "string") {
+      totalManifestTextChars += item.in_memory_text.length;
+      if (item.in_memory_text.length > 512 * 1024 || totalManifestTextChars > 512 * 1024) {
+        return new Response(
+          JSON.stringify({
+            error: "payload_too_large",
+            message: "Attachment in_memory_text exceeds maximum allowed limit (512KB)"
+          }),
+          {
+            status: 413,
+            headers: { "Content-Type": "application/json" }
+          }
+        );
+      }
+    }
+    delete item.cached_perceptual_text;
+    delete item.bind_mode;
   }
+
+  // Bound customNodePrompt / customRolePrompts to prevent pre-billing Workers AI amplification DoS
+  if (body.customNodePrompt !== undefined && body.customNodePrompt !== null) {
+    if (typeof body.customNodePrompt !== "string" || body.customNodePrompt.length > 32768) {
+      return new Response(
+        JSON.stringify({
+          error: "invalid_custom_prompt",
+          message: "customNodePrompt must be a string within 32768 characters"
+        }),
+        {
+          status: 400,
+          headers: { "Content-Type": "application/json" }
+        }
+      );
+    }
+  }
+  if (body.customRolePrompts !== undefined && body.customRolePrompts !== null) {
+    if (typeof body.customRolePrompts !== "object" || Array.isArray(body.customRolePrompts)) {
+      return new Response(
+        JSON.stringify({
+          error: "invalid_custom_prompt",
+          message: "customRolePrompts must be a plain object"
+        }),
+        {
+          status: 400,
+          headers: { "Content-Type": "application/json" }
+        }
+      );
+    }
+    const roleEntries = Object.entries(body.customRolePrompts as Record<string, unknown>);
+    if (roleEntries.length > 16) {
+      return new Response(
+        JSON.stringify({
+          error: "too_many_custom_role_prompts",
+          message: "customRolePrompts exceeds maximum allowed keys (16)"
+        }),
+        {
+          status: 400,
+          headers: { "Content-Type": "application/json" }
+        }
+      );
+    }
+    let totalRolePromptChars = 0;
+    for (const [, val] of roleEntries) {
+      if (typeof val !== "string" || val.length > 32768) {
+        return new Response(
+          JSON.stringify({
+            error: "invalid_custom_prompt",
+            message: "Each customRolePrompts entry must be a string within 32768 characters"
+          }),
+          {
+            status: 400,
+            headers: { "Content-Type": "application/json" }
+          }
+        );
+      }
+      totalRolePromptChars += val.length;
+    }
+    if (totalRolePromptChars > 65536) {
+      return new Response(
+        JSON.stringify({
+          error: "custom_role_prompts_too_large",
+          message: "Total customRolePrompts length exceeds maximum allowed limit (65536)"
+        }),
+        {
+          status: 400,
+          headers: { "Content-Type": "application/json" }
+        }
+      );
+    }
+  }
+
+  // Clamp client-supplied estimated_input_tokens so negative, missing, or absurd values cannot bias routing/filtering (L-01)
+  const serverEstimatedTokens = Math.max(1, Math.ceil(envelope.instruction_payload.length / 3));
+  if (
+    !envelope.metadata ||
+    typeof envelope.metadata !== "object" ||
+    Array.isArray(envelope.metadata)
+  ) {
+    envelope.metadata = {} as any;
+  }
+  const rawEst = Number(envelope.metadata.estimated_input_tokens);
+  const maxReasonableTokens = Math.max(serverEstimatedTokens * 4 + 512, 2048);
+  envelope.metadata.estimated_input_tokens =
+    Number.isFinite(rawEst) && rawEst > 0
+      ? Math.min(maxReasonableTokens, Math.max(serverEstimatedTokens, Math.floor(rawEst)))
+      : serverEstimatedTokens;
 
   const rawSessionId = typeof envelope.session_id === "string" ? envelope.session_id.trim() : "";
   if (!rawSessionId || rawSessionId.length > 64) {
@@ -467,284 +598,322 @@ export async function handleChat(
     );
   }
 
-  // Bind new uploads strictly to this session and block cross-session R2 claims early
-  const claimRes = await claimSessionUploads(
-    env,
-    session.userId,
-    envelope.session_id,
-    envelope.assets_manifest,
-    Number(envelope.round_index || 1)
-  );
-  if (!claimRes.ok) {
-    await releaseLockOnAbort({
-      outcome: "ABORTED",
-      failureStatus: claimRes.httpStatus,
-      failureCode: claimRes.code,
-      failureMessage: claimRes.reason
-    });
-    return new Response(
-      JSON.stringify({
-        error: claimRes.code,
-        message: claimRes.reason
-      }),
-      {
-        status: claimRes.httpStatus,
-        headers: { "Content-Type": "application/json" }
-      }
-    );
-  }
+  let authoritativeState!: Awaited<ReturnType<typeof loadAuthoritativeSessionState>>;
+  let effectiveIsReRun = false;
+  let resolvedBaseCommitId: string | undefined = undefined;
+  let expectedParentCommitId: string | null = null;
+  let expectedBaseRevision: number | null = null;
+  let orchestrationOptions!: OrchestrationOptions;
+  let originalEnvelopeSnapshot!: typeof envelope;
+  let dag!: Awaited<ReturnType<typeof runOrchestrationPipeline>>;
 
-  let authoritativeState;
   try {
-    authoritativeState = await loadAuthoritativeSessionState(
-      env,
-      session.userId,
-      envelope.session_id
-    );
-    await hydrateDocumentTextBodies(
+    // Bind new uploads strictly to this session and block cross-session R2 claims early
+    const claimRes = await claimSessionUploads(
       env,
       session.userId,
       envelope.session_id,
-      authoritativeState.session_asset_ledger
+      envelope.assets_manifest,
+      Number(envelope.round_index || 1)
     );
-  } catch (err: any) {
-    if (err instanceof SessionDeletedError) {
+    if (!claimRes.ok) {
+      await releaseLockOnAbort({
+        outcome: "ABORTED",
+        failureStatus: claimRes.httpStatus,
+        failureCode: claimRes.code,
+        failureMessage: claimRes.reason
+      });
+      return new Response(
+        JSON.stringify({
+          error: claimRes.code,
+          message: claimRes.reason
+        }),
+        {
+          status: claimRes.httpStatus,
+          headers: { "Content-Type": "application/json" }
+        }
+      );
+    }
+
+    try {
+      authoritativeState = await loadAuthoritativeSessionState(
+        env,
+        session.userId,
+        envelope.session_id
+      );
+      await hydrateDocumentTextBodies(
+        env,
+        session.userId,
+        envelope.session_id,
+        authoritativeState.session_asset_ledger
+      );
+    } catch (err: any) {
+      if (err instanceof SessionDeletedError) {
+        await releaseLockOnAbort({
+          outcome: "ABORTED",
+          failureStatus: 410,
+          failureCode: "session_deleted",
+          failureMessage: err.message
+        });
+        return new Response(JSON.stringify({ error: "session_deleted", message: err.message }), {
+          status: 410,
+          headers: { "Content-Type": "application/json" }
+        });
+      }
+      await releaseLockOnAbort({
+        outcome: "FAILED",
+        failureStatus: 503,
+        failureCode: "storage_unavailable",
+        failureMessage: err?.message || "Storage unavailable"
+      });
+      return new Response(
+        JSON.stringify({
+          error: "storage_unavailable",
+          message: err?.message || "Storage unavailable"
+        }),
+        {
+          status: 503,
+          headers: { "Content-Type": "application/json" }
+        }
+      );
+    }
+
+    const ledgerById = new Map(authoritativeState.session_asset_ledger.map((a) => [a.asset_id, a]));
+    envelope.assets_manifest.forEach((a) => {
+      if (!a.in_memory_text && a.modality === "text_doc") {
+        const hydrated = ledgerById.get(a.asset_id)?.in_memory_text;
+        if (hydrated) a.in_memory_text = hydrated;
+      }
+    });
+
+    const hasServerHistory = authoritativeState.commit_order.length > 0;
+    const isNormalFlow = !body.reRouteMode || body.reRouteMode === "normal";
+    const explicitNewTurnWithCanvasOverrides = body.isReRun === false && !requestedBaseCommitId;
+    effectiveIsReRun =
+      isReRun ||
+      (!explicitNewTurnWithCanvasOverrides &&
+        hasServerHistory &&
+        (body.reRouteMode === "switch_template" || body.reRouteMode === "switch_model"));
+    const useAuthoritativeHistoryFlow =
+      hasServerHistory && (isNormalFlow || explicitNewTurnWithCanvasOverrides);
+
+    resolvedBaseCommitId = undefined;
+    expectedParentCommitId = null;
+    expectedBaseRevision = null;
+    let restoredReRunPlan: any = undefined;
+
+    if (effectiveIsReRun) {
+      const hasUnsubmittedUpload = (envelope.assets_manifest || []).some(
+        (a) =>
+          a.is_new === true && !!a.r2_key && !authoritativeState.committed_r2_keys.has(a.r2_key)
+      );
+      if (hasUnsubmittedUpload) {
+        await releaseLockOnAbort({
+          outcome: "ABORTED",
+          failureStatus: 400,
+          failureCode: "rerun_new_upload_forbidden",
+          failureMessage: "画布微调模式禁止夹带未提交的新上传附件。"
+        });
+        return new Response(
+          JSON.stringify({
+            error: "rerun_new_upload_forbidden",
+            message: "画布微调模式禁止夹带未提交的新上传附件。"
+          }),
+          {
+            status: 400,
+            headers: { "Content-Type": "application/json" }
+          }
+        );
+      }
+
+      resolvedBaseCommitId =
+        requestedBaseCommitId ||
+        authoritativeState.branches[authoritativeState.active_branch_id]?.head_commit_id ||
+        authoritativeState.commit_order[authoritativeState.commit_order.length - 1];
+      const baseCommit = resolvedBaseCommitId
+        ? authoritativeState.commits[resolvedBaseCommitId]
+        : undefined;
+      if (!resolvedBaseCommitId || !baseCommit) {
+        await releaseLockOnAbort({
+          outcome: "FAILED",
+          failureStatus: 409,
+          failureCode: "base_commit_not_found",
+          failureMessage: "指定的基准修订提交不存在，无法执行画布微调。"
+        });
+        return new Response(
+          JSON.stringify({
+            error: "base_commit_not_found",
+            message: "指定的基准修订提交不存在，无法执行画布微调。"
+          }),
+          {
+            status: 409,
+            headers: { "Content-Type": "application/json" }
+          }
+        );
+      }
+      expectedBaseRevision = Number(baseCommit.revision ?? 1);
+      expectedParentCommitId = null;
+
+      // Server-authoritative frozen input & recalled asset restoration BEFORE orchestration (NM-STATE-R05)
+      const restored = await restoreFrozenInputsForBaseCommit(env, {
+        userId: session.userId,
+        sessionId: envelope.session_id,
+        baseCommit,
+        snapshot: authoritativeState,
+        targetLanguage: envelope.constraint_context?.target_language,
+        outputStyle: envelope.constraint_context?.output_style
+      });
+      envelope.instruction_payload = restored.instructionPayload;
+      envelope.round_index = restored.roundIndex;
+      envelope.constraint_context = restored.constraintContext;
+      envelope.assets_manifest = restored.assetsManifest;
+      restoredReRunPlan = restored.frozenResolvedPlan;
+    } else if (useAuthoritativeHistoryFlow) {
+      envelope.assets_manifest = envelope.assets_manifest.filter(
+        (a) =>
+          a.is_new === true ||
+          a.asset_id === "virtual-text-asset" ||
+          ledgerById.has(a.asset_id) ||
+          (!!a.r2_key && authoritativeState.committed_r2_keys.has(a.r2_key))
+      );
+    }
+
+    const hasNewUploads = effectiveIsReRun
+      ? false
+      : (body.hasNewUploads ??
+        envelope.metadata?.has_new_upload ??
+        (envelope.assets_manifest || []).some((a) => a.is_new));
+    const newUploadModalities = effectiveIsReRun
+      ? []
+      : (body.newUploadModalities ??
+        envelope.metadata?.new_upload_modalities ??
+        (envelope.assets_manifest || []).filter((a) => a.is_new).map((a) => a.modality));
+
+    const authActiveBranch = effectiveIsReRun
+      ? authoritativeState.commits[resolvedBaseCommitId!]?.branch_id ||
+        authoritativeState.active_branch_id
+      : useAuthoritativeHistoryFlow
+        ? authoritativeState.active_branch_id
+        : body.activeBranchId;
+    const authBranchSummary = effectiveIsReRun
+      ? undefined
+      : useAuthoritativeHistoryFlow
+        ? authoritativeState.branches[authActiveBranch || "main"]?.last_summary ||
+          body.activeBranchSummary
+        : body.activeBranchSummary;
+
+    orchestrationOptions = {
+      reRouteMode: effectiveIsReRun
+        ? body.reRouteMode === "switch_template"
+          ? "switch_template"
+          : "switch_model"
+        : body.reRouteMode,
+      chosenTemplateId: body.chosenTemplateId,
+      chosenRoleModels: body.chosenRoleModels,
+      customRolePrompts: body.customRolePrompts,
+      customNodePrompt: body.customNodePrompt,
+      hasPreviousRound: effectiveIsReRun
+        ? false
+        : useAuthoritativeHistoryFlow
+          ? true
+          : body.hasPreviousRound,
+      previousRoundSummary: effectiveIsReRun
+        ? undefined
+        : useAuthoritativeHistoryFlow
+          ? authBranchSummary || body.previousRoundSummary
+          : body.previousRoundSummary,
+      hadMediaAssets: effectiveIsReRun
+        ? authoritativeState.session_asset_ledger.some(
+            (a) => a.modality === "image" || a.modality === "audio" || a.modality === "text_doc"
+          )
+        : useAuthoritativeHistoryFlow
+          ? authoritativeState.session_asset_ledger.some(
+              (a) => a.modality === "image" || a.modality === "audio" || a.modality === "text_doc"
+            )
+          : body.hadMediaAssets,
+      hasNewUploads,
+      newUploadModalities,
+      sessionAssetLedger: authoritativeState.session_asset_ledger,
+      activeBranchId: authActiveBranch,
+      activeBranchSummary: authBranchSummary,
+      branchCatalog: effectiveIsReRun
+        ? authoritativeState.branch_catalog
+        : useAuthoritativeHistoryFlow
+          ? authoritativeState.branch_catalog
+          : body.branchCatalog,
+      perceptualCache: { ...authoritativeState.perceptual_cache },
+      resolvedClarificationTargetBranchId: effectiveIsReRun
+        ? undefined
+        : body.resolvedClarificationTargetBranchId,
+      candidateBudgetK: body.candidateBudgetK,
+      frozenResolvedPlan: effectiveIsReRun ? restoredReRunPlan : undefined,
+      disableBrowserInference:
+        !!body.disableBrowserInference || body.capabilities?.webgpu_handover_v3 === false
+    };
+
+    // 3. Run Gateway 3-Step Arbitration & Instantiate DAG FIRST
+    originalEnvelopeSnapshot = structuredClone(envelope);
+    try {
+      dag = await runOrchestrationPipeline(env, envelope, orchestrationOptions);
+    } catch (err: any) {
+      console.error("Orchestration error:", err);
+      const orchestrationStatus = err instanceof TemplateMediaError ? 422 : 500;
+      const safeMsg =
+        err instanceof TemplateMediaError
+          ? err.message
+          : env.ENVIRONMENT === "production"
+            ? "Failed to orchestrate task"
+            : err.message || "Failed to orchestrate task";
+      await releaseLockOnAbort({
+        outcome: "FAILED",
+        failureStatus: orchestrationStatus,
+        failureCode: "orchestration_failed",
+        failureMessage: safeMsg
+      });
+      return new Response(
+        JSON.stringify({
+          error: "orchestration_failed",
+          message: safeMsg
+        }),
+        {
+          status: orchestrationStatus,
+          headers: { "Content-Type": "application/json" }
+        }
+      );
+    }
+  } catch (preExecErr: any) {
+    if (preExecErr instanceof SessionDeletedError) {
       await releaseLockOnAbort({
         outcome: "ABORTED",
         failureStatus: 410,
         failureCode: "session_deleted",
-        failureMessage: err.message
-      });
-      return new Response(JSON.stringify({ error: "session_deleted", message: err.message }), {
-        status: 410,
-        headers: { "Content-Type": "application/json" }
-      });
-    }
-    await releaseLockOnAbort({
-      outcome: "FAILED",
-      failureStatus: 503,
-      failureCode: "storage_unavailable",
-      failureMessage: err?.message || "Storage unavailable"
-    });
-    return new Response(
-      JSON.stringify({
-        error: "storage_unavailable",
-        message: err?.message || "Storage unavailable"
-      }),
-      {
-        status: 503,
-        headers: { "Content-Type": "application/json" }
-      }
-    );
-  }
-
-  const ledgerById = new Map(authoritativeState.session_asset_ledger.map((a) => [a.asset_id, a]));
-  envelope.assets_manifest.forEach((a) => {
-    if (!a.in_memory_text && a.modality === "text_doc") {
-      const hydrated = ledgerById.get(a.asset_id)?.in_memory_text;
-      if (hydrated) a.in_memory_text = hydrated;
-    }
-  });
-
-  const hasServerHistory = authoritativeState.commit_order.length > 0;
-  const isNormalFlow = !body.reRouteMode || body.reRouteMode === "normal";
-  const explicitNewTurnWithCanvasOverrides = body.isReRun === false && !requestedBaseCommitId;
-  const effectiveIsReRun =
-    isReRun ||
-    (!explicitNewTurnWithCanvasOverrides &&
-      hasServerHistory &&
-      (body.reRouteMode === "switch_template" || body.reRouteMode === "switch_model"));
-  const useAuthoritativeHistoryFlow =
-    hasServerHistory && (isNormalFlow || explicitNewTurnWithCanvasOverrides);
-
-  let resolvedBaseCommitId: string | undefined = undefined;
-  let expectedParentCommitId: string | null = null;
-  let expectedBaseRevision: number | null = null;
-  let restoredReRunPlan: any = undefined;
-
-  if (effectiveIsReRun) {
-    const hasUnsubmittedUpload = (envelope.assets_manifest || []).some(
-      (a) => a.is_new === true && !!a.r2_key && !authoritativeState.committed_r2_keys.has(a.r2_key)
-    );
-    if (hasUnsubmittedUpload) {
-      await releaseLockOnAbort({
-        outcome: "ABORTED",
-        failureStatus: 400,
-        failureCode: "rerun_new_upload_forbidden",
-        failureMessage: "画布微调模式禁止夹带未提交的新上传附件。"
+        failureMessage: preExecErr.message
       });
       return new Response(
-        JSON.stringify({
-          error: "rerun_new_upload_forbidden",
-          message: "画布微调模式禁止夹带未提交的新上传附件。"
-        }),
+        JSON.stringify({ error: "session_deleted", message: preExecErr.message }),
         {
-          status: 400,
+          status: 410,
           headers: { "Content-Type": "application/json" }
         }
       );
     }
-
-    resolvedBaseCommitId =
-      requestedBaseCommitId ||
-      authoritativeState.branches[authoritativeState.active_branch_id]?.head_commit_id ||
-      authoritativeState.commit_order[authoritativeState.commit_order.length - 1];
-    const baseCommit = resolvedBaseCommitId
-      ? authoritativeState.commits[resolvedBaseCommitId]
-      : undefined;
-    if (!resolvedBaseCommitId || !baseCommit) {
-      await releaseLockOnAbort({
-        outcome: "FAILED",
-        failureStatus: 409,
-        failureCode: "base_commit_not_found",
-        failureMessage: "指定的基准修订提交不存在，无法执行画布微调。"
-      });
-      return new Response(
-        JSON.stringify({
-          error: "base_commit_not_found",
-          message: "指定的基准修订提交不存在，无法执行画布微调。"
-        }),
-        {
-          status: 409,
-          headers: { "Content-Type": "application/json" }
-        }
-      );
-    }
-    expectedBaseRevision = Number(baseCommit.revision ?? 1);
-    expectedParentCommitId = null;
-
-    // Server-authoritative frozen input & recalled asset restoration BEFORE orchestration (NM-STATE-R05)
-    const restored = await restoreFrozenInputsForBaseCommit(env, {
-      userId: session.userId,
-      sessionId: envelope.session_id,
-      baseCommit,
-      snapshot: authoritativeState,
-      targetLanguage: envelope.constraint_context?.target_language,
-      outputStyle: envelope.constraint_context?.output_style
-    });
-    envelope.instruction_payload = restored.instructionPayload;
-    envelope.round_index = restored.roundIndex;
-    envelope.constraint_context = restored.constraintContext;
-    envelope.assets_manifest = restored.assetsManifest;
-    restoredReRunPlan = restored.frozenResolvedPlan;
-  } else if (useAuthoritativeHistoryFlow) {
-    envelope.assets_manifest = envelope.assets_manifest.filter(
-      (a) =>
-        a.is_new === true ||
-        a.asset_id === "virtual-text-asset" ||
-        ledgerById.has(a.asset_id) ||
-        (!!a.r2_key && authoritativeState.committed_r2_keys.has(a.r2_key))
-    );
-  }
-
-  const hasNewUploads = effectiveIsReRun
-    ? false
-    : (body.hasNewUploads ??
-      envelope.metadata?.has_new_upload ??
-      (envelope.assets_manifest || []).some((a) => a.is_new));
-  const newUploadModalities = effectiveIsReRun
-    ? []
-    : (body.newUploadModalities ??
-      envelope.metadata?.new_upload_modalities ??
-      (envelope.assets_manifest || []).filter((a) => a.is_new).map((a) => a.modality));
-
-  const authActiveBranch = effectiveIsReRun
-    ? authoritativeState.commits[resolvedBaseCommitId!]?.branch_id ||
-      authoritativeState.active_branch_id
-    : useAuthoritativeHistoryFlow
-      ? authoritativeState.active_branch_id
-      : body.activeBranchId;
-  const authBranchSummary = effectiveIsReRun
-    ? undefined
-    : useAuthoritativeHistoryFlow
-      ? authoritativeState.branches[authActiveBranch || "main"]?.last_summary ||
-        body.activeBranchSummary
-      : body.activeBranchSummary;
-
-  const orchestrationOptions: OrchestrationOptions = {
-    reRouteMode: effectiveIsReRun
-      ? body.reRouteMode === "switch_template"
-        ? "switch_template"
-        : "switch_model"
-      : body.reRouteMode,
-    chosenTemplateId: body.chosenTemplateId,
-    chosenRoleModels: body.chosenRoleModels,
-    customRolePrompts: body.customRolePrompts,
-    customNodePrompt: body.customNodePrompt,
-    hasPreviousRound: effectiveIsReRun
-      ? false
-      : useAuthoritativeHistoryFlow
-        ? true
-        : body.hasPreviousRound,
-    previousRoundSummary: effectiveIsReRun
-      ? undefined
-      : useAuthoritativeHistoryFlow
-        ? authBranchSummary || body.previousRoundSummary
-        : body.previousRoundSummary,
-    hadMediaAssets: effectiveIsReRun
-      ? authoritativeState.session_asset_ledger.some(
-          (a) => a.modality === "image" || a.modality === "audio" || a.modality === "text_doc"
-        )
-      : useAuthoritativeHistoryFlow
-        ? authoritativeState.session_asset_ledger.some(
-            (a) => a.modality === "image" || a.modality === "audio" || a.modality === "text_doc"
-          )
-        : body.hadMediaAssets,
-    hasNewUploads,
-    newUploadModalities,
-    sessionAssetLedger: effectiveIsReRun
-      ? authoritativeState.session_asset_ledger
-      : useAuthoritativeHistoryFlow
-        ? authoritativeState.session_asset_ledger
-        : body.sessionAssetLedger,
-    activeBranchId: authActiveBranch,
-    activeBranchSummary: authBranchSummary,
-    branchCatalog: effectiveIsReRun
-      ? authoritativeState.branch_catalog
-      : useAuthoritativeHistoryFlow
-        ? authoritativeState.branch_catalog
-        : body.branchCatalog,
-    perceptualCache: effectiveIsReRun
-      ? { ...authoritativeState.perceptual_cache }
-      : useAuthoritativeHistoryFlow
-        ? { ...authoritativeState.perceptual_cache }
-        : body.perceptualCache,
-    resolvedClarificationTargetBranchId: effectiveIsReRun
-      ? undefined
-      : body.resolvedClarificationTargetBranchId,
-    candidateBudgetK: body.candidateBudgetK,
-    frozenResolvedPlan: effectiveIsReRun ? restoredReRunPlan : body.frozenResolvedPlan,
-    disableBrowserInference:
-      !!body.disableBrowserInference || body.capabilities?.webgpu_handover_v3 === false
-  };
-
-  // 3. Run Gateway 3-Step Arbitration & Instantiate DAG FIRST
-  const originalEnvelopeSnapshot = structuredClone(envelope);
-  let dag;
-  try {
-    dag = await runOrchestrationPipeline(env, envelope, orchestrationOptions);
-  } catch (err: any) {
-    console.error("Orchestration error:", err);
-    const orchestrationStatus = err instanceof TemplateMediaError ? 422 : 500;
-    const safeMsg =
-      err instanceof TemplateMediaError
-        ? err.message
-        : env.ENVIRONMENT === "production"
-          ? "Failed to orchestrate task"
-          : err.message || "Failed to orchestrate task";
+    const safePreMsg =
+      env.ENVIRONMENT === "production"
+        ? "Failed to prepare execution"
+        : preExecErr?.message || "Failed to prepare execution";
     await releaseLockOnAbort({
       outcome: "FAILED",
-      failureStatus: orchestrationStatus,
-      failureCode: "orchestration_failed",
-      failureMessage: safeMsg
+      failureStatus: 500,
+      failureCode: "pre_execution_failed",
+      failureMessage: safePreMsg
     });
     return new Response(
       JSON.stringify({
-        error: "orchestration_failed",
-        message: safeMsg
+        error: "pre_execution_failed",
+        message: safePreMsg
       }),
       {
-        status: orchestrationStatus,
+        status: 500,
         headers: { "Content-Type": "application/json" }
       }
     );
@@ -753,17 +922,17 @@ export async function handleChat(
   let planHash: string | undefined = undefined;
 
   if (!dag.is_security_violation && !dag.is_unreachable && !dag.is_clarification_required) {
-    dag.node_cache_version = 2;
-    dag.browser_media_version = 1;
-    planHash = await computePlanHash(dag, envelope);
-    dag.reasoning_trace.plan_hash = planHash;
-
-    const targetBranchId = dag.reasoning_trace?.target_branch_id || "main";
-    if (!effectiveIsReRun) {
-      expectedParentCommitId = authoritativeState.branches[targetBranchId]?.head_commit_id || null;
-    }
-
     try {
+      dag.node_cache_version = 2;
+      dag.browser_media_version = 1;
+      planHash = await computePlanHash(dag, envelope);
+      dag.reasoning_trace.plan_hash = planHash;
+
+      const targetBranchId = dag.reasoning_trace?.target_branch_id || "main";
+      if (!effectiveIsReRun) {
+        expectedParentCommitId =
+          authoritativeState.branches[targetBranchId]?.head_commit_id || null;
+      }
       const freezeRes = await registerAndFreezeDagRunPlan(env, {
         runId,
         userId: session.userId,
@@ -1135,6 +1304,32 @@ export async function handleChatContinue(
 
   if (!body.continuation_token || !body.status || !body.envelope) {
     return new Response(JSON.stringify({ error: "Missing required continuation parameters" }), {
+      status: 400,
+      headers: { "Content-Type": "application/json" }
+    });
+  }
+  if (body.status !== "success" && body.status !== "candidate_failed") {
+    return new Response(JSON.stringify({ error: "invalid_continuation_status" }), {
+      status: 400,
+      headers: { "Content-Type": "application/json" }
+    });
+  }
+  if (
+    body.client_step_output !== undefined &&
+    body.client_step_output !== null &&
+    typeof body.client_step_output !== "string"
+  ) {
+    return new Response(JSON.stringify({ error: "invalid_client_step_output" }), {
+      status: 400,
+      headers: { "Content-Type": "application/json" }
+    });
+  }
+  if (
+    body.upstream_context !== undefined &&
+    body.upstream_context !== null &&
+    typeof body.upstream_context !== "string"
+  ) {
+    return new Response(JSON.stringify({ error: "invalid_upstream_context" }), {
       status: 400,
       headers: { "Content-Type": "application/json" }
     });

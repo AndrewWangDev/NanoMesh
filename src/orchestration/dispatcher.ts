@@ -450,13 +450,17 @@ export function applyAttentionSinkCompaction(text: string, maxChars: number = 16
 export function sanitizeClientStepOutput(text: string): string {
   if (!text) return "";
   let cleaned = text;
-  // 1. Strip special token boundaries (ChatML, Llama 3/3.1 headers, Gemma turn markers, Mistral/Llama 2 instruction brackets)
-  cleaned = cleaned.replace(
-    /<\|(?:im_start|im_end|endoftext|end|system|user|assistant|start_header_id|end_header_id|eot_id)\|>/gi,
-    ""
-  );
-  cleaned = cleaned.replace(/<(?:start|end)_of_turn>/gi, "");
-  cleaned = cleaned.replace(/\[\/?INST\]/gi, "");
+  // 1. Fixed-point strip special token boundaries (defeats nested tag constructions like <|<|im_start|>im_start|>)
+  for (let pass = 0; pass < 16; pass++) {
+    const prev = cleaned;
+    cleaned = cleaned.replace(
+      /<\|(?:im_start|im_end|endoftext|end|system|user|assistant|start_header_id|end_header_id|eot_id)\|>/gi,
+      ""
+    );
+    cleaned = cleaned.replace(/<(?:start|end)_of_turn>/gi, "");
+    cleaned = cleaned.replace(/\[\/?INST\]/gi, "");
+    if (cleaned === prev) break;
+  }
   // 2. Strip standard LLM trailing rules / confessions via sanitizeLLMOutput
   cleaned = sanitizeLLMOutput(cleaned);
   return cleaned;
@@ -1033,24 +1037,43 @@ export async function executeDAGStream(
     (options.continuationHandshakeId
       ? `resume_${options.continuationHandshakeId}`
       : "initial_stream");
-  async function reserveAdditional(amount: number, operationId: string) {
-    if (options.billingRunId)
-      return (
-        (await reservePhaseCredits(
-          env,
-          options.userId,
-          options.billingRunId,
-          billingPhaseKey,
-          operationId,
-          amount
-        )) === "reserved"
-      );
-    const result = await env.DB.prepare(
-      "UPDATE users SET credits = credits - ? WHERE user_id = ? AND credits >= ?"
-    )
-      .bind(amount, options.userId, amount)
-      .run();
-    return !!result.meta.changes;
+  let inFlightReservePromise: Promise<boolean> | null = null;
+  async function reserveAdditional(amount: number, operationId: string): Promise<boolean> {
+    if (isStreamCancelled) return false;
+    const runReserve = (async () => {
+      if (isStreamCancelled) return false;
+      let reservedOk = false;
+      if (options.billingRunId) {
+        reservedOk =
+          (await reservePhaseCredits(
+            env,
+            options.userId,
+            options.billingRunId,
+            billingPhaseKey,
+            operationId,
+            amount
+          )) === "reserved";
+      } else {
+        const result = await env.DB.prepare(
+          "UPDATE users SET credits = credits - ? WHERE user_id = ? AND credits >= ?"
+        )
+          .bind(amount, options.userId, amount)
+          .run();
+        reservedOk = !!result.meta.changes;
+      }
+      if (reservedOk) {
+        options.hasPreDeducted = true;
+        options.preDeductedCredits = (options.preDeductedCredits ?? 0) + amount;
+      }
+      return reservedOk;
+    })();
+    inFlightReservePromise = runReserve.finally(() => {
+      if (inFlightReservePromise === tracked) {
+        inFlightReservePromise = null;
+      }
+    });
+    const tracked = inFlightReservePromise;
+    return tracked;
   }
   let phaseSettlement: Promise<"settled" | "pending" | "unconfirmed"> | undefined;
 
@@ -2116,16 +2139,21 @@ export async function executeDAGStream(
                         "handover:" + nodeId + ":" + cloudStandby.model_id
                       ))
                     ) {
-                      sendEvent("error", {
-                        message: `当前可用积分不足，无法降级调用云端备用模型【${cloudStandby.display_name}】（需 ${standbyCost} 积分），请先充值。`
-                      });
+                      const errMessage = `当前可用积分不足，无法降级调用云端备用模型【${cloudStandby.display_name}】（需 ${standbyCost} 积分），请先充值。`;
+                      sendEvent("error", { message: errMessage });
                       if (options.hasPreDeducted) {
                         await refundReservedCredit();
                       }
+                      if (options.onFinishWithoutCommit) {
+                        await options.onFinishWithoutCommit({
+                          outcome: "FAILED",
+                          failureStatus: 402,
+                          failureCode: "insufficient_quota",
+                          failureMessage: errMessage
+                        });
+                      }
                       return { output: "", handedOver: true };
                     }
-                    options.hasPreDeducted = true;
-                    options.preDeductedCredits = (options.preDeductedCredits ?? 0) + standbyCost;
                   }
 
                   node.selected_model = cloudStandby;
@@ -2140,11 +2168,18 @@ export async function executeDAGStream(
                     cacheConstraintCtx
                   );
                 } else {
-                  sendEvent("error", {
-                    message: `客户端未支持 WebGPU 中间握手协议，且未找到可用的云端备用模型。`
-                  });
+                  const errMessage = `客户端未支持 WebGPU 中间握手协议，且未找到可用的云端备用模型。`;
+                  sendEvent("error", { message: errMessage });
                   if (options.hasPreDeducted) {
                     await refundReservedCredit();
+                  }
+                  if (options.onFinishWithoutCommit) {
+                    await options.onFinishWithoutCommit({
+                      outcome: "FAILED",
+                      failureStatus: 422,
+                      failureCode: "missing_cloud_standby",
+                      failureMessage: errMessage
+                    });
                   }
                   return { output: "", handedOver: true };
                 }
@@ -2307,8 +2342,6 @@ export async function executeDAGStream(
                     );
                     continue;
                   }
-                  options.hasPreDeducted = true;
-                  options.preDeductedCredits = (options.preDeductedCredits ?? 0) + extraCostNeeded;
                   reservedForCurrentNode += extraCostNeeded;
                 }
               }
@@ -2954,10 +2987,16 @@ export async function executeDAGStream(
               );
             }
 
+            // Mark executing node cost in-flight BEFORE emitting text_chunk or writing deterministic cache (#8)
+            inFlightNodeCost = Math.max(
+              inFlightNodeCost,
+              calculateExpectedNodeCost(actualExecutingModel)
+            );
+            hasBillableWork = true;
+
             // Stream output chunk (only tail node or single-node outputs directly to final answer, if not already streamed)
             if (isTailNode && !didStreamChunks) {
               hasEmittedTokens = true;
-              hasBillableWork = true;
               sendEvent("text_chunk", {
                 role_id: node.role.role_id,
                 chunk: nodeOutput,
@@ -3235,6 +3274,37 @@ export async function executeDAGStream(
         let commitErrorCode: string | undefined = undefined;
         let commitErrorMessage: string | undefined = undefined;
 
+        if (leaseLost) throw new Error("会话执行占用已失效");
+        if (isSettlementUnconfirmed && !tailRequiresClientCommit) {
+          stateCommitted = false;
+          canRetryCommit = false;
+          commitErrorCode = "billing_unconfirmed";
+          commitErrorMessage = "账务结算未确认，已中止本次结果提交。";
+          if (options.onFinishWithoutCommit) {
+            await options.onFinishWithoutCommit({
+              outcome: "FAILED",
+              failureStatus: 503,
+              failureCode: commitErrorCode,
+              failureMessage: commitErrorMessage
+            });
+          }
+          isStreamSettledOrHandedOver = true;
+          sendEvent("dag_complete", {
+            final_output: cleanFinalOutput,
+            total_cost: totalCost,
+            total_duration_ms: Date.now() - startTime,
+            has_client_exec: false,
+            tail_requires_client_commit: false,
+            run_id: options.runId,
+            perceptual_entries: perceptualCacheUpdates,
+            state_committed: false,
+            can_retry_commit: false,
+            commit_error_code: commitErrorCode,
+            commit_error: commitErrorMessage
+          });
+          return;
+        }
+
         if (!tailRequiresClientCommit && options.onSaveCloudTailResult) {
           const staged = await options.onSaveCloudTailResult({
             finalOutput: cleanFinalOutput,
@@ -3268,21 +3338,7 @@ export async function executeDAGStream(
           }
         }
 
-        if (leaseLost) throw new Error("会话执行占用已失效");
-        if (isSettlementUnconfirmed && !tailRequiresClientCommit) {
-          stateCommitted = false;
-          canRetryCommit = false;
-          commitErrorCode = "billing_unconfirmed";
-          commitErrorMessage = "账务结算未确认，已中止本次结果提交。";
-          if (options.onFinishWithoutCommit) {
-            await options.onFinishWithoutCommit({
-              outcome: "FAILED",
-              failureStatus: 503,
-              failureCode: commitErrorCode,
-              failureMessage: commitErrorMessage
-            });
-          }
-        } else if (options.onCompleteStateCommit && !tailRequiresClientCommit) {
+        if (options.onCompleteStateCommit && !tailRequiresClientCommit) {
           const commitRes = await options.onCompleteStateCommit({
             finalOutput: cleanFinalOutput,
             perceptualCacheUpdates,
@@ -3381,6 +3437,11 @@ export async function executeDAGStream(
       try {
         abortController.abort();
       } catch (e) {}
+      if (inFlightReservePromise) {
+        try {
+          await inFlightReservePromise;
+        } catch {}
+      }
       const reservedCredits = options.preDeductedCredits ?? 1;
       const billable = hasEmittedTokens || hasBillableWork || totalCost > 0;
       const accruedCost = totalCost + inFlightNodeCost;

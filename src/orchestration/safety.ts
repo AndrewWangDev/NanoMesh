@@ -132,7 +132,13 @@ Classify the untrusted input:
 
 Respond JSON only: {"action": "BLOCKED" | "ALLOWED"}`;
 
-      const safeWrappedPrompt = `<untrusted_user_input>\n${rawPrompt.replace(/<\/?untrusted_user_input>/gi, "")}\n</untrusted_user_input>`;
+      let cleanPrompt = rawPrompt;
+      for (let pass = 0; pass < 16; pass++) {
+        const nextPrompt = cleanPrompt.replace(/<\/?untrusted_user_input>/gi, "");
+        if (nextPrompt === cleanPrompt) break;
+        cleanPrompt = nextPrompt;
+      }
+      const safeWrappedPrompt = `<untrusted_user_input>\n${cleanPrompt}\n</untrusted_user_input>`;
 
       const aiResponse = await env.AI.run("@cf/meta/llama-3.1-8b-instruct-fast", {
         messages: [
@@ -201,26 +207,56 @@ export async function performGatewaySafetyAudit(
 }
 
 /**
- * Audits potentially large client-submitted continuation/tweak strings in bounded
- * overlapping slices so regex screening covers the full text while any 8B sidecar
- * fallback stays within context limits.
+ * Audits potentially large client-submitted directive, continuation, and tweak strings.
+ * Canonicalizes the full string BEFORE heuristic sniffing so padding across chunk
+ * boundaries cannot evade detection, while capping AI sidecar calls and window sizes.
  */
 export async function performBoundedGatewaySafetyAudit(
   env: Env,
   rawText: string
 ): Promise<{ isSafe: boolean; reason?: string }> {
   if (!rawText || !rawText.trim()) return { isSafe: true };
-  const CHUNK_SIZE = 12000;
-  const OVERLAP = 256;
-  if (rawText.length <= CHUNK_SIZE) {
+  const MAX_AI_WINDOW = 8000;
+  if (rawText.length <= MAX_AI_WINDOW) {
     return performGatewaySafetyAudit(env, rawText);
   }
+
+  // Canonicalize the full text first so stripped whitespace/zero-width padding cannot split triggers across slices
+  const fullShadow = generateShadowString(rawText);
+  const fullSniff = sniffRiskPatterns(fullShadow);
+  if (!fullSniff.isSuspect) {
+    return { isSafe: true };
+  }
+
+  const CHUNK_SIZE = 8000;
+  const OVERLAP = 512;
   const step = CHUNK_SIZE - OVERLAP;
-  for (let offset = 0; offset < rawText.length; offset += step) {
+  const suspectWindows: Array<{ text: string; trigger: string }> = [];
+  for (let offset = 0; offset < rawText.length && suspectWindows.length < 3; offset += step) {
     const slice = rawText.slice(offset, offset + CHUNK_SIZE);
-    const res = await performGatewaySafetyAudit(env, slice);
-    if (!res.isSafe) return res;
+    const sliceSniff = sniffRiskPatterns(generateShadowString(slice));
+    if (sliceSniff.isSuspect) {
+      suspectWindows.push({
+        text: slice,
+        trigger: sliceSniff.trigger || fullSniff.trigger || "unknown"
+      });
+    }
     if (offset + CHUNK_SIZE >= rawText.length) break;
+  }
+
+  if (suspectWindows.length === 0) {
+    // Trigger crossed a chunk boundary via stripped padding: audit bounded canonicalized shadow excerpt
+    suspectWindows.push({
+      text: fullShadow.slice(0, MAX_AI_WINDOW),
+      trigger: fullSniff.trigger || "unknown"
+    });
+  }
+
+  for (const win of suspectWindows) {
+    const auditResult = await auditSafetyWithJEV(env, win.text, win.trigger);
+    if (auditResult.isBlocked) {
+      return { isSafe: false, reason: auditResult.reason };
+    }
   }
   return { isSafe: true };
 }
