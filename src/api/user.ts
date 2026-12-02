@@ -14,7 +14,7 @@ export async function handleUpdateProfile(req: Request, env: Env) {
   const body: any = await safeJsonBody(req);
   const { username } = body;
 
-  if (!username || !/^[a-zA-Z0-9_-]{3,20}$/.test(username)) {
+  if (typeof username !== "string" || !/^[a-zA-Z0-9_-]{3,20}$/.test(username)) {
     return Response.json({ error: "error.invalidUsernameFormat" }, { status: 400 });
   }
 
@@ -44,7 +44,7 @@ export async function handleUpdatePassword(req: Request, env: Env) {
   const { oldPassword, newPassword } = body;
 
   if (
-    !newPassword ||
+    typeof newPassword !== "string" ||
     newPassword.length < 8 ||
     newPassword.length > 64 ||
     !/[a-zA-Z]/.test(newPassword) ||
@@ -62,7 +62,7 @@ export async function handleUpdatePassword(req: Request, env: Env) {
   if (!user) return Response.json({ error: "error.userNotFound" }, { status: 404 });
 
   if (user.password_hash) {
-    if (!oldPassword) {
+    if (typeof oldPassword !== "string" || !oldPassword) {
       return Response.json({ error: "error.oldPasswordRequired" }, { status: 400 });
     }
     // Rate-limit online oldPassword guesses per user (max 5 attempts / 15-min bucket)
@@ -198,7 +198,7 @@ export async function handleUpdateAvatar(req: Request, env: Env, ctx?: Execution
     return Response.json({ error: "error.unsupportedFile" }, { status: 400 });
   }
 
-  const objectKey = `avatars/${session.userId}_${Date.now()}.${extension}`;
+  const objectKey = `avatars/${session.userId}_${Date.now()}_${crypto.randomUUID().slice(0, 8)}.${extension}`;
 
   await env.R2.put(objectKey, file.stream(), {
     httpMetadata: {
@@ -262,7 +262,41 @@ export async function handleDeleteAccount(req: Request, env: Env) {
     return Response.json({ error: "error.hasFrozenCredits" }, { status: 400 });
   }
 
-  // 2. Hash fingerprints (email and oauth_id)
+  // 2. Fetch OAuth bindings BEFORE anonymizing user record so tombstones still cover them
+  const bindings = await env.DB.prepare(
+    "SELECT provider, provider_id FROM user_oauth_bindings WHERE user_id = ?"
+  )
+    .bind(session.userId)
+    .all<{ provider: string; provider_id: string }>();
+
+  // 3. Atomic gated anonymization BEFORE tombstones & cascading deletes so concurrent
+  //    reservations/pending settlements cannot be bypassed or orphaned (D1 batch doesn't abort on 0 changes)
+  const anonRes = await env.DB.prepare(
+    `
+      UPDATE users 
+      SET email = 'deleted_' || user_id, 
+          oauth_id = NULL, 
+          oauth_provider = NULL, 
+          username = 'del_' || substr(user_id, 1, 12), 
+          password_hash = NULL, 
+          avatar_url = NULL, 
+          referral_code = NULL, 
+          credits = 0,
+          token_version = token_version + 1
+      WHERE user_id = ?
+        AND email NOT LIKE 'deleted_%'
+        AND COALESCE(frozen_credits, 0) <= 0
+        AND NOT EXISTS (SELECT 1 FROM pending_billing_settlements WHERE user_id = ?)
+        AND NOT EXISTS (SELECT 1 FROM phase_reservations WHERE user_id = ?)
+    `
+  )
+    .bind(session.userId, session.userId, session.userId)
+    .run();
+  if (!anonRes.meta?.changes) {
+    return Response.json({ error: "error.hasFrozenCredits" }, { status: 400 });
+  }
+
+  // 4. Hash fingerprints (email and oauth_id) and insert tombstones (with in-memory Set deduplication)
   const encoder = new TextEncoder();
   const persistentSalt = getPersistentSalt(env);
   const emailData = encoder.encode(user.email + persistentSalt);
@@ -271,7 +305,6 @@ export async function handleDeleteAccount(req: Request, env: Env) {
     .map((b) => b.toString(16).padStart(2, "0"))
     .join("");
 
-  // 3. Insert tombstone (with in-memory Set deduplication & INSERT OR IGNORE idempotency)
   const tombstoneHashes = new Set<string>();
   tombstoneHashes.add(emailHash);
   await env.DB.prepare(
@@ -280,11 +313,6 @@ export async function handleDeleteAccount(req: Request, env: Env) {
     .bind(emailHash)
     .run();
 
-  const bindings = await env.DB.prepare(
-    "SELECT provider, provider_id FROM user_oauth_bindings WHERE user_id = ?"
-  )
-    .bind(session.userId)
-    .all<{ provider: string; provider_id: string }>();
   if (bindings.results && bindings.results.length > 0) {
     for (const b of bindings.results) {
       const oauthData = encoder.encode(`${b.provider}:${b.provider_id}` + persistentSalt);
@@ -319,24 +347,9 @@ export async function handleDeleteAccount(req: Request, env: Env) {
     }
   }
 
-  // 4. In-place anonymization & full multi-tenant session/cache erasure (GDPR & PLAN-07/REV-06)
+  // 5. Full multi-tenant session/cache erasure (GDPR & PLAN-07/REV-06)
   const r2Prefixes = [`tmp/${session.userId}/`, `avatars/${session.userId}_`];
   await env.DB.batch([
-    env.DB.prepare(
-      `
-      UPDATE users 
-      SET email = 'deleted_' || user_id, 
-          oauth_id = NULL, 
-          oauth_provider = NULL, 
-          username = 'del_' || substr(user_id, 1, 12), 
-          password_hash = NULL, 
-          avatar_url = NULL, 
-          referral_code = NULL, 
-          credits = 0,
-          token_version = token_version + 1
-      WHERE user_id = ?
-    `
-    ).bind(session.userId),
     env.DB.prepare(
       `INSERT INTO pending_r2_deletions (delete_id, user_id, session_id, r2_key)
        SELECT lower(hex(randomblob(16))), user_id, session_id, r2_key

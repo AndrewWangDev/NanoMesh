@@ -321,15 +321,29 @@ export async function handleChatUpload(
   }
   const formData = parsedMultipart.formData;
 
-  const file = formData.get("file") as File | null;
-  const modality = (formData.get("modality") as string) || "image";
-
-  if (!file) {
-    return new Response(JSON.stringify({ error: "Missing file payload" }), {
+  const rawFile = formData.get("file");
+  const rawModality = formData.get("modality");
+  if (rawModality !== null && typeof rawModality !== "string") {
+    return new Response(JSON.stringify({ error: "Invalid modality parameter" }), {
       status: 400,
       headers: { "Content-Type": "application/json" }
     });
   }
+  const modality = (rawModality as string | null) || "image";
+
+  if (
+    !rawFile ||
+    typeof rawFile === "string" ||
+    typeof (rawFile as File).stream !== "function" ||
+    !Number.isFinite((rawFile as File).size) ||
+    (rawFile as File).size < 1
+  ) {
+    return new Response(JSON.stringify({ error: "Missing or empty file payload" }), {
+      status: 400,
+      headers: { "Content-Type": "application/json" }
+    });
+  }
+  const file = rawFile as File;
 
   if (file.size > MAX_CHAT_FILE_SIZE) {
     return new Response(

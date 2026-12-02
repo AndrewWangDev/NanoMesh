@@ -311,6 +311,9 @@ export async function parseAttestationObject(attestationObjectBytes: Uint8Array)
   if (!(flags & 0x40)) {
     throw new Error("Attested credential data missing in authData");
   }
+  if (authData.length < 55) {
+    throw new Error("Invalid authData length for attested credential data");
+  }
 
   const aaguidBytes = authData.slice(37, 53);
   let aaguid = "";
@@ -320,11 +323,24 @@ export async function parseAttestationObject(attestationObjectBytes: Uint8Array)
   }
 
   const credLen = view.getUint16(53);
+  if (55 + credLen >= authData.length) {
+    throw new Error("Invalid credentialId length in authData");
+  }
   const credentialId = authData.slice(55, 55 + credLen);
 
   const coseKeyBytes = authData.slice(55 + credLen);
   const { value: coseMap, bytesRead: coseBytesRead } = decodeCbor(coseKeyBytes);
-  if (coseBytesRead !== coseKeyBytes.byteLength) {
+  const hasExtensionData = Boolean(flags & 0x80);
+  if (hasExtensionData) {
+    const extBytes = coseKeyBytes.slice(coseBytesRead);
+    if (extBytes.byteLength === 0) {
+      throw new Error("Missing WebAuthn extension data");
+    }
+    const { value: extMap, bytesRead: extBytesRead } = decodeCbor(extBytes);
+    if (!(extMap instanceof Map) || extBytesRead !== extBytes.byteLength) {
+      throw new Error("Trailing bytes in COSE key extension data");
+    }
+  } else if (coseBytesRead !== coseKeyBytes.byteLength) {
     throw new Error("Trailing bytes in COSE key");
   }
   if (!(coseMap instanceof Map)) {

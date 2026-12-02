@@ -119,7 +119,18 @@ export async function handleRedeem(
     return Response.json({ error: "error.redeem.empty" }, { status: 400 });
   }
 
-  // 1. Atomic + historical rate-limit check: prevent concurrent TOCTOU bursts and 5 failed attempts / 10m
+  // 1. Historical lockout check first so locked users do not waste concurrency slots
+  const recentFails = await env.DB.prepare(
+    "SELECT COUNT(*) as count FROM redeem_attempts WHERE user_id = ? AND created_at > datetime('now', '-10 minutes')"
+  )
+    .bind(session.userId)
+    .first<{ count: number }>();
+
+  if (recentFails && recentFails.count >= 5) {
+    return Response.json({ error: "error.redeem.rateLimited" }, { status: 429 });
+  }
+
+  // Atomic burst limit check: prevent concurrent TOCTOU bursts while allowing >10 valid redemptions
   const window10m = Math.floor(Date.now() / (10 * 60 * 1000));
   const redeemTryKey = `redeem_try_${window10m}_${session.userId}`;
   const existingTries = await env.DB.prepare("SELECT value FROM system_counters WHERE key = ?")
@@ -134,16 +145,6 @@ export async function handleRedeem(
     .bind(redeemTryKey)
     .run();
   if (!trySlot.meta?.changes) {
-    return Response.json({ error: "error.redeem.rateLimited" }, { status: 429 });
-  }
-
-  const recentFails = await env.DB.prepare(
-    "SELECT COUNT(*) as count FROM redeem_attempts WHERE user_id = ? AND created_at > datetime('now', '-10 minutes')"
-  )
-    .bind(session.userId)
-    .first<{ count: number }>();
-
-  if (recentFails && recentFails.count >= 5) {
     return Response.json({ error: "error.redeem.rateLimited" }, { status: 429 });
   }
 
@@ -249,6 +250,12 @@ export async function handleRedeem(
       .run();
     return Response.json({ error: "error.redeem.used" }, { status: 409 });
   }
+
+  // Release burst try slot on legitimate successful redemption
+  await env.DB.prepare("UPDATE system_counters SET value = MAX(value - 1, 0) WHERE key = ?")
+    .bind(redeemTryKey)
+    .run()
+    .catch(() => {});
 
   // Query updated balance
   const updatedUser = await env.DB.prepare("SELECT credits FROM users WHERE user_id = ?")

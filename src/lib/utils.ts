@@ -47,7 +47,8 @@ export class PayloadTooLargeError extends Error {
 
 function createByteBoundedStream(
   body: ReadableStream<Uint8Array>,
-  maxBytes: number
+  maxBytes: number,
+  state?: { exceeded: boolean }
 ): ReadableStream<Uint8Array> {
   const reader = body.getReader();
   let totalBytes = 0;
@@ -61,6 +62,7 @@ function createByteBoundedStream(
       if (value) {
         totalBytes += value.byteLength;
         if (totalBytes > maxBytes) {
+          if (state) state.exceeded = true;
           await reader.cancel().catch(() => {});
           controller.error(new PayloadTooLargeError());
           return;
@@ -142,12 +144,17 @@ export async function parseMultipartWithLimit(
       return { ok: false, status: 400 };
     }
   }
+  const limitState = { exceeded: false };
   try {
-    const bounded = createByteBoundedStream(request.body, maxBytes);
+    const bounded = createByteBoundedStream(request.body, maxBytes, limitState);
     const formData = await new Response(bounded, { headers: request.headers }).formData();
     return { ok: true, formData };
   } catch (err: any) {
-    if (err instanceof PayloadTooLargeError || err?.cause instanceof PayloadTooLargeError) {
+    if (
+      limitState.exceeded ||
+      err instanceof PayloadTooLargeError ||
+      err?.cause instanceof PayloadTooLargeError
+    ) {
       return { ok: false, status: 413 };
     }
     return { ok: false, status: 400 };

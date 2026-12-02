@@ -323,20 +323,63 @@ export async function handleAdminSendNotification(req: Request, env: Env): Promi
   if (actionType === "none") {
     actionPayload = undefined;
   } else if (actionType === "url") {
-    if (
+    const hasControlOrBackslash =
       !actionPayload ||
-      (!actionPayload.startsWith("https://") &&
-        (!actionPayload.startsWith("/") ||
-          actionPayload.startsWith("//") ||
-          actionPayload.startsWith("/\\")))
-    ) {
+      actionPayload.includes("\\") ||
+      [...actionPayload].some((ch) => {
+        const code = ch.charCodeAt(0);
+        return code < 32 || code === 127;
+      });
+    let isValidSafeUrl = false;
+    if (!hasControlOrBackslash && actionPayload) {
+      if (actionPayload.startsWith("https://")) {
+        try {
+          const parsed = new URL(actionPayload);
+          isValidSafeUrl =
+            parsed.protocol === "https:" &&
+            parsed.hostname.length > 0 &&
+            !parsed.username &&
+            !parsed.password;
+        } catch {
+          isValidSafeUrl = false;
+        }
+      } else if (actionPayload.startsWith("/") && !actionPayload.startsWith("//")) {
+        try {
+          const parsed = new URL(actionPayload, "https://nanomesh.local");
+          isValidSafeUrl = parsed.origin === "https://nanomesh.local";
+        } catch {
+          isValidSafeUrl = false;
+        }
+      }
+    }
+    if (!isValidSafeUrl) {
       return Response.json(
-        { error: "Notification URL actionPayload must start with https:// or /" },
+        { error: "Notification URL actionPayload must be a safe https:// URL or relative path" },
         { status: 400 }
       );
     }
   } else if (actionType === "route") {
-    if (!actionPayload || /^\s*javascript:/i.test(actionPayload)) {
+    let validRoute = false;
+    if (actionPayload) {
+      try {
+        const parsedRoute = JSON.parse(actionPayload);
+        if (parsedRoute && typeof parsedRoute === "object" && !Array.isArray(parsedRoute)) {
+          if (parsedRoute.modal === "recharge") {
+            validRoute = true;
+          } else if (
+            parsedRoute.modal === "settings" &&
+            (parsedRoute.tab === undefined ||
+              (typeof parsedRoute.tab === "string" &&
+                /^[a-zA-Z0-9_-]{1,32}$/.test(parsedRoute.tab)))
+          ) {
+            validRoute = true;
+          }
+        }
+      } catch {
+        validRoute = false;
+      }
+    }
+    if (!validRoute) {
       return Response.json({ error: "Invalid route actionPayload" }, { status: 400 });
     }
   }

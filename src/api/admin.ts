@@ -1,5 +1,5 @@
 import type { Env } from "../types";
-import { safeJsonBody, safeParseInt } from "../lib/utils";
+import { safeJsonBody, safeParseInt, sanitizeUploadFilename } from "../lib/utils";
 import { signJWT, verifyJWT } from "../auth/jwt";
 import { AwsClient } from "aws4fetch";
 import { getCloudflareAccountId, getSinglePresignedPutUrl } from "../lib/r2s3";
@@ -125,50 +125,7 @@ export async function handleAdminLogin(
     });
   }
 
-  // Atomic + historical rate limit: 5 failed attempts per IP & 20 global attempts per 15m window
-  const window15m = Math.floor(Date.now() / (15 * 60 * 1000));
-  const adminIpTryKey = `admin_ip_try_${window15m}_${ip}`;
-  const adminGlobalTryKey = `admin_global_try_${window15m}`;
-  const [ipTryRow, globalTryRow] = await Promise.all([
-    env.DB.prepare("SELECT value FROM system_counters WHERE key = ?")
-      .bind(adminIpTryKey)
-      .first<{ value: number }>(),
-    env.DB.prepare("SELECT value FROM system_counters WHERE key = ?")
-      .bind(adminGlobalTryKey)
-      .first<{ value: number }>()
-  ]);
-  if ((ipTryRow && ipTryRow.value >= 10) || (globalTryRow && globalTryRow.value >= 30)) {
-    return new Response(
-      JSON.stringify({ error: "Too many failed login attempts. Please wait 15 minutes." }),
-      {
-        status: 429,
-        headers: { "Content-Type": "application/json" }
-      }
-    );
-  }
-  const [ipSlot, globalSlot] = await Promise.all([
-    env.DB.prepare(
-      "INSERT INTO system_counters (key, value) VALUES (?, 1) ON CONFLICT(key) DO UPDATE SET value = value + 1 WHERE system_counters.value < 10"
-    )
-      .bind(adminIpTryKey)
-      .run(),
-    env.DB.prepare(
-      "INSERT INTO system_counters (key, value) VALUES (?, 1) ON CONFLICT(key) DO UPDATE SET value = value + 1 WHERE system_counters.value < 30"
-    )
-      .bind(adminGlobalTryKey)
-      .run()
-  ]);
-  if (!ipSlot.meta?.changes || !globalSlot.meta?.changes) {
-    return new Response(
-      JSON.stringify({ error: "Too many failed login attempts. Please wait 15 minutes." }),
-      {
-        status: 429,
-        headers: { "Content-Type": "application/json" }
-      }
-    );
-  }
-
-  // Rate limit: 5 failed attempts per IP in last 15 minutes
+  // Historical per-IP failure lockout check first (5 failed attempts / 15m)
   const failRecord = await env.DB.prepare(
     "SELECT COUNT(*) as count FROM admin_login_attempts WHERE ip = ? AND created_at > datetime('now', '-15 minutes')"
   )
@@ -176,6 +133,36 @@ export async function handleAdminLogin(
     .first<{ count: number }>();
 
   if (failRecord && failRecord.count >= 5) {
+    return new Response(
+      JSON.stringify({ error: "Too many failed login attempts. Please wait 15 minutes." }),
+      {
+        status: 429,
+        headers: { "Content-Type": "application/json" }
+      }
+    );
+  }
+
+  // Atomic per-IP burst slot (prevents concurrent TOCTOU bursts without a low global unauthenticated lockout)
+  const window15m = Math.floor(Date.now() / (15 * 60 * 1000));
+  const adminIpTryKey = `admin_ip_try_${window15m}_${ip}`;
+  const ipTryRow = await env.DB.prepare("SELECT value FROM system_counters WHERE key = ?")
+    .bind(adminIpTryKey)
+    .first<{ value: number }>();
+  if (ipTryRow && ipTryRow.value >= 10) {
+    return new Response(
+      JSON.stringify({ error: "Too many failed login attempts. Please wait 15 minutes." }),
+      {
+        status: 429,
+        headers: { "Content-Type": "application/json" }
+      }
+    );
+  }
+  const ipSlot = await env.DB.prepare(
+    "INSERT INTO system_counters (key, value) VALUES (?, 1) ON CONFLICT(key) DO UPDATE SET value = value + 1 WHERE system_counters.value < 10"
+  )
+    .bind(adminIpTryKey)
+    .run();
+  if (!ipSlot.meta?.changes) {
     return new Response(
       JSON.stringify({ error: "Too many failed login attempts. Please wait 15 minutes." }),
       {
@@ -199,13 +186,10 @@ export async function handleAdminLogin(
     });
   }
 
-  // Clear failed attempts and release current-window try slots on successful authentication
+  // Clear failed attempts and release current-window IP try slot on successful authentication
   await Promise.all([
     env.DB.prepare("DELETE FROM admin_login_attempts WHERE ip = ?").bind(ip).run(),
-    env.DB.prepare("DELETE FROM system_counters WHERE key = ?").bind(adminIpTryKey).run(),
-    env.DB.prepare("UPDATE system_counters SET value = MAX(value - 1, 0) WHERE key = ?")
-      .bind(adminGlobalTryKey)
-      .run()
+    env.DB.prepare("DELETE FROM system_counters WHERE key = ?").bind(adminIpTryKey).run()
   ]);
 
   const adminSecret = await getAdminSigningSecret(env);
@@ -1066,9 +1050,12 @@ export async function handleAdminUploadLightNode(request: Request, env: Env): Pr
   const session = await getAdminSession(request, env);
   if (!session) return new Response("Unauthorized", { status: 401 });
 
-  const body = (await safeJsonBody(request)) as { filename?: string; file_size?: number };
-  const filename = (body.filename || "").replace(/[^a-zA-Z0-9_\-\.]/g, "_");
-  if (!filename || filename === "." || filename === ".." || filename.includes("..")) {
+  const body = (await safeJsonBody(request)) as { filename?: unknown; file_size?: unknown };
+  if (typeof body.filename !== "string") {
+    return Response.json({ error: "Invalid filename" }, { status: 400 });
+  }
+  const filename = sanitizeUploadFilename(body.filename, "");
+  if (!filename) {
     return Response.json({ error: "Invalid filename" }, { status: 400 });
   }
   const allowedExt = /\.(onnx|json|bin|wasm|txt|safetensors)$/i;
@@ -1768,6 +1755,46 @@ export async function handleAdminDownload(request: Request, env: Env): Promise<R
   return Response.json({ url: req.url });
 }
 
+async function demoteLiveModelWithTemplateCheck(
+  env: Env,
+  liveModelId: string | null | undefined,
+  cascadeDisable: boolean
+): Promise<Response | null> {
+  if (!liveModelId) return null;
+  const liveNode = await env.DB.prepare("SELECT status FROM models WHERE model_id = ?")
+    .bind(liveModelId)
+    .first<{ status: string }>();
+  let cascadeStmts: D1PreparedStatement[] = [];
+  if (liveNode?.status === "active") {
+    const affectedTemplates = await findImpactedActiveTemplates(env, liveModelId, null);
+    if (affectedTemplates.length > 0 && !cascadeDisable) {
+      const names = affectedTemplates.map((t) => `${t.name_zh}(${t.template_id})`).join("、");
+      return Response.json(
+        {
+          error: `下线或停用模型「${liveModelId}」将导致以下已启用工作流模板失去唯一胜任节点而无法执行：${names}。请先配置替代节点，或确认同时停用受影响模板`,
+          code: "DEPENDENT_TEMPLATES_AFFECTED",
+          affected_templates: affectedTemplates
+        },
+        { status: 409 }
+      );
+    }
+    cascadeStmts = affectedTemplates.map((t) =>
+      env.DB.prepare("UPDATE dag_templates SET status = 'disabled' WHERE template_id = ?").bind(
+        t.template_id
+      )
+    );
+  }
+  const disableModelStmt = env.DB.prepare(
+    "UPDATE models SET status = 'disabled', updated_at = datetime('now') WHERE model_id = ?"
+  ).bind(liveModelId);
+  if (cascadeStmts.length > 0) {
+    await env.DB.batch([disableModelStmt, ...cascadeStmts]);
+  } else {
+    await disableModelStmt.run();
+  }
+  return null;
+}
+
 export async function handleAdminUpdateModel(request: Request, env: Env): Promise<Response> {
   const session = await getAdminSession(request, env);
   if (!session) return new Response("Unauthorized", { status: 401 });
@@ -1785,6 +1812,7 @@ export async function handleAdminUpdateModel(request: Request, env: Env): Promis
       auth_mode?: string;
       api_format?: string;
       auth_secret?: string;
+      cascade_disable_templates?: boolean;
     };
     if (!body.status || !["pending", "approved", "published", "rejected"].includes(body.status)) {
       return Response.json(
@@ -1802,7 +1830,7 @@ export async function handleAdminUpdateModel(request: Request, env: Env): Promis
 
     if (
       body.status === "published" &&
-      (model.status === "approved" || model.status === "pending")
+      (model.status === "approved" || model.status === "pending" || model.status === "published")
     ) {
       const liveModelId = model.live_model_id || "um-" + id;
       const existingModel = model.live_model_id
@@ -1849,6 +1877,15 @@ export async function handleAdminUpdateModel(request: Request, env: Env): Promis
       );
       if (endpointErr) {
         return Response.json({ error: endpointErr }, { status: 400 });
+      }
+      const credErr = validateNodeActivationCredentials({
+        status: "active",
+        authMode,
+        authSecret,
+        env
+      });
+      if (credErr) {
+        return Response.json({ error: credErr }, { status: 400 });
       }
 
       // Use ON CONFLICT to gracefully handle re-publishing previously published/taken-down models
@@ -1912,14 +1949,13 @@ export async function handleAdminUpdateModel(request: Request, env: Env): Promis
         });
       }
     } else if (body.status === "approved" && model.status === "published") {
-      // Take down / unpublish
-      if (model.live_model_id) {
-        await env.DB.prepare(
-          "UPDATE models SET status = 'disabled', updated_at = datetime('now') WHERE model_id = ?"
-        )
-          .bind(model.live_model_id)
-          .run();
-      }
+      // Take down / unpublish (guard dependent active DAG templates first)
+      const blockedRes = await demoteLiveModelWithTemplateCheck(
+        env,
+        model.live_model_id,
+        body.cascade_disable_templates === true
+      );
+      if (blockedRes) return blockedRes;
       await env.DB.prepare("UPDATE user_uploaded_models SET status = ? WHERE upload_id = ?")
         .bind("approved", id)
         .run();
@@ -1947,13 +1983,14 @@ export async function handleAdminUpdateModel(request: Request, env: Env): Promis
         });
       }
     } else {
-      // If taking down to rejected, disable live model if it was active
+      // If taking down to rejected, disable live model if it was active (with dependent template check)
       if (model.status === "published" && model.live_model_id) {
-        await env.DB.prepare(
-          "UPDATE models SET status = 'disabled', updated_at = datetime('now') WHERE model_id = ?"
-        )
-          .bind(model.live_model_id)
-          .run();
+        const blockedRes = await demoteLiveModelWithTemplateCheck(
+          env,
+          model.live_model_id,
+          body.cascade_disable_templates === true
+        );
+        if (blockedRes) return blockedRes;
       }
       await env.DB.prepare(
         "UPDATE user_uploaded_models SET status = ?, reviewed_at = datetime('now') WHERE upload_id = ?"

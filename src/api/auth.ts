@@ -22,11 +22,16 @@ export const VALID_EMAIL_DOMAINS = [
   "hotmail.com"
 ];
 
+export function isValidEmailSyntax(email: unknown): boolean {
+  if (typeof email !== "string") return false;
+  const trimmed = email.trim();
+  if (!trimmed || trimmed.length > 254 || trimmed.includes("..")) return false;
+  return /^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/.test(trimmed);
+}
+
 export function isValidEmailDomain(email: unknown): boolean {
-  if (typeof email !== "string" || !email.trim()) return false;
-  const parts = email.trim().split("@");
-  if (parts.length !== 2) return false;
-  if (!parts[0].trim() || !parts[1].trim()) return false;
+  if (!isValidEmailSyntax(email)) return false;
+  const parts = (email as string).trim().split("@");
   return VALID_EMAIL_DOMAINS.includes(parts[1].toLowerCase());
 }
 
@@ -270,12 +275,23 @@ export async function handleRegister(req: Request, env: Env) {
       return Response.json({ error: "error.invalidReferralCode" }, { status: 400 });
     }
     referrerId = referrer.user_id;
-    const priorRewards = await env.DB.prepare(
-      "SELECT ledger_id FROM credit_ledger WHERE user_id = ? AND category = 'referral_reward' LIMIT 21"
+    const priorCountRow = await env.DB.prepare(
+      "SELECT COUNT(*) AS cnt FROM credit_ledger WHERE user_id = ? AND category = 'referral_reward' AND title = 'Referral Reward'"
     )
       .bind(referrerId)
-      .all<{ ledger_id: string }>();
-    awardReferralBonus = (priorRewards.results || []).length < MAX_REFERRAL_REWARDS_PER_USER;
+      .first<{ cnt: number }>();
+    const existingRewards = Number(priorCountRow?.cnt || 0);
+    if (existingRewards < MAX_REFERRAL_REWARDS_PER_USER) {
+      const refCapKey = `referral_cap_${referrerId}`;
+      await env.DB.prepare("INSERT OR IGNORE INTO system_counters (key, value) VALUES (?, ?)")
+        .bind(refCapKey, existingRewards)
+        .run();
+      awardReferralBonus = await reserveAtomicCounter(
+        env,
+        refCapKey,
+        MAX_REFERRAL_REWARDS_PER_USER
+      );
+    }
   }
 
   const hash = await hashPasswordPBKDF2(password);
@@ -336,7 +352,17 @@ export async function handleRegister(req: Request, env: Env) {
     env.DB.prepare("DELETE FROM verification_codes WHERE id = ?").bind(activeCode.id)
   );
 
-  await env.DB.batch(statements);
+  try {
+    await env.DB.batch(statements);
+  } catch (err) {
+    if (referrerId && awardReferralBonus) {
+      await env.DB.prepare("UPDATE system_counters SET value = MAX(value - 1, 0) WHERE key = ?")
+        .bind(`referral_cap_${referrerId}`)
+        .run()
+        .catch(() => {});
+    }
+    throw err;
+  }
 
   const token = await signJWT(
     { userId, tokenVersion: 1, typ: "session" },
@@ -387,13 +413,13 @@ export async function handleLogin(req: Request, env: Env) {
   const recordLoginFailure = async () => {
     await Promise.all([
       env.DB.prepare(
-        "INSERT INTO system_counters (key, value) VALUES (?, 1) ON CONFLICT(key) DO UPDATE SET value = value + 1"
+        "INSERT INTO system_counters (key, value) VALUES (?, 1) ON CONFLICT(key) DO UPDATE SET value = value + 1 WHERE system_counters.value < 20"
       )
         .bind(loginIpFailKey)
         .run()
         .catch(() => {}),
       env.DB.prepare(
-        "INSERT INTO system_counters (key, value) VALUES (?, 1) ON CONFLICT(key) DO UPDATE SET value = value + 1"
+        "INSERT INTO system_counters (key, value) VALUES (?, 1) ON CONFLICT(key) DO UPDATE SET value = value + 1 WHERE system_counters.value < 10"
       )
         .bind(loginEmailFailKey)
         .run()
@@ -1092,7 +1118,10 @@ export async function handleForgotPassword(
   if (!(await reserveAtomicCounter(env, ipHourlyKey, 5))) {
     return Response.json({ error: "error.ipRateLimit" }, { status: 429 });
   }
-  if (!(await reserveAtomicCounter(env, dailyKey, 500))) {
+  const dailyRow = await env.DB.prepare("SELECT value FROM system_counters WHERE key = ?")
+    .bind(dailyKey)
+    .first<{ value: number }>();
+  if (dailyRow && dailyRow.value >= 500) {
     return Response.json({ error: "error.dailyEmailLimit" }, { status: 429 });
   }
 
@@ -1120,6 +1149,9 @@ export async function handleForgotPassword(
   const isZh = lang === "zh";
 
   if (!user.password_hash) {
+    if (!(await reserveAtomicCounter(env, dailyKey, 500))) {
+      return Response.json({ error: "error.dailyEmailLimit" }, { status: 429 });
+    }
     // Record cooldown in verification_codes to protect OAuth users from being spammed (using unguessable notice token)
     const noticeToken = "NOTICE_OAUTH_" + crypto.randomUUID();
     await env.DB.prepare(
@@ -1171,6 +1203,10 @@ export async function handleForgotPassword(
       success: true,
       message: "If this email is registered, a reset code has been sent."
     });
+  }
+
+  if (!(await reserveAtomicCounter(env, dailyKey, 500))) {
+    return Response.json({ error: "error.dailyEmailLimit" }, { status: 429 });
   }
 
   // Generate 6-digit reset code
@@ -1266,31 +1302,15 @@ export async function handleResetPassword(
   if (clientIp !== "unknown" || env.ENVIRONMENT === "production") {
     const ipKey = `ip_pwd_rate_${currentMinuteStr}_${clientIp}`;
     const ipLimit = clientIp === "unknown" ? 5 : 10;
-    const ipCounter = await env.DB.prepare("SELECT value FROM system_counters WHERE key = ?")
-      .bind(ipKey)
-      .first<{ value: number }>();
-    if (ipCounter && ipCounter.value >= ipLimit) {
+    if (!(await reserveAtomicCounter(env, ipKey, ipLimit))) {
       return Response.json({ error: "error.ipRateLimit" }, { status: 429 });
     }
-    await env.DB.prepare(
-      "INSERT INTO system_counters (key, value) VALUES (?, 1) ON CONFLICT(key) DO UPDATE SET value = value + 1"
-    )
-      .bind(ipKey)
-      .run();
   }
 
   const emailRateKey = `email_pwd_rate_${currentMinuteStr}_${email}`;
-  const emailCounter = await env.DB.prepare("SELECT value FROM system_counters WHERE key = ?")
-    .bind(emailRateKey)
-    .first<{ value: number }>();
-  if (emailCounter && emailCounter.value >= 5) {
+  if (!(await reserveAtomicCounter(env, emailRateKey, 5))) {
     return Response.json({ error: "error.tooManyRequests" }, { status: 429 });
   }
-  await env.DB.prepare(
-    "INSERT INTO system_counters (key, value) VALUES (?, 1) ON CONFLICT(key) DO UPDATE SET value = value + 1"
-  )
-    .bind(emailRateKey)
-    .run();
 
   if (!code || typeof code !== "string" || !/^\d{6}$/.test(code.trim())) {
     return Response.json({ error: "error.invalidCode" }, { status: 400 });
