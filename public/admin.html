@@ -2407,7 +2407,7 @@
         let opts = '';
         globalRoles.forEach(r => {
           const isSel = r.role_id === selectedRoleId ? 'selected' : '';
-          opts += `<option value="${escapeHtml(r.role_id)}" ${isSel}>${escapeHtml(r.name_zh)} (${escapeHtml(r.role_id)}) [输入: ${r.in_modalities.join(',')} ➔ 输出: ${r.out_modalities.join(',')}]</option>`;
+          opts += `<option value="${escapeHtml(r.role_id)}" ${isSel}>${escapeHtml(r.name_zh)} (${escapeHtml(r.role_id)}) [输入: ${escapeHtml((r.in_modalities || []).join(','))} ➔ 输出: ${escapeHtml((r.out_modalities || []).join(','))}]</option>`;
         });
 
         const stepDiv = document.createElement('div');
@@ -2489,7 +2489,7 @@
           banner.style.background = 'rgba(239,68,68,0.15)';
           banner.style.border = '1px solid rgba(239,68,68,0.3)';
           banner.style.color = '#f87171';
-          banner.innerHTML = `<strong>✕ 模态断裂:</strong> 工序 ${i + 1} (${escapeHtml(cur.name_zh)}) 输出 [${cur.out_modalities.join(', ')}]，而工序 ${i + 2} (${escapeHtml(next.name_zh)}) 要求输入 [${next.in_modalities.join(', ')}]。相邻模态无法闭环传递！`;
+          banner.innerHTML = `<strong>✕ 模态断裂:</strong> 工序 ${i + 1} (${escapeHtml(cur.name_zh)}) 输出 [${escapeHtml((cur.out_modalities || []).join(', '))}]，而工序 ${i + 2} (${escapeHtml(next.name_zh)}) 要求输入 [${escapeHtml((next.in_modalities || []).join(', '))}]。相邻模态无法闭环传递！`;
           submitBtn.disabled = true;
           return;
         }
@@ -2612,9 +2612,9 @@
         const prevVal = batchSelect.value;
         let batchOpts = '<option value="all">所有批次 (All Batches)</option>';
         (data.batches || []).forEach(b => {
-          const shortId = b.batch_id.slice(0, 8);
+          const shortId = escapeHtml(String(b.batch_id || '').slice(0, 8));
           const noteText = b.note ? ` (${escapeHtml(b.note)})` : '';
-          batchOpts += `<option value="${escapeHtml(b.batch_id)}">${shortId}${noteText} · ${b.code_count}个</option>`;
+          batchOpts += `<option value="${escapeHtml(b.batch_id)}">${shortId}${noteText} · ${Number(b.code_count || 0)}个</option>`;
         });
         batchSelect.innerHTML = batchOpts;
         batchSelect.value = prevVal;

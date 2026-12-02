@@ -22,13 +22,13 @@ function inspect(dir) {
     } else if (/\.(js|html|mjs)$/.test(path)) {
       const src = readFileSync(path, "utf8");
       for (const match of src.matchAll(
-        /<script\b[^>]*\bsrc=["'](https?:\/\/[^"']+)["'][^>]*>|import\(\s*["'](https?:\/\/[^"']+)["']\s*\)/gi
+        /<script\b[^>]*\bsrc=["'](https?:\/\/[^"']+)["'][^>]*>|import\s*\(\s*["'](https?:\/\/[^"']+)["']\s*\)|(?:import|export)\s+(?:[^"'`]*?\sfrom\s+)?["'](https?:\/\/[^"']+)["']|new\s+(?:Shared)?Worker\s*\(\s*["'](https?:\/\/[^"']+)["']|importScripts\s*\(\s*["'](https?:\/\/[^"']+)["']/gi
       )) {
-        const url = match[1] || match[2];
+        const url = match[1] || match[2] || match[3] || match[4] || match[5];
         const entry = manifest.find((e) => e.url === url && e.entry === path);
         assert.ok(entry, path + " loads an unlisted dependency: " + url);
         if (entry.package) assert.ok(url.includes("/npm/" + entry.package + "@" + entry.version));
-        if (entry.integrity) assert.ok(match[0].includes('integrity="' + entry.integrity + '"'));
+        if (entry.integrity && match[1]) assert.ok(match[0].includes('integrity="' + entry.integrity + '"'));
         discovered.add(entry);
       }
     }

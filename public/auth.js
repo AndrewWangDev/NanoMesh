@@ -1,5 +1,5 @@
 /* public/auth.js */
-import { t, setLocale, getLocale } from './i18n.js?v=20261201-release1';
+import { t, setLocale, getLocale } from './i18n.js?v=20261202-release1';
 
 export function checkTermsAgreed() {
   const termsCheckbox = document.getElementById('terms-checkbox');
@@ -245,6 +245,15 @@ function initLangToggle() {
 
 
 // --- Form Draft Auto-Save & Restore (Guarantees form inputs persist when viewing terms/privacy) ---
+let suppressAuthDraftSave = false;
+function clearAuthDrafts() {
+  suppressAuthDraftSave = true;
+  try {
+    sessionStorage.removeItem('nanomesh_login_draft');
+    sessionStorage.removeItem('nanomesh_reg_draft');
+  } catch (e) {}
+}
+
 function initFormPersistence() {
   const loginForm = document.getElementById('login-form');
   const registerForm = document.getElementById('register-form');
@@ -269,6 +278,7 @@ function initFormPersistence() {
 
     // Auto-save non-sensitive fields on input
     const saveLoginDraft = () => {
+      if (suppressAuthDraftSave) return;
       try {
         sessionStorage.setItem('nanomesh_login_draft', JSON.stringify({
           email: emailInput ? emailInput.value : '',
@@ -316,6 +326,7 @@ function initFormPersistence() {
 
     // Auto-save non-sensitive fields on input
     const saveRegDraft = () => {
+      if (suppressAuthDraftSave) return;
       try {
         sessionStorage.setItem('nanomesh_reg_draft', JSON.stringify({
           username: usernameInput ? usernameInput.value : '',
@@ -393,7 +404,24 @@ document.addEventListener('DOMContentLoaded', () => {
     `;
     document.body.appendChild(overlay);
   } else if (errorParam) {
-    showToast(t(`error.${errorParam}`) || errorParam);
+    const oauthFallbackMap = {
+      oauth_already_bound: 'This third-party account is already bound',
+      oauth_conflict: 'Third-party account email does not match',
+      oauth_state_invalid: 'Authorization state expired, please retry',
+      invalid_state: 'Invalid authorization state, please retry',
+      state_replayed: 'Authorization request expired or replayed',
+      user_not_found: 'User not found',
+      oauth_failed: 'Third-party sign in failed'
+    };
+    const isSafeKey = /^[a-z0-9_]{1,64}$/i.test(errorParam);
+    const errorKey = isSafeKey ? `error.${errorParam}` : null;
+    const translated = errorKey ? t(errorKey) : null;
+    const safeMsg =
+      (translated && errorKey && translated !== errorKey ? translated : null) ||
+      (Object.hasOwn(oauthFallbackMap, errorParam) ? oauthFallbackMap[errorParam] : null) ||
+      t('error.loginFailed') ||
+      'Authentication failed';
+    showToast(safeMsg);
   }
 
   const togglePasswords = document.querySelectorAll('.toggle-password');
@@ -433,7 +461,7 @@ document.addEventListener('DOMContentLoaded', () => {
             body: JSON.stringify({ email, password, turnstile_token: turnstileRes }) // Fix: send as turnstile_token
           });
           if (res.ok) {
-            sessionStorage.removeItem('nanomesh_login_draft');
+            clearAuthDrafts();
             window.location.href = '/';
           } else {
             const resData = await res.json().catch(()=>({}));
@@ -634,7 +662,7 @@ document.addEventListener('DOMContentLoaded', () => {
           body: JSON.stringify({ username, email, password, code, turnstile_token: turnstileRes, referral_code })
         });
         if (res.ok) {
-          sessionStorage.removeItem('nanomesh_reg_draft');
+          clearAuthDrafts();
           window.location.href = '/';
         } else {
           const resData = await res.json().catch(()=>({}));
@@ -756,7 +784,7 @@ document.addEventListener('DOMContentLoaded', () => {
       });
 
       if (verifyRes.ok) {
-        sessionStorage.removeItem('nanomesh_login_draft');
+        clearAuthDrafts();
         window.location.href = '/';
       } else {
         const errData = await verifyRes.json().catch(() => ({}));
@@ -890,12 +918,6 @@ document.addEventListener('DOMContentLoaded', () => {
   });
 
   // OAuth
-  const clearAuthDrafts = () => {
-    try {
-      sessionStorage.removeItem('nanomesh_login_draft');
-      sessionStorage.removeItem('nanomesh_reg_draft');
-    } catch (e) {}
-  };
   document.getElementById('btn-github')?.addEventListener('click', (e) => {
     if (!checkTermsAgreed()) {
       e.preventDefault();
@@ -915,6 +937,7 @@ document.addEventListener('DOMContentLoaded', () => {
 });
 
 window.addEventListener('pageshow', (event) => {
+  suppressAuthDraftSave = false;
   if (event.persisted) {
     updateButtonVisuals();
   }

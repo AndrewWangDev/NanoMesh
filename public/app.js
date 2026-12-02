@@ -3,7 +3,7 @@ import {
   t, setLocale, getLocale, 
   getCompactRoleName, getCompactModelName, 
   getCompactIntentName, getCompactArbitrationText
-} from './i18n.js?v=20261201-release1';
+} from './i18n.js?v=20261202-release1';
 
 function localToast(message, type = 'error') {
   const container = document.getElementById('toast-container');
@@ -2952,11 +2952,11 @@ document.addEventListener('DOMContentLoaded', async () => {
         </div>
         <div class="msg-content-col">
           <div class="chat-bubble-assistant">
-            <div class="assistant-steps-stream" id="assistant-steps-${assistantId}">${stepsHtml}</div>
+            <div class="assistant-steps-stream" id="assistant-steps-${escapeHtml(assistantId)}">${stepsHtml}</div>
             <div class="chat-response-wrapper">
-              <div class="chat-response-text" id="response-text-${assistantId}">${parsedOutput}</div>
+              <div class="chat-response-text" id="response-text-${escapeHtml(assistantId)}">${parsedOutput}</div>
               <div class="history-generated-media"></div>
-              <div class="chat-response-actions is-visible" id="actions-${assistantId}" ${actionsVisibility}>
+              <div class="chat-response-actions is-visible" id="actions-${escapeHtml(assistantId)}" ${actionsVisibility}>
                 <button class="chat-action-btn copy-btn" title="${isEn ? 'Copy' : '复制内容'}" aria-label="${isEn ? 'Copy' : '复制'}">
                   <svg class="copy-icon" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
                   <svg class="check-icon" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="#10b981" stroke-width="2.5" style="display:none;"><polyline points="20 6 9 17 4 12"></polyline></svg>
@@ -4634,12 +4634,12 @@ document.addEventListener('DOMContentLoaded', async () => {
         </div>
         <div class="msg-content-col">
           <!-- Inline Telemetry Metadata Bar: rendered directly above current user prompt bubble -->
-          <div class="telemetry-meta-bar" id="telemetry-bar-${runId}">
-            <div class="telemetry-pill arb-telemetry-pill" id="arb-pill-${runId}">
-              <span class="arb-text" id="arb-text-${runId}">${isEn ? '⌛ Routing...' : '⚡ 正在路由仲裁...'}</span>
+          <div class="telemetry-meta-bar" id="telemetry-bar-${escapeHtml(runId)}">
+            <div class="telemetry-pill arb-telemetry-pill" id="arb-pill-${escapeHtml(runId)}">
+              <span class="arb-text" id="arb-text-${escapeHtml(runId)}">${isEn ? '⌛ Routing...' : '⚡ 正在路由仲裁...'}</span>
             </div>
-            <div class="telemetry-pill intent-telemetry-pill" id="intent-pill-${runId}" style="display:none;"></div>
-            <div class="telemetry-pill cache-telemetry-pill" id="cache-pill-${runId}" style="display:none;">
+            <div class="telemetry-pill intent-telemetry-pill" id="intent-pill-${escapeHtml(runId)}" style="display:none;"></div>
+            <div class="telemetry-pill cache-telemetry-pill" id="cache-pill-${escapeHtml(runId)}" style="display:none;">
               <span>${isEn ? '⚡ Cached · Fast-Pass' : '⚡ 节省算力: 命中直出'}</span>
             </div>
           </div>
@@ -5667,7 +5667,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       }
       window._activeLocalRunnerPromise = new Promise((resolve, reject) => {
         try {
-          const createLocalWorker = () => new Worker('/local-runner.js?v=20261201-release1', { type: 'module' });
+          const createLocalWorker = () => new Worker('/local-runner.js?v=20261202-release1', { type: 'module' });
           if (!window._localWorker) window._localWorker = createLocalWorker();
           let worker = window._localWorker;
           let generationPayload;
@@ -8319,8 +8319,15 @@ document.addEventListener('DOMContentLoaded', () => {
       user_not_found: '找不到用户',
       oauth_failed: '第三方授权登录失败，请重试'
     };
-    const translated = typeof t === 'function' ? t(`error.${appErrorParam}`) : null;
-    const toastMsg = (translated && translated !== `error.${appErrorParam}` ? translated : null) || errorMsgMap[appErrorParam] || appErrorParam;
+    const isSafeKey = /^[a-z0-9_]{1,64}$/i.test(appErrorParam);
+    const errorKey = isSafeKey ? `error.${appErrorParam}` : null;
+    const translated = errorKey && typeof t === 'function' ? t(errorKey) : null;
+    const hasTranslated = !!(translated && errorKey && translated !== errorKey);
+    const hasMapped = Object.hasOwn(errorMsgMap, appErrorParam);
+    const toastMsg =
+      (hasTranslated ? translated : null) ||
+      (hasMapped ? errorMsgMap[appErrorParam] : null) ||
+      errorMsgMap.oauth_failed;
     if (typeof localToast === 'function') {
       localToast(toastMsg, 'error');
     }

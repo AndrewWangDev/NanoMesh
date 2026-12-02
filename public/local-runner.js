@@ -180,7 +180,7 @@ self.onmessage = async (e) => {
       if (!media && payload.inputs?.some(m => m === 'image' || m === 'audio')) throw new Error('本地感知节点缺少媒体');
       if (outputModality === 'image' && !media) {
         self.postMessage({ type: 'IMAGE_GENERATION_PROGRESS', role_id, model_id, completed: 0, total: 0 });
-        const { generateTextImage } = await import('./local-image-generation.js?v=20261201-release1');
+        const { generateTextImage } = await import('./local-image-generation.js?v=20261202-release1');
         if (forceDevice) throw new Error('浏览器端文生图需要 WebGPU');
         const previous = generatorPromise;
         generatorPromise = null;

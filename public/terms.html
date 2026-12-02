@@ -109,9 +109,14 @@
           window.history.back();
           return;
         }
-        if (document.referrer && document.referrer.includes(window.location.host)) {
-          window.location.href = document.referrer;
-          return;
+        if (document.referrer) {
+          try {
+            const refUrl = new URL(document.referrer);
+            if (refUrl.origin === window.location.origin) {
+              window.location.href = refUrl.href;
+              return;
+            }
+          } catch {}
         }
         window.location.href = '/';
       });
