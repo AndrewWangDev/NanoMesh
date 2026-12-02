@@ -5,7 +5,13 @@ import worker from "../src/index";
 import { signJWT, verifyJWT } from "../src/auth/jwt";
 import { handleGetAsset, handleChatUpload } from "../src/api/presign";
 import { handleDeleteAccount, handleUpdatePassword } from "../src/api/user";
-import { handleUnbindOAuth, handleSendCode, handleRegister } from "../src/api/auth";
+import {
+  handleUnbindOAuth,
+  handleSendCode,
+  handleRegister,
+  handleForgotPassword,
+  handleResetPassword
+} from "../src/api/auth";
 import { getPersistentSalt } from "../src/api/billing";
 import { handleSaveHistory } from "../src/api/history";
 import {
@@ -1501,8 +1507,11 @@ function createMockD1(store: TableStore) {
             return { meta: { changes: 1 } };
           }
 
-          // INSERT INTO user_chat_sessions (composite (user_id, session_id), supports capped SELECT < 200)
-          if (cleanSql.startsWith("INSERT INTO user_chat_sessions")) {
+          // INSERT INTO user_chat_sessions (composite (user_id, session_id), supports INSERT OR IGNORE & capped SELECT < 200)
+          if (
+            cleanSql.startsWith("INSERT INTO user_chat_sessions") ||
+            cleanSql.startsWith("INSERT OR IGNORE INTO user_chat_sessions")
+          ) {
             const sessionId = boundArgs[0];
             const userId = boundArgs[1];
             if (cleanSql.includes("< 200")) {
@@ -1515,7 +1524,10 @@ function createMockD1(store: TableStore) {
               (s) => s.user_id === userId && s.session_id === sessionId
             );
             if (existing) {
-              if (cleanSql.includes("ON CONFLICT") && !cleanSql.includes("DO UPDATE")) {
+              if (
+                cleanSql.includes("INSERT OR IGNORE") ||
+                (cleanSql.includes("ON CONFLICT") && !cleanSql.includes("DO UPDATE"))
+              ) {
                 return { meta: { changes: 0 } };
               }
               existing.trace_id = boundArgs[2];
@@ -12556,7 +12568,13 @@ async function runIntegrationTests() {
     env
   );
   assert.equal(okCredPubRes.status, 200);
-  // Updating an already published model's endpoint must also work now
+  const pubNotifCountAfterFirst = store.notifications.filter(
+    (n) =>
+      n.user_id === s27UserId &&
+      n.event_type === "model_published" &&
+      n.related_id === "uum_s28_cred"
+  ).length;
+  // Updating an already published model's endpoint must also work now without duplicate publish notification (N-04)
   const repubRes = await handleAdminUpdateModel(
     new Request("https://nanomesh.local/api/admin/models/uum_s28_cred", {
       method: "PATCH",
@@ -12570,6 +12588,17 @@ async function runIntegrationTests() {
     env
   );
   assert.equal(repubRes.status, 200, "#18: Updating already-published model metadata must succeed");
+  const pubNotifCountAfterRepub = store.notifications.filter(
+    (n) =>
+      n.user_id === s27UserId &&
+      n.event_type === "model_published" &&
+      n.related_id === "uum_s28_cred"
+  ).length;
+  assert.equal(
+    pubNotifCountAfterRepub,
+    pubNotifCountAfterFirst,
+    "N-04: Re-saving already-published model metadata must not re-send model_published notification"
+  );
   // Add unique exclusive role + active template depending solely on um-uum_s28_cred
   store.dag_roles.push({
     role_id: "role_s28_exclusive",
@@ -12614,6 +12643,66 @@ async function runIntegrationTests() {
   store.models = store.models.filter((m) => m.model_id !== "um-uum_s28_cred");
   store.dag_roles = store.dag_roles.filter((r) => r.role_id !== "role_s28_exclusive");
   store.dag_templates = store.dag_templates.filter((t) => t.template_id !== "tpl_s28_dependent");
+
+  // N-02: handleForgotPassword & handleResetPassword accept valid custom corporate domains (OAuth-created accounts), while register keeps domain allowlist
+  const prevFetchN02 = globalThis.fetch;
+  try {
+    globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+      const u =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : (input as any).url;
+      if (u.includes("turnstile"))
+        return new Response(JSON.stringify({ success: true }), { status: 200 });
+      return prevFetchN02(input, init);
+    };
+    const corpForgotRes = await handleForgotPassword(
+      new Request("https://nanomesh.local/api/auth/forgot-password", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.88" },
+        body: JSON.stringify({ email: "alice@corp.example.com", turnstile_token: "ok" })
+      }),
+      env
+    );
+    assert.equal(
+      corpForgotRes.status,
+      200,
+      "N-02: Forgot-password must accept syntactically valid custom corporate email domains"
+    );
+    const badSyntaxForgotRes = await handleForgotPassword(
+      new Request("https://nanomesh.local/api/auth/forgot-password", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.89" },
+        body: JSON.stringify({ email: "bad user@corp.example.com", turnstile_token: "ok" })
+      }),
+      env
+    );
+    assert.equal(badSyntaxForgotRes.status, 400, "N-02: Invalid email syntax must return 400");
+    assert.equal(((await badSyntaxForgotRes.json()) as any).error, "auth.invalidEmail");
+
+    const corpResetRes = await handleResetPassword(
+      new Request("https://nanomesh.local/api/auth/reset-password", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.90" },
+        body: JSON.stringify({
+          email: "alice@corp.example.com",
+          code: "000000",
+          newPassword: "Password123!"
+        })
+      }),
+      env
+    );
+    assert.equal(corpResetRes.status, 400);
+    assert.equal(
+      ((await corpResetRes.json()) as any).error,
+      "error.invalidCode",
+      "N-02: Valid corporate email syntax must pass syntax check and reach code verification"
+    );
+  } finally {
+    globalThis.fetch = prevFetchN02;
+  }
 
   console.log("  ✓ Scenario 28 (Follow-up Security & State Closure Regressions): PASSED");
 

@@ -3778,6 +3778,55 @@ async function runRealSqliteClosureSuite() {
     "#12: Updating existing session when at 200 limit must still succeed"
   );
 
+  // N-05: Concurrent saves of the SAME new sessionId must never collide on PK and hit HTTP 500
+  const n05User = "sqlite-n05-same-sess-user";
+  db.prepare(
+    "INSERT INTO users(user_id,email,username,credits,token_version) VALUES (?,?,?,100,1)"
+  ).run(n05User, "n05@example.test", "n05user");
+  const n05Token = await signJWT(
+    { userId: n05User, tokenVersion: 1, typ: "session" },
+    env.JWT_SECRET,
+    300
+  );
+  for (let i = 0; i < 199; i++) {
+    insertHistStmt.run(`n05_s_${i}`, n05User, `tr_${i}`, `T${i}`);
+  }
+  const n05Concurrent = await Promise.all([
+    handleSaveHistory(
+      new Request("https://nanomesh.local/api/history", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Cookie: `session=${n05Token}`,
+          "X-History-Account": n05User
+        },
+        body: JSON.stringify({ sessionId: "n05_same_new_session", title: "Save A", rounds: [] })
+      }),
+      env
+    ),
+    handleSaveHistory(
+      new Request("https://nanomesh.local/api/history", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Cookie: `session=${n05Token}`,
+          "X-History-Account": n05User
+        },
+        body: JSON.stringify({ sessionId: "n05_same_new_session", title: "Save B", rounds: [] })
+      }),
+      env
+    )
+  ]);
+  assert.deepEqual(
+    n05Concurrent.map((r) => r.status),
+    [200, 200],
+    "N-05: Concurrent saves of the exact same new sessionId at count=199 must both return 200 without PK 500 or false 429"
+  );
+  assert.equal(
+    db.prepare("SELECT COUNT(*) AS cnt FROM user_chat_sessions WHERE user_id=?").get(n05User)?.cnt,
+    200
+  );
+
   // #14 (concurrent SQLite race): Seed referrer with 18 rewards and fire 4 concurrent registrations -> cap strictly <= 20
   const raceReferrer = "sqlite-ref-race-boss";
   db.prepare(
@@ -3991,8 +4040,119 @@ async function runRealSqliteClosureSuite() {
     "L-06: onFinishWithoutCommit must release session execution lock on !supportsHandover"
   );
 
+  // N-03: Parallel batch nodes calling reserveAdditional concurrently must ALL be awaited on cancel()
+  const n03Sess = "sess_sqlite_n03_parallel";
+  const n03Run = "run_sqlite_n03_parallel";
+  const n03CreditsBefore = balance();
+  assert.equal(
+    await reservePhaseCredits(env, billingUser, n03Run, "initial_stream", "initial", 2),
+    "reserved"
+  );
+  const n03Dag = buildSampleDag({
+    nodes: [
+      {
+        ...buildSampleDag().nodes[0],
+        node_id: "n03_p1",
+        parallel_group: "pg_n03",
+        role: { ...s7Role, role_id: "role-n03-1", out_degree: 1 },
+        selected_model: s7PrimaryFailModel,
+        standby_models: [s7StandbyModel]
+      },
+      {
+        ...buildSampleDag().nodes[0],
+        node_id: "n03_p2",
+        parallel_group: "pg_n03",
+        role: { ...s7Role, role_id: "role-n03-2", out_degree: 1 },
+        selected_model: { ...s7PrimaryFailModel, model_id: "m_n03_primary_2" },
+        standby_models: [{ ...s7StandbyModel, model_id: "m_n03_standby_2" }]
+      },
+      {
+        ...buildSampleDag().nodes[0],
+        node_id: "n03_tail",
+        role: { ...s7Role, role_id: "role-n03-tail", in_degree: 1, out_degree: 0 }
+      }
+    ]
+  });
+  let n03ReserveCount = 0;
+  const n03Env = {
+    ...env,
+    DB: createRealSqliteD1(db, async (sql) => {
+      if (sql.includes("INTO phase_reservations")) {
+        n03ReserveCount++;
+        // First parallel branch sleeps longer (55ms) than the second (5ms) so second would overwrite a scalar promise
+        await new Promise((r) => setTimeout(r, n03ReserveCount === 1 ? 55 : 5));
+      }
+    })
+  };
+  const origFetchN03 = globalThis.fetch;
+  try {
+    globalThis.fetch = async (input: RequestInfo | URL): Promise<Response> => {
+      const u =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : (input as any).url;
+      if (u.includes("fail-primary.example.test")) return new Response("fail", { status: 500 });
+      if (u.includes("standby-ok.example.test")) {
+        await new Promise((r) => setTimeout(r, 80));
+        return new Response(JSON.stringify({ choices: [{ message: { content: "ok" } }] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" }
+        });
+      }
+      return origFetchN03(input);
+    };
+    const n03Stream = await executeDAGStream(
+      n03Env,
+      n03Dag,
+      buildEnvelope(n03Sess, billingUser, "n03"),
+      {
+        userId: billingUser,
+        sessionId: n03Sess,
+        runId: n03Run,
+        billingRunId: n03Run,
+        preDeductedCredits: 2,
+        hasPreDeducted: true,
+        allowStandbyFailover: true,
+        clientCapabilities: { webgpu_handover_v3: false },
+        onSettlePhaseBilling: async ({ phase, actualCost, reservedCredits }) =>
+          settleOrQueueBillingPhase(env, {
+            userId: billingUser,
+            runId: n03Run,
+            phase,
+            reservedCredits,
+            actualCost
+          })
+      }
+    );
+    const n03Reader = n03Stream.getReader();
+    const n03Deadline = Date.now() + 1000;
+    while (n03ReserveCount < 2 && Date.now() < n03Deadline) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    assert.equal(n03ReserveCount, 2, "N-03: Both parallel nodes must trigger reserveAdditional");
+    // Cancel immediately while first reserveAdditional (55ms) is still in-flight!
+    await n03Reader.cancel();
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(
+      db
+        .prepare("SELECT COUNT(*) AS cnt FROM pending_billing_settlements WHERE run_id=?")
+        .get(n03Run)?.cnt,
+      0,
+      "N-03: cancel() awaiting Set of in-flight reserves must settle cleanly without reservation_mismatch"
+    );
+    assert.equal(
+      balance(),
+      n03CreditsBefore,
+      "N-03: Both additional reserves + initial credits must refund cleanly"
+    );
+  } finally {
+    globalThis.fetch = origFetchN03;
+  }
+
   console.log(
-    "  ✓ Follow-up SQLite Closure Regressions (#7, #9, #12, #14, #15, #17, L-06): PASSED"
+    "  ✓ Follow-up SQLite Closure Regressions (#7, #9, #12, #14, #15, #17, L-06, N-03, N-05): PASSED"
   );
   console.log("\n==================================================");
   console.log("   🎉 REAL SQLITE STATE CLOSURE SUITE PASSED!     ");
