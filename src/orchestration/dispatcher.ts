@@ -1037,7 +1037,7 @@ export async function executeDAGStream(
     (options.continuationHandshakeId
       ? `resume_${options.continuationHandshakeId}`
       : "initial_stream");
-  let inFlightReservePromise: Promise<boolean> | null = null;
+  const inFlightReserves = new Set<Promise<boolean>>();
   async function reserveAdditional(amount: number, operationId: string): Promise<boolean> {
     if (isStreamCancelled) return false;
     const runReserve = (async () => {
@@ -1067,12 +1067,10 @@ export async function executeDAGStream(
       }
       return reservedOk;
     })();
-    inFlightReservePromise = runReserve.finally(() => {
-      if (inFlightReservePromise === tracked) {
-        inFlightReservePromise = null;
-      }
+    const tracked = runReserve.finally(() => {
+      inFlightReserves.delete(tracked);
     });
-    const tracked = inFlightReservePromise;
+    inFlightReserves.add(tracked);
     return tracked;
   }
   let phaseSettlement: Promise<"settled" | "pending" | "unconfirmed"> | undefined;
@@ -3437,10 +3435,8 @@ export async function executeDAGStream(
       try {
         abortController.abort();
       } catch (e) {}
-      if (inFlightReservePromise) {
-        try {
-          await inFlightReservePromise;
-        } catch {}
+      if (inFlightReserves.size > 0) {
+        await Promise.allSettled([...inFlightReserves]);
       }
       const reservedCredits = options.preDeductedCredits ?? 1;
       const billable = hasEmittedTokens || hasBillableWork || totalCost > 0;

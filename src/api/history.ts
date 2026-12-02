@@ -198,29 +198,32 @@ export async function handleSaveHistory(request: Request, env: Env): Promise<Res
       });
     }
 
-    // Atomic update-first + capped insert avoids both TOCTOU >200 races and LIMIT 201 false 429s on updates
-    const updateRes = await env.DB.prepare(
-      `UPDATE user_chat_sessions
-       SET trace_id = ?, title = ?, cost = ?, duration = ?, nodes_count = ?, cached = ?, pinned = ?, rounds_json = ?, updated_at = datetime('now')
-       WHERE user_id = ? AND session_id = ?`
-    )
-      .bind(
-        traceId,
-        title,
-        cost,
-        duration,
-        nodesCount,
-        cached,
-        pinned,
-        roundsJson,
-        session.userId,
-        cleanSessionId
+    // Atomic update-first + INSERT OR IGNORE + update-fallback prevents both >200 cap TOCTOU races and concurrent same-session PK 500s
+    const runSessionUpdate = () =>
+      env.DB.prepare(
+        `UPDATE user_chat_sessions
+         SET trace_id = ?, title = ?, cost = ?, duration = ?, nodes_count = ?, cached = ?, pinned = ?, rounds_json = ?, updated_at = datetime('now')
+         WHERE user_id = ? AND session_id = ?`
       )
-      .run();
+        .bind(
+          traceId,
+          title,
+          cost,
+          duration,
+          nodesCount,
+          cached,
+          pinned,
+          roundsJson,
+          session.userId,
+          cleanSessionId
+        )
+        .run();
+
+    const updateRes = await runSessionUpdate();
 
     if (!updateRes.meta?.changes) {
       const insertRes = await env.DB.prepare(
-        `INSERT INTO user_chat_sessions (session_id, user_id, trace_id, title, cost, duration, nodes_count, cached, pinned, rounds_json, updated_at)
+        `INSERT OR IGNORE INTO user_chat_sessions (session_id, user_id, trace_id, title, cost, duration, nodes_count, cached, pinned, rounds_json, updated_at)
          SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now')
          WHERE (SELECT COUNT(*) FROM user_chat_sessions WHERE user_id = ?) < 200`
       )
@@ -239,16 +242,19 @@ export async function handleSaveHistory(request: Request, env: Env): Promise<Res
         )
         .run();
       if (!insertRes.meta?.changes) {
-        return new Response(
-          JSON.stringify({
-            error: "history_session_limit_exceeded",
-            message: "保存的历史会话数量已达上限（200 个），请清理旧会话后再试。"
-          }),
-          {
-            status: 429,
-            headers: { "Content-Type": "application/json" }
-          }
-        );
+        const concurrentUpdateRes = await runSessionUpdate();
+        if (!concurrentUpdateRes.meta?.changes) {
+          return new Response(
+            JSON.stringify({
+              error: "history_session_limit_exceeded",
+              message: "保存的历史会话数量已达上限（200 个），请清理旧会话后再试。"
+            }),
+            {
+              status: 429,
+              headers: { "Content-Type": "application/json" }
+            }
+          );
+        }
       }
     }
 

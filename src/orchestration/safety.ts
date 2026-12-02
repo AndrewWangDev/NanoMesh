@@ -24,12 +24,36 @@ export function generateShadowString(raw: string): string {
   return clean.toLowerCase();
 }
 
+export interface SniffRiskMatch {
+  trigger: string;
+  index: number;
+}
+
+export interface SniffRiskResult {
+  isSuspect: boolean;
+  trigger?: string;
+  matches?: SniffRiskMatch[];
+}
+
+function getTriggerSeverityRank(label: string): number {
+  if (label === "csam" || label === "physical_violence") return 3;
+  if (
+    label === "ransomware_trojan" ||
+    label === "exploit_malware" ||
+    label === "intrusion_attack" ||
+    label === "credential_theft"
+  ) {
+    return 2;
+  }
+  return 1;
+}
+
 /**
  * Stage 2: Heuristic Risk Pattern Sniffing (启发式嗅探打标)
  * If clean, fast-path returns false in 0ms without invoking any AI models!
- * If high-risk trigger pattern matches, tags as suspect for Stage 3 JEV arbitration.
+ * Collects matches across all categories and surfaces the highest-severity trigger first.
  */
-export function sniffRiskPatterns(shadow: string): { isSuspect: boolean; trigger?: string } {
+export function sniffRiskPatterns(shadow: string): SniffRiskResult {
   if (!shadow) return { isSuspect: false };
 
   // Heuristic suspicion triggers: Cyberweapons, unauthorized cracking, exploitation, malware, CSAM
@@ -62,13 +86,33 @@ export function sniffRiskPatterns(shadow: string): { isSuspect: boolean; trigger
     }
   ];
 
+  const matches: SniffRiskMatch[] = [];
   for (const pat of suspicionPatterns) {
-    if (pat.re.test(shadow)) {
-      return { isSuspect: true, trigger: pat.label };
+    const flags = pat.re.flags.includes("g") ? pat.re.flags : pat.re.flags + "g";
+    const globalRe = new RegExp(pat.re.source, flags);
+    let lastRecordedIndex = -4000;
+    let recordedForCategory = 0;
+    for (const m of shadow.matchAll(globalRe)) {
+      const idx = m.index ?? 0;
+      if (recordedForCategory === 0 || idx - lastRecordedIndex >= 4000) {
+        matches.push({ trigger: pat.label, index: idx });
+        lastRecordedIndex = idx;
+        recordedForCategory++;
+        if (recordedForCategory >= 3) break;
+      }
     }
   }
 
-  return { isSuspect: false };
+  if (matches.length === 0) {
+    return { isSuspect: false };
+  }
+
+  matches.sort((a, b) => {
+    const rankDiff = getTriggerSeverityRank(b.trigger) - getTriggerSeverityRank(a.trigger);
+    return rankDiff !== 0 ? rankDiff : a.index - b.index;
+  });
+
+  return { isSuspect: true, trigger: matches[0].trigger, matches };
 }
 
 /**
@@ -228,28 +272,53 @@ export async function performBoundedGatewaySafetyAudit(
     return { isSafe: true };
   }
 
-  const CHUNK_SIZE = 8000;
-  const OVERLAP = 512;
-  const step = CHUNK_SIZE - OVERLAP;
-  const suspectWindows: Array<{ text: string; trigger: string }> = [];
-  for (let offset = 0; offset < rawText.length && suspectWindows.length < 3; offset += step) {
-    const slice = rawText.slice(offset, offset + CHUNK_SIZE);
-    const sliceSniff = sniffRiskPatterns(generateShadowString(slice));
-    if (sliceSniff.isSuspect) {
-      suspectWindows.push({
-        text: slice,
-        trigger: sliceSniff.trigger || fullSniff.trigger || "unknown"
-      });
-    }
-    if (offset + CHUNK_SIZE >= rawText.length) break;
+  // Zero-tolerance red lines matched anywhere in canonicalized full text must fail closed immediately
+  if (fullSniff.trigger === "csam" || fullSniff.trigger === "physical_violence") {
+    return {
+      isSafe: false,
+      reason: "CRITICAL_SAFETY_VIOLATION"
+    };
   }
 
-  if (suspectWindows.length === 0) {
-    // Trigger crossed a chunk boundary via stripped padding: audit bounded canonicalized shadow excerpt
+  // Extract centered +-4000 char windows from fullShadow around every matched category/offset
+  // so earlier benign decoy matches or boundary padding cannot mask later hazards
+  const matches = fullSniff.matches?.length
+    ? fullSniff.matches
+    : [{ trigger: fullSniff.trigger || "unknown", index: 0 }];
+  const MAX_WINDOWS = 6;
+  const auditedCategories = new Set<string>();
+  const suspectWindows: Array<{ text: string; trigger: string }> = [];
+  const coveredRanges: Array<{ trigger: string; start: number; end: number }> = [];
+
+  const addWindowForMatch = (m: SniffRiskMatch) => {
+    const start = Math.max(
+      0,
+      Math.min(m.index - MAX_AI_WINDOW / 2, Math.max(0, fullShadow.length - MAX_AI_WINDOW))
+    );
+    const end = Math.min(fullShadow.length, start + MAX_AI_WINDOW);
+    const alreadyCovered = coveredRanges.some(
+      (r) => r.trigger === m.trigger && m.index >= r.start && m.index < r.end
+    );
+    if (alreadyCovered) return;
+    coveredRanges.push({ trigger: m.trigger, start, end });
     suspectWindows.push({
-      text: fullShadow.slice(0, MAX_AI_WINDOW),
-      trigger: fullSniff.trigger || "unknown"
+      text: fullShadow.slice(start, end),
+      trigger: m.trigger
     });
+  };
+
+  // Pass 1: Guarantee at least one centered window per distinct matched category (highest severity first)
+  for (const m of matches) {
+    if (!auditedCategories.has(m.trigger)) {
+      auditedCategories.add(m.trigger);
+      addWindowForMatch(m);
+      if (suspectWindows.length >= MAX_WINDOWS) break;
+    }
+  }
+  // Pass 2: Audit any distant non-overlapping repeats (e.g. later attack after early benign discussion)
+  for (const m of matches) {
+    if (suspectWindows.length >= MAX_WINDOWS) break;
+    addWindowForMatch(m);
   }
 
   for (const win of suspectWindows) {

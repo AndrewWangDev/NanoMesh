@@ -1095,8 +1095,8 @@ export async function handleForgotPassword(
     return Response.json({ error: "error.invalidCaptcha" }, { status: 400 });
   }
 
-  if (typeof email !== "string" || !isValidEmailDomain(email)) {
-    return Response.json({ error: "error.unsupportedEmailDomain" }, { status: 400 });
+  if (typeof email !== "string" || !isValidEmailSyntax(email)) {
+    return Response.json({ error: "auth.invalidEmail" }, { status: 400 });
   }
 
   // Rate limiting (IP rate limit, global daily limit, and 60s email cooldown)
@@ -1279,8 +1279,8 @@ export async function handleResetPassword(
   let { email, code, newPassword, turnstile_token } = body;
   if (typeof email === "string") email = email.toLowerCase().trim();
 
-  if (typeof email !== "string" || !isValidEmailDomain(email)) {
-    return Response.json({ error: "error.unsupportedEmailDomain" }, { status: 400 });
+  if (typeof email !== "string" || !isValidEmailSyntax(email)) {
+    return Response.json({ error: "auth.invalidEmail" }, { status: 400 });
   }
 
   // Rate limiting (IP rate limit and email rate limit)

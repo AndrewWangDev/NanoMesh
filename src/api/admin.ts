@@ -1933,7 +1933,7 @@ export async function handleAdminUpdateModel(request: Request, env: Env): Promis
         .bind("published", liveModelId, id)
         .run();
 
-      if (model.user_id) {
+      if (model.user_id && model.status !== "published") {
         await dispatchNotification(env, {
           userId: model.user_id,
           category: "model",
