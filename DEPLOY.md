@@ -113,14 +113,13 @@ RESEND_FROM_EMAIL = "noreply@yourdomain.com"              # Verification email s
 FRONTEND_URL = "https://nano.yourdomain.com"              # Fully qualified domain name of your frontend
 ```
 
-### Optional scheduled maintenance
+### Billing recovery and optional attachment cleanup
 
-The sample leaves `[triggers]` commented out. A fresh Worker installed from it has no Cron schedule unless the operator configures one. The optional `0 3 * * *` example runs daily at 03:00 UTC. Each invocation runs the following maintenance:
+- The sample enables `*/15 * * * *` for billing recovery. Each invocation reconciles stranded credit reservations and retries up to 50 pending settlements. It makes no R2 calls.
+- Existing deployments that keep `0 3 * * *` retain daily maintenance at 03:00 UTC, including billing retries for compatibility. This schedule also clears expired verification codes, handshakes and counters. With D1 and R2 bound, it can delete `tmp/` objects older than 24 hours unless they belong to committed assets or to uploaded or staged assets in a locked session. Leave this schedule disabled if attachments must be kept.
+- With all schedules disabled, a signed-in administrator can send `POST /api/admin/billing/retry` on the same origin. It runs the same billing recovery and returns counts and the age of the oldest pending settlement. A batch failure returns HTTP 503.
 
-- With D1 and R2 bound, `scheduled()` checks `tmp/` objects older than 24 hours. It keeps objects referenced by committed assets, or by uploaded or staged assets in a locked session. Other old objects, including uploads never attached to a session, are eligible for deletion.
-- With D1 bound, it reconciles stranded credit reservations, retries up to 50 queued billing settlements, and removes expired verification codes, handshakes and operational counters.
-
-Both jobs share the trigger. Enabling it with D1 and R2 can delete attachments. Without scheduled invocations, failed immediate settlements can remain in `pending_billing_settlements`. There is no separate billing-only trigger in this version. To verify a deployment, open the Worker’s **Settings → Trigger Events → View events** and compare recent invocations with Worker logs and the age of pending settlements. [Cloudflare Cron Triggers](https://developers.cloudflare.com/workers/configuration/cron-triggers/#view-past-events)
+Check recent invocations in the Worker’s **Settings → Trigger Events → View events**. Set a log alert for `[BillingRetry] Pending settlements need attention` to detect item failures or a settlement pending for at least one hour. [Cloudflare Cron Triggers](https://developers.cloudflare.com/workers/configuration/cron-triggers/#view-past-events)
 
 ---
 

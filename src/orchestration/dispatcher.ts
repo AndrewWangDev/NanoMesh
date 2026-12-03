@@ -301,42 +301,83 @@ export function isSafeExternalUrl(urlStr: string, requireHttps: boolean = false)
   }
 }
 
-/**
- * Safely decodes a base64 image string with size capping, exception handling,
- * and magic bytes verification (PNG/JPEG/GIF/WebP) to prevent OOM and corrupt R2 writes (NM-AUD-08).
- */
-export function assertSupportedImageBuffer(
-  buffer: ArrayBuffer,
-  maxBytes: number = 15 * 1024 * 1024
-): ArrayBuffer {
+const MAX_GENERATED_IMAGE_BYTES = 15 * 1024 * 1024;
+const MAX_IMAGE_JSON_BYTES = Math.ceil((MAX_GENERATED_IMAGE_BYTES * 4) / 3) + 64 * 1024;
+const IMAGE_RESPONSE_TIMEOUT_MS = 45_000;
+const IMAGE_CANDIDATE_TIMEOUT_MS = 90_000;
+
+function getSupportedImageFormat(buffer: ArrayBuffer, maxBytes = MAX_GENERATED_IMAGE_BYTES) {
   const len = buffer.byteLength;
   if (len === 0 || len > maxBytes) {
     throw new Error(`解码后图像大小异常 (${len} bytes)`);
   }
-  const u8 = new Uint8Array(buffer);
-  const isPng = len >= 4 && u8[0] === 0x89 && u8[1] === 0x50 && u8[2] === 0x4e && u8[3] === 0x47;
-  const isJpeg = len >= 3 && u8[0] === 0xff && u8[1] === 0xd8 && u8[2] === 0xff;
-  const isGif = len >= 4 && u8[0] === 0x47 && u8[1] === 0x49 && u8[2] === 0x46 && u8[3] === 0x38;
-  const isWebp =
-    len >= 12 &&
-    u8[0] === 0x52 &&
-    u8[1] === 0x49 &&
-    u8[2] === 0x46 &&
-    u8[3] === 0x46 &&
-    u8[8] === 0x57 &&
-    u8[9] === 0x45 &&
-    u8[10] === 0x42 &&
-    u8[11] === 0x50;
-
-  if (!isPng && !isJpeg && !isGif && !isWebp) {
-    throw new Error("安全拦截：解码后的图像二进制魔数不属于受支持的图片格式 (PNG/JPEG/GIF/WebP)");
+  const view = new DataView(buffer);
+  if (
+    len >= 45 &&
+    view.getUint32(0) === 0x89504e47 &&
+    view.getUint32(4) === 0x0d0a1a0a &&
+    view.getUint32(8) === 13 &&
+    view.getUint32(12) === 0x49484452 && // IHDR
+    view.getUint32(16) > 0 &&
+    view.getUint32(20) > 0
+  ) {
+    let hasImageData = false;
+    for (let offset = 33; offset <= len - 12;) {
+      const length = view.getUint32(offset);
+      const type = view.getUint32(offset + 4);
+      const next = offset + length + 12;
+      if (next > len) break;
+      if (type === 0x49444154 && length > 0) hasImageData = true; // IDAT
+      if (type === 0x49454e44) {
+        // IEND
+        if (hasImageData && length === 0 && next === len) {
+          return { mimeType: "image/png", extension: "png" };
+        }
+        break;
+      }
+      offset = next;
+    }
   }
+  if (
+    len >= 10 &&
+    view.getUint16(0) === 0xffd8 &&
+    view.getUint8(2) === 0xff &&
+    view.getUint16(len - 2) === 0xffd9
+  ) {
+    return { mimeType: "image/jpeg", extension: "jpg" };
+  }
+  if (
+    len >= 20 &&
+    view.getUint32(0) === 0x47494638 &&
+    (view.getUint16(4) === 0x3761 || view.getUint16(4) === 0x3961) &&
+    view.getUint8(len - 1) === 0x3b
+  ) {
+    return { mimeType: "image/gif", extension: "gif" };
+  }
+  if (
+    len >= 21 &&
+    view.getUint32(0) === 0x52494646 &&
+    view.getUint32(4, true) === len - 8 &&
+    view.getUint32(8) === 0x57454250 &&
+    [0x56503820, 0x5650384c, 0x56503858].includes(view.getUint32(12)) &&
+    view.getUint32(16, true) <= len - 20
+  ) {
+    return { mimeType: "image/webp", extension: "webp" };
+  }
+  throw new Error("图像格式无效或数据截断 (PNG/JPEG/GIF/WebP)");
+}
+
+export function assertSupportedImageBuffer(
+  buffer: ArrayBuffer,
+  maxBytes = MAX_GENERATED_IMAGE_BYTES
+): ArrayBuffer {
+  getSupportedImageFormat(buffer, maxBytes);
   return buffer;
 }
 
 export function decodeBase64ImageWithGuard(
   b64Str: string,
-  maxDecodedBytes: number = 15 * 1024 * 1024
+  maxDecodedBytes = MAX_GENERATED_IMAGE_BYTES
 ): ArrayBuffer {
   if (typeof b64Str !== "string" || !b64Str.trim()) {
     throw new Error("空或非法的图像 Base64 数据");
@@ -365,6 +406,206 @@ export function decodeBase64ImageWithGuard(
   }
 
   return assertSupportedImageBuffer(u8.buffer as ArrayBuffer, maxDecodedBytes);
+}
+
+function producesImage(model: ModelMetadata): boolean {
+  return (
+    model.out_modalities?.includes("image") ||
+    (!model.endpoint?.startsWith("http") && model.endpoint?.includes("flux")) ||
+    false
+  );
+}
+
+function discardImageResponse(result: unknown): void {
+  const body = result instanceof Response ? result.body : result;
+  if (body instanceof ReadableStream && !body.locked) {
+    void body.cancel().catch(() => {});
+  }
+}
+
+interface ImageResponseReader {
+  request<T>(fetchResponse: (signal: AbortSignal) => Promise<T>): Promise<T>;
+  read(body: ReadableStream<Uint8Array> | null, maxBytes: number): Promise<ArrayBuffer>;
+}
+
+async function executeImageCandidate(
+  parentSignal: AbortSignal,
+  load: (reader: ImageResponseReader) => Promise<ArrayBuffer>,
+  publish: (image: ArrayBuffer, assertCandidateRunning: () => void) => Promise<string>
+): Promise<string> {
+  parentSignal.throwIfAborted();
+  const candidate = new AbortController();
+  const { signal } = candidate;
+  const deadline = Date.now() + IMAGE_CANDIDATE_TIMEOUT_MS;
+  const totalTimeout = new Error("图像候选超过 90 秒总时限");
+  const abortCandidate = () => candidate.abort(parentSignal.reason);
+  parentSignal.addEventListener("abort", abortCandidate, { once: true });
+  const totalTimer = setTimeout(() => candidate.abort(totalTimeout), IMAGE_CANDIDATE_TIMEOUT_MS);
+  const assertCandidateRunning = () => {
+    if (Date.now() >= deadline) candidate.abort(totalTimeout);
+    signal.throwIfAborted();
+  };
+
+  async function waitFor<T>(
+    operation: () => Promise<T>,
+    timeoutMessage: string,
+    discard?: (result: T) => void
+  ): Promise<T> {
+    assertCandidateRunning();
+    const timer = setTimeout(
+      () => candidate.abort(new Error(timeoutMessage)),
+      IMAGE_RESPONSE_TIMEOUT_MS
+    );
+    let onAbort: () => void = () => {};
+    const interrupted = new Promise<never>((_, reject) => {
+      onAbort = () => reject(signal.reason);
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+    try {
+      return await Promise.race([
+        interrupted,
+        Promise.resolve()
+          .then(() => {
+            signal.throwIfAborted();
+            return operation();
+          })
+          .then((result) => {
+            if (Date.now() >= deadline) candidate.abort(totalTimeout);
+            if (signal.aborted) discard?.(result);
+            signal.throwIfAborted();
+            return result;
+          })
+      ]);
+    } finally {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", onAbort);
+    }
+  }
+
+  async function read(
+    body: ReadableStream<Uint8Array> | null,
+    maxBytes: number
+  ): Promise<ArrayBuffer> {
+    if (!body) throw new Error("图像响应缺少正文");
+    const reader = body.getReader();
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    let done = false;
+    try {
+      while (!done) {
+        const result = await waitFor(() => reader.read(), "图像响应正文连续 45 秒未收到数据");
+        if (result.done) {
+          done = true;
+          break;
+        }
+        if (!result.value?.byteLength) continue;
+        size += result.value.byteLength;
+        if (size > maxBytes) throw new Error(`图像响应正文超过 ${maxBytes} 字节上限`);
+        chunks.push(result.value);
+      }
+    } finally {
+      if (!done) void reader.cancel(signal.reason).catch(() => {});
+      reader.releaseLock();
+    }
+    const buffer = new Uint8Array(size);
+    let offset = 0;
+    for (const chunk of chunks) {
+      buffer.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return buffer.buffer;
+  }
+
+  try {
+    const buffer = await load({
+      request: (fetchResponse) =>
+        waitFor(() => fetchResponse(signal), "图像接口 45 秒内未响应", discardImageResponse),
+      read
+    });
+    assertCandidateRunning();
+    return await publish(buffer, assertCandidateRunning);
+  } finally {
+    clearTimeout(totalTimer);
+    parentSignal.removeEventListener("abort", abortCandidate);
+  }
+}
+
+async function readCloudGeneratedImage(
+  reader: ImageResponseReader,
+  targetUrl: string,
+  init: RequestInit,
+  requireHttps: boolean
+): Promise<ArrayBuffer> {
+  const response = await reader.request((signal) =>
+    fetch(targetUrl, { ...init, signal, redirect: "manual" })
+  );
+  if (!response.ok) {
+    discardImageResponse(response);
+    if (response.status >= 300 && response.status < 400) {
+      throw new Error(`[SECURITY_REJECTED] 算力终端禁止 HTTP 重定向 (Status ${response.status})`);
+    }
+    if (response.status === 401 || response.status === 403) {
+      throw new Error(`[SECURITY_REJECTED] 算力网关鉴权拒绝 (HTTP ${response.status})`);
+    }
+    throw new Error(`图像接口请求失败 (HTTP ${response.status})`);
+  }
+
+  const json = JSON.parse(
+    new TextDecoder().decode(await reader.read(response.body, MAX_IMAGE_JSON_BYTES))
+  );
+  const entry = json?.data?.[0];
+  const parts = json?.candidates?.[0]?.content?.parts;
+  const inlineImage = Array.isArray(parts)
+    ? parts.find((part) => typeof part?.inlineData?.data === "string")?.inlineData?.data
+    : undefined;
+  const base64 = entry?.b64_json || inlineImage;
+  if (base64) return decodeBase64ImageWithGuard(base64);
+
+  const imageUrl = entry?.url;
+  if (!imageUrl) throw new Error("图像接口未返回图片");
+  if (typeof imageUrl !== "string" || !isSafeExternalUrl(imageUrl, requireHttps)) {
+    throw new Error("图像接口返回了不安全的图片地址");
+  }
+  const { port } = new URL(imageUrl);
+  if (port && port !== "443" && (requireHttps || port !== "80")) {
+    throw new Error("图像接口返回了不允许的图片端口");
+  }
+  const image = await reader.request((signal) => fetch(imageUrl, { signal, redirect: "manual" }));
+  if (!image.ok) {
+    discardImageResponse(image);
+    if (image.status >= 300 && image.status < 400) {
+      throw new Error(`图片地址禁止 HTTP 重定向 (Status ${image.status})`);
+    }
+    throw new Error(`读取图片失败 (HTTP ${image.status})`);
+  }
+  if (Number(image.headers.get("content-length")) > MAX_GENERATED_IMAGE_BYTES) {
+    discardImageResponse(image);
+    throw new Error("图像响应声明的图片大小超过 15 MiB");
+  }
+  return reader.read(image.body, MAX_GENERATED_IMAGE_BYTES);
+}
+
+async function readEdgeGeneratedImage(
+  reader: ImageResponseReader,
+  request: () => Promise<unknown>
+): Promise<ArrayBuffer> {
+  const image = await reader.request(request);
+  if (image instanceof Response) {
+    if (!image.ok) {
+      discardImageResponse(image);
+      throw new Error(`Workers AI 图像接口请求失败 (HTTP ${image.status})`);
+    }
+    return reader.read(image.body, MAX_GENERATED_IMAGE_BYTES);
+  }
+  if (image instanceof ReadableStream) return reader.read(image, MAX_GENERATED_IMAGE_BYTES);
+  if (image instanceof ArrayBuffer) return image;
+  if (image instanceof Uint8Array && image.byteLength <= MAX_GENERATED_IMAGE_BYTES) {
+    return new Uint8Array(image).buffer;
+  }
+  if (image && typeof image === "object" && "image" in image && typeof image.image === "string") {
+    return decodeBase64ImageWithGuard(image.image);
+  }
+  throw new Error("Workers AI 图像接口未返回有效图片或大小超限");
 }
 
 const LLM_META_MARKER_RE =
@@ -1948,43 +2189,47 @@ export async function executeDAGStream(
             imageBuffer: ArrayBuffer,
             sourceLabel: string,
             usedPrompt: string,
-            executingModel?: ModelMetadata
+            executingModel: ModelMetadata,
+            assertCandidateRunning: () => void
           ): Promise<string> {
+            assertBatchRunning();
+            const { mimeType, extension } = getSupportedImageFormat(imageBuffer);
+            if (!env.R2) throw new Error("图像生成需要已绑定的 R2");
+            const imgDigestHex = await computeSha256BytesHex(imageBuffer);
+            assertCandidateRunning();
             assertBatchRunning();
             const generatedAssetId = crypto.randomUUID();
             const safeUserId = options.userId || envelope.user_id || "anonymous";
             const cleanSessionId = (envelope.session_id || "session")
               .replace(/[^a-zA-Z0-9_-]/g, "_")
               .slice(0, 64);
-            const newAssetKey = `tmp/${safeUserId}/${cleanSessionId}/${generatedAssetId}.png`;
+            const newAssetKey = `tmp/${safeUserId}/${cleanSessionId}/${generatedAssetId}.${extension}`;
             if (options.onRegisterStagingAsset) {
               await options.onRegisterStagingAsset({
                 assetId: generatedAssetId,
                 modality: "image",
-                mimeType: "image/png",
+                mimeType,
                 r2Key: newAssetKey,
                 fileSize: imageBuffer.byteLength
               });
             }
+            assertCandidateRunning();
             assertBatchRunning();
-            if (env.R2) {
-              await env.R2.put(newAssetKey, imageBuffer, {
-                httpMetadata: { contentType: "image/png" },
-                customMetadata: {
-                  userId: safeUserId,
-                  sessionId: envelope.session_id,
-                  assetId: generatedAssetId,
-                  roleId: node.role.role_id
-                }
-              });
-            }
-
-            const imgDigestHex = await computeSha256BytesHex(imageBuffer);
+            await env.R2.put(newAssetKey, imageBuffer, {
+              httpMetadata: { contentType: mimeType },
+              customMetadata: {
+                userId: safeUserId,
+                sessionId: envelope.session_id,
+                assetId: generatedAssetId,
+                roleId: node.role.role_id
+              }
+            });
+            assertCandidateRunning();
             assertBatchRunning();
             const mediaArtifact: MediaArtifact = {
               asset_id: generatedAssetId,
               modality: "image",
-              mime_type: "image/png",
+              mime_type: mimeType,
               file_size: imageBuffer.byteLength,
               r2_key: newAssetKey,
               source_digest: imgDigestHex
@@ -1995,20 +2240,20 @@ export async function executeDAGStream(
             hasBillableWork = true;
             inFlightNodeCost = Math.max(
               inFlightNodeCost,
-              calculateExpectedNodeCost(executingModel || node.selected_model)
+              calculateExpectedNodeCost(executingModel)
             );
             sendEvent("asset_chunk", {
               role_id: node.role.role_id,
               role_name: node.role.name_zh,
               asset_id: generatedAssetId,
               modality: "image",
-              mime_type: "image/png",
+              mime_type: mimeType,
               file_size: imageBuffer.byteLength,
               r2_key: newAssetKey,
               preview_url: `/api/assets/${generatedAssetId}?key=${encodeURIComponent(newAssetKey)}`
             });
 
-            return `[${sourceLabel}: ${generatedAssetId}.png (体积: ${(imageBuffer.byteLength / 1024).toFixed(1)} KB)]\n提示词: ${usedPrompt}`;
+            return `[${sourceLabel}: ${generatedAssetId}.${extension} (体积: ${(imageBuffer.byteLength / 1024).toFixed(1)} KB)]\n提示词: ${usedPrompt}`;
           }
 
           async function dispatchBrowserNodeExecution(
@@ -2194,12 +2439,14 @@ export async function executeDAGStream(
           let nodeOutput = "";
           let actualExecutingModel: ModelMetadata = node.selected_model;
           let nodeCost = 0;
-          const cachedOutput = await lookupDeterministicCache(
-            env,
-            cacheKey,
-            scopedUserId,
-            scopedSessionId
-          );
+          const roleProducesImage = node.role.out_modalities.includes("image");
+          const roleRequiresImage =
+            roleProducesImage && node.role.out_modalities.every((modality) => modality === "image");
+          // The result cache stores text only, so it cannot deliver a generated image.
+          const cachedOutput =
+            roleProducesImage || producesImage(node.selected_model)
+              ? null
+              : await lookupDeterministicCache(env, cacheKey, scopedUserId, scopedSessionId);
 
           if (cachedOutput) {
             // Cache Hit: 0 cost, instant return!
@@ -2325,6 +2572,7 @@ export async function executeDAGStream(
               assertBatchRunning();
               const currentCandidate = candidateModels[attemptIdx];
               const endpoint = currentCandidate.endpoint;
+              const candidateProducesImage = producesImage(currentCandidate);
               let candidateDidStreamChunks = false;
 
               // Incremental pre-deduction guard for pricier standby cloud models (prevents 1-credit failover abuse)
@@ -2463,6 +2711,9 @@ export async function executeDAGStream(
                 const builtMessages = buildDownstreamMessages(downstreamParts, currentCandidate);
                 assertBatchRunning();
 
+                if (roleRequiresImage && !candidateProducesImage) {
+                  throw new Error("该模型未声明图像输出，无法完成生图岗位");
+                }
                 if (endpoint.startsWith("http")) {
                   if (!isSafeExternalUrl(endpoint)) {
                     console.warn(
@@ -2480,8 +2731,7 @@ export async function executeDAGStream(
                   let requestPayload: any;
 
                   if (apiFormat === "google_ai") {
-                    const isStream =
-                      isTailNode && !currentCandidate.out_modalities?.includes("image");
+                    const isStream = isTailNode && !candidateProducesImage;
                     if (
                       !targetUrl.includes(":generateContent") &&
                       !targetUrl.includes(":streamGenerateContent")
@@ -2502,7 +2752,7 @@ export async function executeDAGStream(
                         maxOutputTokens: 2048
                       }
                     };
-                  } else if (currentCandidate.out_modalities?.includes("image")) {
+                  } else if (candidateProducesImage) {
                     // Format OpenAI-compatible Images API payload (e.g. /v1/images/generations)
                     requestPayload = {
                       model: currentCandidate.model_id || "dall-e-3",
@@ -2529,6 +2779,29 @@ export async function executeDAGStream(
                   });
 
                   assertBatchRunning();
+                  if (candidateProducesImage) {
+                    nodeOutput = await executeImageCandidate(
+                      abortController.signal,
+                      (reader) =>
+                        readCloudGeneratedImage(
+                          reader,
+                          targetUrl,
+                          { method: "POST", headers: reqHeaders, body: payloadStr },
+                          env.ENVIRONMENT === "production"
+                        ),
+                      (image, assertCandidateRunning) =>
+                        persistAndEmitGeneratedImage(
+                          image,
+                          "外部商业生图模型已存入账本",
+                          guardedPromptContent,
+                          currentCandidate,
+                          assertCandidateRunning
+                        )
+                    );
+                    actualExecutingModel = currentCandidate;
+                    isExecutionSuccess = true;
+                    break;
+                  }
                   const fRes = await callWithTimeout(
                     async (callSignal) => {
                       const res = await fetch(targetUrl, {
@@ -2603,106 +2876,7 @@ export async function executeDAGStream(
                   } else {
                     parsed = await callWithTimeout(
                       async () => {
-                        const jsonRes: any = await fRes.json().catch(() => ({}));
-                        if (currentCandidate.out_modalities?.includes("image")) {
-                          const geminiInlinePart = Array.isArray(jsonRes.candidates)
-                            ? (jsonRes.candidates[0]?.content?.parts || []).find(
-                                (p: any) => p?.inlineData?.data
-                              )
-                            : null;
-                          let b64Str =
-                            jsonRes.data?.[0]?.b64_json || geminiInlinePart?.inlineData?.data;
-                          let imgBuffer: ArrayBuffer | null = null;
-                          if (b64Str) {
-                            imgBuffer = decodeBase64ImageWithGuard(b64Str);
-                          } else if (jsonRes.data?.[0]?.url) {
-                            const imageUrl = jsonRes.data[0].url;
-                            const requireHttps = env.ENVIRONMENT === "production";
-                            let imagePortOk = false;
-                            if (
-                              typeof imageUrl === "string" &&
-                              isSafeExternalUrl(imageUrl, requireHttps)
-                            ) {
-                              try {
-                                const imgParsed = new URL(imageUrl);
-                                imagePortOk =
-                                  !imgParsed.port ||
-                                  imgParsed.port === "443" ||
-                                  (!requireHttps && imgParsed.port === "80");
-                              } catch {}
-                            }
-                            if (!imagePortOk) {
-                              throw new Error(
-                                `安全违规：拒绝访问未经授权或存在安全隐患的外部图片回源地址 (${imageUrl})`
-                              );
-                            }
-                            const fetched = await callWithTimeout(
-                              (sig) => fetch(imageUrl, { redirect: "manual", signal: sig }),
-                              30000,
-                              abortController.signal
-                            );
-                            if (fetched.status >= 300 && fetched.status < 400) {
-                              throw new Error(
-                                `安全违规：外部图片回源地址禁止 HTTP 重定向 (Status ${fetched.status})`
-                              );
-                            }
-                            if (!fetched.ok) {
-                              throw new Error(`外部图片拉取失败 (HTTP ${fetched.status})`);
-                            }
-                            const MAX_IMAGE_SIZE = 15 * 1024 * 1024;
-                            const contentLengthStr = fetched.headers.get("content-length");
-                            if (
-                              contentLengthStr &&
-                              parseInt(contentLengthStr, 10) > MAX_IMAGE_SIZE
-                            ) {
-                              throw new Error(
-                                `安全防御拦截：回源图片体积 (${contentLengthStr} bytes) 超过 15MB 安全上限`
-                              );
-                            }
-                            if (fetched.body) {
-                              const reader = fetched.body.getReader();
-                              const chunks: Uint8Array[] = [];
-                              let totalBytes = 0;
-                              while (true) {
-                                const { done, value } = await reader.read();
-                                if (done) break;
-                                if (value) {
-                                  totalBytes += value.byteLength;
-                                  if (totalBytes > MAX_IMAGE_SIZE) {
-                                    reader.cancel();
-                                    throw new Error(
-                                      `安全防御拦截：回源图片数据流体积已超 15MB 阈值，强行熔断`
-                                    );
-                                  }
-                                  chunks.push(value);
-                                }
-                              }
-                              const merged = new Uint8Array(totalBytes);
-                              let offset = 0;
-                              for (const c of chunks) {
-                                merged.set(c, offset);
-                                offset += c.byteLength;
-                              }
-                              imgBuffer = merged.buffer as ArrayBuffer;
-                            } else {
-                              const buf = await fetched.arrayBuffer();
-                              if (buf.byteLength > MAX_IMAGE_SIZE) {
-                                throw new Error(`安全防御拦截：回源图片体积超过 15MB 安全上限`);
-                              }
-                              imgBuffer = buf;
-                            }
-                          }
-
-                          if (imgBuffer && imgBuffer.byteLength > 0) {
-                            imgBuffer = assertSupportedImageBuffer(imgBuffer, 15 * 1024 * 1024);
-                            return await persistAndEmitGeneratedImage(
-                              imgBuffer,
-                              "外部商业生图模型已存入账本",
-                              guardedPromptContent,
-                              currentCandidate
-                            );
-                          }
-                        }
+                        const jsonRes = await fRes.json().catch(() => ({}));
                         return await parseAIResponse(jsonRes);
                       },
                       45000,
@@ -2729,6 +2903,25 @@ export async function executeDAGStream(
                       `[${currentCandidate.display_name}]: 输出过短或空 (len=${parsed?.length || 0})`
                     );
                   }
+                } else if (candidateProducesImage) {
+                  nodeOutput = await executeImageCandidate(
+                    abortController.signal,
+                    (reader) =>
+                      readEdgeGeneratedImage(reader, () =>
+                        env.AI.run(endpoint as any, { prompt: guardedPromptContent, steps: 4 })
+                      ),
+                    (image, assertCandidateRunning) =>
+                      persistAndEmitGeneratedImage(
+                        image,
+                        "系统生成图像资产已存入会话账本",
+                        guardedPromptContent,
+                        currentCandidate,
+                        assertCandidateRunning
+                      )
+                  );
+                  actualExecutingModel = currentCandidate;
+                  isExecutionSuccess = true;
+                  break;
                 } else if (endpoint.includes("moondream") && imageB64) {
                   // Moondream 3.1 Vision Language Model (MoE 9B/2B active)
                   const aiRes = await callWithTimeout(
@@ -2826,60 +3019,6 @@ export async function executeDAGStream(
                   } else {
                     candidateErrors.push(
                       `[${currentCandidate.display_name}]: 语音转写输出过短或为空`
-                    );
-                  }
-                } else if (
-                  endpoint.includes("flux") ||
-                  currentCandidate.out_modalities?.includes("image")
-                ) {
-                  // Workers AI Flux Image Generation Model
-                  const aiRes: any = await callWithTimeout(
-                    () =>
-                      env.AI.run(endpoint as any, {
-                        prompt: guardedPromptContent,
-                        steps: 4
-                      }),
-                    45000,
-                    abortController.signal
-                  );
-                  if (aiRes) {
-                    let imageBuffer: ArrayBuffer | null = null;
-                    if (aiRes instanceof ReadableStream || typeof aiRes.getReader === "function") {
-                      const resp = new Response(aiRes);
-                      imageBuffer = await resp.arrayBuffer();
-                    } else if (aiRes instanceof ArrayBuffer) {
-                      imageBuffer = aiRes;
-                    } else if (aiRes instanceof Uint8Array) {
-                      imageBuffer = aiRes.buffer.slice(
-                        aiRes.byteOffset,
-                        aiRes.byteOffset + aiRes.byteLength
-                      ) as ArrayBuffer;
-                    } else if (aiRes.image) {
-                      imageBuffer = decodeBase64ImageWithGuard(aiRes.image);
-                    } else {
-                      throw new Error(
-                        "Workers AI 图像节点返回了不可识别的异常数据结构（拒绝写入损坏占位数据）"
-                      );
-                    }
-
-                    if (imageBuffer && imageBuffer.byteLength > 0) {
-                      nodeOutput = await persistAndEmitGeneratedImage(
-                        imageBuffer,
-                        "系统生成图像资产已存入会话账本",
-                        guardedPromptContent,
-                        currentCandidate
-                      );
-                      actualExecutingModel = currentCandidate;
-                      isExecutionSuccess = true;
-                      break;
-                    } else {
-                      candidateErrors.push(
-                        `[${currentCandidate.display_name}]: 图像生成数据流为空 (byteLength=0)`
-                      );
-                    }
-                  } else {
-                    candidateErrors.push(
-                      `[${currentCandidate.display_name}]: 图像生成接口未返回有效数据`
                     );
                   }
                 } else if (
@@ -3023,6 +3162,8 @@ export async function executeDAGStream(
 
             if (
               isExecutionSuccess &&
+              !roleProducesImage &&
+              !producesImage(actualExecutingModel) &&
               !isSuspiciousNoImage &&
               nodeOutput.length > 20 &&
               !isStreamCancelled

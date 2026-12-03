@@ -41,7 +41,7 @@ import {
   tombstoneAndPurgeSession,
   verifySessionAssetR2Access
 } from "../src/api/session";
-import { handleDeleteHistoryItem, handleSaveHistory } from "../src/api/history";
+import { handleDeleteHistoryItem, handleGetHistory, handleSaveHistory } from "../src/api/history";
 import { handleDeleteAccount } from "../src/api/user";
 import { handleChatUpload } from "../src/api/presign";
 import { handleRedeem } from "../src/api/billing";
@@ -83,8 +83,9 @@ function createRealSqliteD1(
         const info = stmt.run(...bound);
         return { meta: { changes: Number(info.changes || 0) } };
       },
-      _executeSync(): { meta: { changes: number } } {
+      _executeSync(): { meta: { changes: number }; results?: unknown[] } {
         const stmt = db.prepare(sql);
+        if (/^\s*SELECT\b/i.test(sql)) return { results: stmt.all(...bound), meta: { changes: 0 } };
         const info = stmt.run(...bound);
         return { meta: { changes: Number(info.changes || 0) } };
       }
@@ -911,6 +912,268 @@ async function verifyConcurrentProfileRename(db: DatabaseSync, env: Env) {
   console.log("  [PASS] NM-F06 concurrent rename, existing-name response and D1 error isolation");
 }
 
+async function verifyImageDelivery(env: Env, userId: string) {
+  const png = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+    "base64"
+  );
+  const gif = Buffer.from("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7", "base64");
+  const sample = buildSampleDag();
+  const baseNode = sample.nodes[0];
+  const role = { ...baseNode.role, role_id: "nm-b04-image", out_modalities: ["image"] };
+  const edge = {
+    ...baseNode.selected_model,
+    model_id: "nm-b04-flux",
+    endpoint: "@cf/fixture/flux",
+    out_modalities: ["image"]
+  };
+  const cloud = {
+    ...edge,
+    model_id: "nm-b04-cloud",
+    endpoint: "https://images-api.example.test/v1/images/generations",
+    inference_target: "cloud" as const,
+    api_format: "openai_compat" as const
+  };
+  const envelope = buildEnvelope("nm-b04-image-delivery", userId, "Draw a small landscape");
+  const cdn = "https://images.example.test/result";
+  const realFetch = globalThis.fetch;
+  const realSetTimeout = globalThis.setTimeout;
+  let edgeCalls = 0;
+  let cacheCalls = 0;
+  let edgeOutput: () => unknown = () => new Uint8Array(png);
+  let cloudOutput: (init?: RequestInit) => Response | Promise<Response> = () =>
+    Response.json({ data: [{ b64_json: gif.toString("base64") }] });
+  let cdnOutput: (init?: RequestInit) => Response | Promise<Response> = () => new Response(png);
+
+  async function start(model = edge, standby: (typeof edge)[] = []) {
+    const order: Array<{ name: string; mime?: string; key?: string }> = [];
+    const charges: number[] = [];
+    const outcomes: string[] = [];
+    const imageEnv = {
+      ...env,
+      DB: {
+        ...env.DB,
+        prepare(sql: string) {
+          if (sql.includes("dag_execution_cache")) cacheCalls++;
+          return env.DB.prepare(sql);
+        }
+      } as D1Database,
+      AI: {
+        async run() {
+          edgeCalls++;
+          return edgeOutput();
+        }
+      } as unknown as Env["AI"],
+      R2: {
+        ...env.R2,
+        put(key: string, value: ArrayBuffer, options?: R2PutOptions) {
+          const mime = (options?.httpMetadata as R2HTTPMetadata)?.contentType;
+          order.push({ name: "put", mime, key });
+          return env.R2.put(key, value, options);
+        }
+      } as R2Bucket
+    };
+    const stream = await executeDAGStream(
+      imageEnv,
+      buildSampleDag({
+        template: { ...sample.template, tail_modalities: ["image"] },
+        nodes: [{ ...baseNode, role, selected_model: model, standby_models: standby }]
+      }),
+      envelope,
+      {
+        userId,
+        sessionId: envelope.session_id,
+        preDeductedCredits: 1,
+        hasPreDeducted: true,
+        onRegisterStagingAsset: async ({ mimeType, r2Key }) => {
+          order.push({ name: "staging", mime: mimeType, key: r2Key });
+        },
+        onCompleteStateCommit: async ({ generatedMedia }) => {
+          assert.equal(generatedMedia.length, 1);
+          for (const { mime_type, r2_key } of generatedMedia) {
+            order.push({ name: "commit", mime: mime_type, key: r2_key });
+          }
+          return { committed: true, snapshot: null };
+        },
+        onFinishWithoutCommit: async ({ outcome }) => {
+          outcomes.push(outcome);
+        },
+        onSettlePhaseBilling: async ({ actualCost }) => {
+          charges.push(actualCost);
+          return "settled";
+        }
+      }
+    );
+    return { stream, order, charges, outcomes };
+  }
+
+  async function assertImage(result: Awaited<ReturnType<typeof start>>, mime: string, ext: string) {
+    const sse = await new Response(result.stream).text();
+    assert.ok(sse.includes("event: dag_complete"), sse);
+    assert.ok(sse.includes("event: asset_chunk"), sse);
+    assert.ok(sse.includes(`"mime_type":"${mime}"`), sse);
+    assert.ok(!sse.includes('"cache_hit":true'), sse);
+    assert.deepEqual(result.charges, [1]);
+    assert.deepEqual(
+      result.order.map(({ name }) => name),
+      ["staging", "put", "commit"]
+    );
+    const key = result.order[0]?.key;
+    assert.ok(key?.endsWith(ext));
+    assert.ok(result.order.every((entry) => entry.mime === mime && entry.key === key));
+    return key;
+  }
+
+  async function assertFailure(result: Awaited<ReturnType<typeof start>>, reason: RegExp) {
+    const sse = await new Response(result.stream).text();
+    assert.match(sse, reason);
+    assert.match(sse, /event: dag_error/);
+    assert.doesNotMatch(sse, /event: (dag_complete|asset_chunk)/);
+    assert.deepEqual(result.order, []);
+    assert.deepEqual(result.charges, [0]);
+  }
+
+  try {
+    globalThis.fetch = async (input, init) => {
+      const url = String(input);
+      if (url === cloud.endpoint) return cloudOutput(init);
+      if (url === cdn) return cdnOutput(init);
+      throw new Error("Unexpected external request in image test: " + url);
+    };
+    globalThis.setTimeout = ((fn: () => void, delay?: number) =>
+      realSetTimeout(
+        fn,
+        delay === 45_000 ? 120 : delay === 90_000 ? 240 : delay
+      )) as typeof setTimeout;
+
+    const firstKey = await assertImage(await start(), "image/png", ".png");
+    const secondKey = await assertImage(await start(), "image/png", ".png");
+    assert.notEqual(firstKey, secondKey);
+    assert.equal(edgeCalls, 2);
+    await assertImage(await start(cloud), "image/gif", ".gif");
+    cloudOutput = () =>
+      Response.json({ choices: [{ message: { content: "I cannot draw this." } }] });
+    await assertFailure(await start(cloud), /图像接口未返回图片/);
+
+    const invalid = new TextEncoder().encode("This is an upstream error, not an image.");
+    edgeOutput = () => new Response(invalid, { headers: { "Content-Type": "image/png" } });
+    await assertFailure(await start(), /图像格式无效/);
+    edgeOutput = () => new Uint8Array(png.subarray(0, 20));
+    await assertFailure(await start(), /图像格式无效|数据截断/);
+    edgeOutput = () => new Uint8Array(0);
+    await assertFailure(await start(), /图像大小异常/);
+    cloudOutput = () =>
+      Response.json({ data: [{ b64_json: Buffer.from(invalid).toString("base64") }] });
+    await assertFailure(await start(cloud), /图像格式无效/);
+    edgeOutput = () => new Response(new Uint8Array(15 * 1024 * 1024 + 1));
+    await assertFailure(await start(), /超过 15728640 字节上限/);
+
+    let cancelledBodies = 0;
+    const suspendedBody = () =>
+      new ReadableStream<Uint8Array>({
+        cancel() {
+          cancelledBodies++;
+        }
+      });
+    edgeOutput = suspendedBody;
+    await assertFailure(await start(), /连续 45 秒/);
+    assert.equal(cancelledBodies, 1);
+
+    let releaseEdge!: (stream: ReadableStream<Uint8Array>) => void;
+    edgeOutput = () =>
+      new Promise<ReadableStream<Uint8Array>>((resolve) => (releaseEdge = resolve));
+    await assertFailure(await start(), /45 秒内未响应/);
+    releaseEdge(suspendedBody());
+    await new Promise((resolve) => realSetTimeout(resolve, 0));
+    assert.equal(cancelledBodies, 2);
+
+    cloudOutput = () => new Response(suspendedBody());
+    await assertFailure(await start(cloud), /连续 45 秒/);
+    assert.equal(cancelledBodies, 3);
+
+    let cloudSignal: AbortSignal | null | undefined;
+    cloudOutput = (init) => {
+      cloudSignal = init?.signal;
+      return Response.json({ data: [{ url: cdn }] });
+    };
+    cdnOutput = (init) => {
+      assert.ok(cloudSignal);
+      assert.equal(init?.signal, cloudSignal);
+      return new Response(suspendedBody());
+    };
+    await assertFailure(await start(cloud), /连续 45 秒/);
+    assert.equal(cancelledBodies, 4);
+    assert.equal((cloudSignal as AbortSignal | undefined)?.aborted, true);
+    cdnOutput = () => new Response(invalid);
+    await assertFailure(await start(cloud), /图像格式无效/);
+    cdnOutput = () => new Response(png);
+    await assertImage(await start(cloud), "image/png", ".png");
+
+    // Each HTTP stage returns before idle timeout. Together they exceed one candidate budget.
+    const nextChunk = () => new Promise((resolve) => realSetTimeout(resolve, 70));
+    cloudOutput = async () => {
+      await nextChunk();
+      return Response.json({ data: [{ url: cdn }] });
+    };
+    cdnOutput = async () => {
+      await nextChunk();
+      return new Response(
+        new ReadableStream<Uint8Array>({
+          async pull(controller) {
+            await nextChunk();
+            controller.enqueue(new Uint8Array([0]));
+          },
+          cancel() {
+            cancelledBodies++;
+          }
+        })
+      );
+    };
+    await assertFailure(await start(cloud), /90 秒总时限/);
+    assert.equal(cancelledBodies, 5);
+
+    cloudOutput = () => Response.json({ data: [{ b64_json: gif.toString("base64") }] });
+    edgeOutput = suspendedBody;
+    const failover = await start(edge, [cloud]);
+    const failoverSse = await new Response(failover.stream).text();
+    assert.match(failoverSse, /event: node_failover/);
+    assert.match(failoverSse, /event: dag_complete/);
+    assert.equal(failover.order.filter(({ name }) => name === "commit").length, 1);
+    assert.deepEqual(failover.charges, [1]);
+    assert.equal(cancelledBodies, 6);
+
+    let edgeStarted!: () => void;
+    const started = new Promise<void>((resolve) => (edgeStarted = resolve));
+    edgeOutput = () => {
+      edgeStarted();
+      return suspendedBody();
+    };
+    let standbyCalls = 0;
+    cloudOutput = () => {
+      standbyCalls++;
+      throw new Error("Cancel must not run standby");
+    };
+    const cancelled = await start(edge, [cloud]);
+    await started;
+    await cancelled.stream.cancel("user cancelled");
+    await new Promise((resolve) => realSetTimeout(resolve, 0));
+    assert.deepEqual(cancelled.charges, [0]);
+    assert.deepEqual(cancelled.order, []);
+    assert.deepEqual(cancelled.outcomes, ["ABORTED"]);
+    assert.equal(cancelledBodies, 7);
+    assert.equal(standbyCalls, 0);
+    edgeOutput = () => new Uint8Array(png);
+    await assertImage(await start(), "image/png", ".png");
+    assert.equal(cacheCalls, 0);
+  } finally {
+    globalThis.fetch = realFetch;
+    globalThis.setTimeout = realSetTimeout;
+  }
+  console.log(
+    "  ✓ NM-B04 (Image delivery, cache exclusion, validation, timeout, failover, cancel & retry): PASSED"
+  );
+}
+
 async function runRealSqliteClosureSuite() {
   console.log("==================================================");
   console.log("   NanoMesh Real SQLite (0025) Closure Suite      ");
@@ -1390,6 +1653,36 @@ async function runRealSqliteClosureSuite() {
   const replayJson = JSON.parse(replayRaw) as any;
   assert.equal(replayJson.already_completed, true);
   assert.equal(replayJson.authoritative_git_state.commit_order.length, 1);
+  const getRunResult = (sessionId: string, query: string, token = tokenRev02) =>
+    worker.fetch(
+      new Request("https://nanomesh.local/api/session/" + sessionId + "/run-result?" + query, {
+        headers: { Cookie: "session=" + token }
+      }),
+      env,
+      {} as ExecutionContext
+    );
+  const byOperation = await getRunResult(idempSess, "clientOpId=" + clientOp);
+  assert.equal(byOperation.status, 200);
+  const confirmed = (await byOperation.json()) as any;
+  assert.equal(confirmed.status, "committed");
+  assert.equal(confirmed.run_id, replayJson.run_id);
+  assert.equal(confirmed.final_output, replayJson.final_output);
+  assert.equal(confirmed.base_run_id, replayJson.run_id);
+  assert.equal(confirmed.round_index, 1);
+  assert.equal(confirmed.revision, 1);
+  assert.equal(confirmed.state.commit_order.length, 1);
+  assert.equal(byOperation.headers.get("cache-control"), "private, no-store");
+  const byId = await getRunResult(idempSess, "runId=" + confirmed.run_id);
+  assert.deepEqual(await byId.json(), confirmed);
+  const foreignResult = await getRunResult(idempSess, "runId=" + confirmed.run_id, tokenB);
+  const foreignPayload = (await foreignResult.json()) as any;
+  assert.equal(foreignPayload.status, "not_found");
+  assert.equal(foreignPayload.run_id, undefined);
+  assert.equal(foreignPayload.final_output, undefined);
+  assert.equal((await getRunResult(idempSess, "runId=x&clientOpId=y")).status, 400);
+  console.log(
+    "  ✓ NM-R01 read-only run result by run or operation ID, authorized to the owning account: PASSED"
+  );
   assert.equal(
     (db.prepare("SELECT credits FROM users WHERE user_id = ?").get(userRev02) as any).credits,
     creditsAfterChat1
@@ -1700,9 +1993,13 @@ async function runRealSqliteClosureSuite() {
       }
     } as unknown as D1Database
   };
-  await worker.scheduled({} as ScheduledEvent, cronFaultEnv, {} as ExecutionContext);
+  await worker.scheduled(
+    { cron: "0 3 * * *" } as ScheduledEvent,
+    cronFaultEnv,
+    {} as ExecutionContext
+  );
   assert.ok(await env.R2.get(cronOrphan), "Cron must leave objects intact if the ledger fails");
-  await worker.scheduled({} as ScheduledEvent, cronEnv, {} as ExecutionContext);
+  await worker.scheduled({ cron: "0 3 * * *" } as ScheduledEvent, cronEnv, {} as ExecutionContext);
   for (const key of [cronImage, cronStaging, cronFresh, storedAssetRow.text_r2_key]) {
     assert.ok(await env.R2.get(key), `Cron must retain ${key}`);
   }
@@ -1746,7 +2043,7 @@ async function runRealSqliteClosureSuite() {
       .bind(k, v)
       .run();
   }
-  await worker.scheduled({} as ScheduledEvent, cronEnv, {} as ExecutionContext);
+  await worker.scheduled({ cron: "0 3 * * *" } as ScheduledEvent, cronEnv, {} as ExecutionContext);
   for (const [k, , shouldDelete] of r02Counters) {
     const row = await env.DB.prepare("SELECT value FROM system_counters WHERE key = ?")
       .bind(k)
@@ -1844,11 +2141,12 @@ async function runRealSqliteClosureSuite() {
         new Request("https://nanomesh.local/api/history", {
           method: "POST",
           headers: {
+            "X-History-Version": "2",
             "X-History-Account": userA,
             "Content-Type": "application/json",
             Cookie: `session=${tokenA}`
           },
-          body: JSON.stringify({ sessionId: largeDocSess, rounds: [{ runId: "x" }] })
+          body: JSON.stringify({ sessionId: largeDocSess, round: { runId: "x" } })
         }),
         env
       )
@@ -1881,50 +2179,148 @@ async function runRealSqliteClosureSuite() {
     undefined
   );
 
-  // PLAN-06: History .slice(-100) retains newest 100 rounds
-  const manyRounds = Array.from({ length: 120 }, (_, idx) => ({ round: idx + 1 }));
-  const saveManyRes = await handleSaveHistory(
-    new Request("https://nanomesh.local/api/history", {
-      method: "POST",
-      headers: {
-        "X-History-Account": userA,
-        "Content-Type": "application/json",
-        Cookie: `session=${tokenA}`
-      },
-      body: JSON.stringify({ sessionId: "sess_many_rounds", rounds: manyRounds })
-    }),
-    env
+  // Save 120 through the real handler, with the oldest request arriving last.
+  const historyHeaders = {
+    "X-History-Version": "2",
+    "X-History-Account": userA,
+    Cookie: "session=" + tokenA
+  };
+  const historyUrl = "https://nanomesh.local/api/history";
+  const historySess = "sess_many_rounds";
+  const makeRound = (n: number) => ({
+    runId: "history-" + n,
+    roundIndex: n,
+    userPrompt: "Prompt " + n,
+    assistantOutput: "Reply " + n
+  });
+  const postRound = (round: object, sessionId = historySess, headers = historyHeaders) =>
+    handleSaveHistory(
+      new Request(historyUrl, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ sessionId, title: "A".repeat(150), round })
+      }),
+      env
+    );
+  for (let n = 2; n <= 120; n++) {
+    const saved = await postRound(makeRound(n));
+    assert.equal(saved.status, 200, await saved.clone().text());
+    assert.deepEqual(await saved.json(), {
+      success: true,
+      sessionId: historySess,
+      runId: "history-" + n
+    });
+  }
+  assert.equal((await postRound(makeRound(1))).status, 200);
+  assert.equal(
+    (await postRound({ ...makeRound(120), timestamp: 999, steps: [{ html: "Recovered" }] })).status,
+    200
   );
-  assert.equal(saveManyRes.status, 200);
-  const saveManyJson = (await saveManyRes.json()) as any;
-  assert.equal(saveManyJson.truncated_older_count, 20);
-  const savedRoundsRow = JSON.parse(
+  assert.equal(
+    (await postRound({ ...makeRound(120), assistantOutput: "Different result" })).status,
+    409
+  );
+  assert.equal(
+    (await postRound({ ...makeRound(121), assistantOutput: "字".repeat(180000) })).status,
+    413
+  );
+  assert.equal((await postRound({ runId: "" })).status, 400);
+  assert.equal(
+    (await postRound(makeRound(121), historySess, { ...historyHeaders, "X-History-Version": "1" }))
+      .status,
+    409
+  );
+  assert.equal(
+    (
+      await handleGetHistory(
+        new Request(historyUrl, {
+          headers: {
+            ...historyHeaders,
+            "X-History-Version": "1"
+          }
+        }),
+        env
+      )
+    ).status,
+    409
+  );
+
+  const readRounds = async (sessionId: string, headers = historyHeaders) => {
+    const seen = [];
+    let before: string | null = null;
+    do {
+      const url = new URL(historyUrl);
+      url.searchParams.set("sessionId", sessionId);
+      if (before) url.searchParams.set("before", before);
+      const page = await handleGetHistory(new Request(url, { headers }), env);
+      assert.equal(page.status, 200);
+      const body = (await page.json()) as {
+        rounds: ReturnType<typeof makeRound>[];
+        nextBefore: string | null;
+      };
+      assert.ok(body.rounds.length <= 25);
+      seen.unshift(...body.rounds);
+      assert.ok(!body.nextBefore || body.nextBefore !== before);
+      before = body.nextBefore;
+    } while (before);
+    return seen;
+  };
+  const allRounds = await readRounds(historySess);
+  assert.equal(allRounds.length, 120);
+  assert.deepEqual(
+    allRounds,
+    Array.from({ length: 120 }, (_, i) => makeRound(i + 1))
+  );
+  assert.equal(
     (
       db
-        .prepare("SELECT rounds_json FROM user_chat_sessions WHERE user_id = ? AND session_id = ?")
-        .get(userA, "sess_many_rounds") as any
-    ).rounds_json
+        .prepare(
+          "SELECT length(title) AS n FROM user_chat_sessions WHERE user_id=? AND session_id=?"
+        )
+        .get(userA, historySess) as any
+    ).n,
+    100
   );
-  assert.equal(savedRoundsRow.length, 100);
-  const rejectedHistory = await handleSaveHistory(
-    new Request("https://nanomesh.local/api/history", {
-      method: "POST",
-      headers: { "X-History-Account": userA, Cookie: `session=${tokenA}` },
-      body: JSON.stringify({
-        sessionId: "sess_many_rounds",
-        rounds: Array.from({ length: 100 }, () => ({ output: "x".repeat(6000) }))
-      })
+  assert.deepEqual(
+    await readRounds(historySess, {
+      ...historyHeaders,
+      "X-History-Account": userB,
+      Cookie: "session=" + tokenB
     }),
-    env
+    []
   );
-  assert.equal(rejectedHistory.status, 413);
-  const preservedHistory = db
-    .prepare("SELECT rounds_json FROM user_chat_sessions WHERE user_id = ? AND session_id = ?")
-    .get(userA, "sess_many_rounds") as { rounds_json: string };
-  assert.deepEqual(JSON.parse(preservedHistory.rounds_json), savedRoundsRow);
 
-  assert.equal(savedRoundsRow[0].round, 21);
-  assert.equal(savedRoundsRow[99].round, 120);
+  const legacy = "sess_history_legacy";
+  db.prepare(
+    "INSERT INTO user_chat_sessions (user_id,session_id,trace_id,title,rounds_json) VALUES (?,?,?,?,?)"
+  ).run(
+    userA,
+    legacy,
+    legacy,
+    "Legacy",
+    JSON.stringify([{ assistantOutput: "No old run ID" }, makeRound(2)])
+  );
+  assert.equal((await postRound(makeRound(2), legacy)).status, 200);
+  assert.equal(
+    (await postRound({ ...makeRound(2), assistantOutput: "wrong" }, legacy)).status,
+    409
+  );
+  assert.equal((await postRound(makeRound(3), legacy)).status, 200);
+  const legacyRounds = await readRounds(legacy);
+  assert.equal(legacyRounds.length, 3);
+  assert.equal(legacyRounds[0].assistantOutput, "No old run ID");
+  assert.equal(legacyRounds[2].runId, "history-3");
+  await tombstoneAndPurgeSession(env, userA, legacy);
+  assert.equal((await postRound(makeRound(4), legacy)).status, 410);
+  assert.equal(
+    db
+      .prepare("SELECT count(*) AS n FROM user_chat_history_runs WHERE user_id=? AND session_id=?")
+      .get(userA, legacy)?.n,
+    0
+  );
+  console.log(
+    "  ✓ NM-B01/B02 out-of-order runs, idempotent retry, conflicts, 120 paginated runs, 413, legacy and deletion: PASSED"
+  );
 
   // Account deletion wipes EVERY 0024/0025 table + R2 prefix purges
   await handleDeleteAccount(
@@ -2909,9 +3305,133 @@ async function runRealSqliteClosureSuite() {
     "insufficient_quota"
   );
   assert.equal(balance(), 4);
-  await retryPendingBillingSettlements(env);
-  await retryPendingBillingSettlements(env);
+  let billingR2Calls = 0;
+  const billingCronEnv = {
+    ...env,
+    R2: {
+      ...env.R2,
+      async list() {
+        billingR2Calls++;
+        throw new Error("Billing recovery must not list R2 objects");
+      },
+      async delete() {
+        billingR2Calls++;
+      }
+    }
+  } as Env;
+  const runBillingCron = (cron: string, target = billingCronEnv) =>
+    worker.scheduled({ cron } as ScheduledEvent, target, {} as ExecutionContext);
+  await runBillingCron("0 0 * * *");
+  assert.equal(balance(), 4);
+  await runBillingCron("*/15 * * * *");
+  await runBillingCron("*/15 * * * *");
   assert.equal(balance(), 10);
+
+  const pendingRefund = {
+    userId: billingUser,
+    runId: "run_manual_billing_retry",
+    phase: "initial_stream",
+    actualCost: 1,
+    reservedCredits: 5
+  };
+  assert.equal(
+    await reservePhaseCredits(
+      env,
+      billingUser,
+      pendingRefund.runId,
+      pendingRefund.phase,
+      "initial",
+      5
+    ),
+    "reserved"
+  );
+  assert.equal(await settleOrQueueBillingPhase(failBillingEnv, pendingRefund), "pending");
+  assert.equal(balance(), 5);
+  const pendingRow = () =>
+    db
+      .prepare(
+        "SELECT created_at, last_attempt_at FROM pending_billing_settlements WHERE user_id=? AND run_id=?"
+      )
+      .get(billingUser, pendingRefund.runId);
+  db.prepare(
+    "UPDATE pending_billing_settlements SET created_at=datetime('now', '-2 hours') WHERE user_id=? AND run_id=?"
+  ).run(billingUser, pendingRefund.runId);
+  const originalCreatedAt = pendingRow()?.created_at;
+  const billingAdminToken = await signJWT(
+    { role: "admin", typ: "admin_session", jti: crypto.randomUUID() },
+    await getAdminSigningSecret(env),
+    300
+  );
+  const retryBilling = (cookie: string, target = billingCronEnv) =>
+    worker.fetch(
+      new Request("https://nanomesh.local/api/admin/billing/retry", {
+        method: "POST",
+        headers: { Cookie: cookie }
+      }),
+      target,
+      {} as ExecutionContext
+    );
+  assert.equal((await retryBilling(`session=${tokenA}`)).status, 401);
+  assert.equal(pendingRow()?.last_attempt_at, null);
+  const adminCookie = `admin_session=${billingAdminToken}`;
+  const stillPending = await retryBilling(adminCookie, {
+    ...billingCronEnv,
+    DB: failBillingEnv.DB
+  });
+  assert.equal(stillPending.status, 200);
+  const pendingStats = await stillPending.json<any>();
+  assert.equal(pendingStats.failed, 1);
+  assert.equal(pendingStats.remaining, 1);
+  assert.equal(pendingStats.oldest_created_at, originalCreatedAt);
+  assert.ok(pendingStats.oldest_age_seconds >= 7200);
+  assert.equal(pendingRow()?.created_at, originalCreatedAt);
+  assert.ok(pendingRow()?.last_attempt_at);
+  assert.equal(balance(), 5);
+
+  const recovered = await retryBilling(adminCookie);
+  assert.equal(recovered.status, 200);
+  assert.deepEqual(await recovered.json(), {
+    attempted: 1,
+    settled: 1,
+    failed: 0,
+    remaining: 0,
+    oldest_created_at: null,
+    oldest_age_seconds: null
+  });
+  assert.equal((await (await retryBilling(adminCookie)).json<any>()).attempted, 0);
+  assert.equal(balance(), 9);
+  assert.equal(pendingRow(), undefined);
+  assert.equal(
+    db.prepare("SELECT COUNT(*) AS count FROM phase_reservations WHERE user_id=?").get(billingUser)
+      ?.count,
+    0
+  );
+  assert.equal(
+    db.prepare("SELECT COUNT(*) AS count FROM credit_ledger WHERE user_id=?").get(billingUser)
+      ?.count,
+    1
+  );
+  assert.equal(billingR2Calls, 0);
+
+  const queueUnavailableEnv = {
+    ...billingCronEnv,
+    DB: {
+      ...env.DB,
+      prepare(sql: string) {
+        if (sql.includes("UPDATE dag_run_plans AS p")) throw new Error("Billing queue unavailable");
+        return env.DB.prepare(sql);
+      }
+    } as D1Database
+  };
+  await assert.rejects(
+    runBillingCron("*/15 * * * *", queueUnavailableEnv),
+    /Billing queue unavailable/
+  );
+  assert.equal((await retryBilling(adminCookie, queueUnavailableEnv)).status, 503);
+  console.log(
+    "  ✓ NM-B03 (Billing-only Cron & admin retry, no R2 work, single refund, pending age): PASSED"
+  );
+  await verifyImageDelivery(env, billingUser);
   const mediaSession = "browser-media-regression";
   const mediaEnvelope = buildEnvelope(mediaSession, billingUser, "Process image");
   const originalImage = {
@@ -3940,9 +4460,10 @@ async function runRealSqliteClosureSuite() {
         headers: {
           "Content-Type": "application/json",
           Cookie: `session=${histToken}`,
+          "X-History-Version": "2",
           "X-History-Account": histUser
         },
-        body: JSON.stringify({ sessionId: "hist_s_race_a", title: "A", rounds: [] })
+        body: JSON.stringify({ sessionId: "hist_s_race_a", title: "A", round: { runId: "race-a" } })
       }),
       env
     ),
@@ -3952,9 +4473,10 @@ async function runRealSqliteClosureSuite() {
         headers: {
           "Content-Type": "application/json",
           Cookie: `session=${histToken}`,
+          "X-History-Version": "2",
           "X-History-Account": histUser
         },
-        body: JSON.stringify({ sessionId: "hist_s_race_b", title: "B", rounds: [] })
+        body: JSON.stringify({ sessionId: "hist_s_race_b", title: "B", round: { runId: "race-b" } })
       }),
       env
     )
@@ -3971,9 +4493,14 @@ async function runRealSqliteClosureSuite() {
       headers: {
         "Content-Type": "application/json",
         Cookie: `session=${histToken}`,
+        "X-History-Version": "2",
         "X-History-Account": histUser
       },
-      body: JSON.stringify({ sessionId: "hist_s_0", title: "Updated Title 0", rounds: [] })
+      body: JSON.stringify({
+        sessionId: "hist_s_0",
+        title: "Updated Title 0",
+        round: { runId: "existing" }
+      })
     }),
     env
   );
@@ -4003,9 +4530,14 @@ async function runRealSqliteClosureSuite() {
         headers: {
           "Content-Type": "application/json",
           Cookie: `session=${n05Token}`,
+          "X-History-Version": "2",
           "X-History-Account": n05User
         },
-        body: JSON.stringify({ sessionId: "n05_same_new_session", title: "Save A", rounds: [] })
+        body: JSON.stringify({
+          sessionId: "n05_same_new_session",
+          title: "Save A",
+          round: { runId: "n05-a" }
+        })
       }),
       env
     ),
@@ -4015,9 +4547,14 @@ async function runRealSqliteClosureSuite() {
         headers: {
           "Content-Type": "application/json",
           Cookie: `session=${n05Token}`,
+          "X-History-Version": "2",
           "X-History-Account": n05User
         },
-        body: JSON.stringify({ sessionId: "n05_same_new_session", title: "Save B", rounds: [] })
+        body: JSON.stringify({
+          sessionId: "n05_same_new_session",
+          title: "Save B",
+          round: { runId: "n05-b" }
+        })
       }),
       env
     )

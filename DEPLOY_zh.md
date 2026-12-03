@@ -113,14 +113,13 @@ RESEND_FROM_EMAIL = "noreply@yourdomain.com"              # 验证码发信邮�
 FRONTEND_URL = "https://nano.yourdomain.com"              # 你的前端访问完整域名
 ```
 
-### 可选的定时维护
+### 结算恢复与可选的附件清理
 
-示例默认注释掉 `[triggers]`。按示例新建 Worker，只有部署者另行配置后才会触发定时任务。可选表达式 `0 3 * * *` 表示每天 03:00 UTC。每次触发会执行以下维护：
+- 示例启用 `*/15 * * * *`。每次处理滞留的积分预占并重试最多 50 条待结算记录，全程无需访问 R2。
+- 保留 `0 3 * * *` 的部署继续在每天 03:00 UTC 执行原维护任务，包含结算恢复、过期验证码、交接记录和计数器清理。绑定 D1 和 R2 时，该任务也可能删除 `tmp/` 中超过 24 小时的对象。已提交资产引用的对象，以及有有效会话锁的上传或暂存资产引用的对象会保留。需要保留附件时应关闭这条定时任务。
+- 所有定时任务关闭时，已登录的管理员可从同源发送 `POST /api/admin/billing/retry`。该入口执行相同的结算恢复，并返回处理条数及最老待结算记录的等待时间。批次失败返回 HTTP 503。
 
-- 同时绑定 D1 和 R2 时，`scheduled()` 检查 `tmp/` 中超过 24 小时的对象。已提交资产引用的对象，以及有有效会话锁的上传或暂存资产引用的对象会保留。其余过期对象可能被删除，包括上传后一直未绑定到会话的文件。
-- 绑定 D1 时，处理滞留的积分预占，每次重试最多 50 条待结算记录，并清理过期验证码、交接记录及运行计数器。
-
-两类维护共用同一个 Trigger。同时绑定 D1 和 R2 时，启用它可能删除附件。没有定时调用时，即时结算多次失败的记录可能留在 `pending_billing_settlements`。当前版本没有独立的计费补偿 Trigger。核实部署状态时，在对应 Worker 的 **Settings → Trigger Events → View events** 查看最近触发记录，再对照 Worker 日志和最老待结算记录的时间。[Cloudflare 定时任务文档](https://developers.cloudflare.com/workers/configuration/cron-triggers/#view-past-events)
+在 Worker 的 **Settings → Trigger Events → View events** 查看最近的触发记录。可对 Worker 日志中的 `[BillingRetry] Pending settlements need attention` 配置告警，用于发现单笔恢复失败或等待至少一小时的待结算记录。[Cloudflare 定时任务文档](https://developers.cloudflare.com/workers/configuration/cron-triggers/#view-past-events)
 
 ---
 

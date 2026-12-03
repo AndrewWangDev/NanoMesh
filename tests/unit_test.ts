@@ -2595,11 +2595,11 @@ async function runUnitTests() {
     true,
     "Production requireHttps allows https://"
   );
-  const validPngB64 = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).toString(
-    "base64"
-  );
+  const validPngB64 =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
   const decodedPng = decodeBase64ImageWithGuard(validPngB64);
-  assert.equal(decodedPng.byteLength, 8);
+  assert.equal(decodedPng.byteLength, 68);
+  assert.throws(() => decodeBase64ImageWithGuard(validPngB64.slice(0, 12)), /图像格式无效/);
   assert.throws(() => decodeBase64ImageWithGuard("not-valid-base64!!!"));
   assert.throws(() =>
     decodeBase64ImageWithGuard(Buffer.from("[object Object]").toString("base64"))
@@ -3702,6 +3702,9 @@ async function runUnitTests() {
       replaceChildren(...children: any[]) {
         this.children = children;
       },
+      prepend(child: any) {
+        this.children.unshift(child);
+      },
       insertBefore(child: any) {
         this.children.unshift(child);
         return child;
@@ -3748,6 +3751,10 @@ async function runUnitTests() {
     location: { href: "/", search: "", pathname: "/", replace: () => {} },
     history: { replaceState: () => {} },
     localStorage: {
+      get length() {
+        return storageMap.size;
+      },
+      key: (n: number) => [...storageMap.keys()][n] ?? null,
       getItem: (k: string) => storageMap.get(k) ?? null,
       setItem: (k: string, v: string) => storageMap.set(k, String(v)),
       removeItem: (k: string) => storageMap.delete(k)
@@ -3876,32 +3883,62 @@ async function runUnitTests() {
   assert.equal(vmApi.getState().frozen.committedRevision, 2);
   assert.equal(vmApi.getState().frozen.baseRunId, "cmt_srv_1");
 
-  // 24.2 A previously shared history record stays out of account B, and a 413 preserves B's full local copy.
+  // 24.2 A 413 retains the actual pending run and never uploads older local rounds.
   const cloudBodiesSent: any[] = [];
-  const syncedRecord = { id: "trace-vm-413", sessionId: "sess_vm_413", rounds: [{ round: 1 }] };
+  const syncedRecord = { id: "trace-vm-413", sessionId: "sess_vm_413" };
   const localRecord = {
     ...syncedRecord,
-    pendingHistoryVersion: "v1",
-    rounds: Array.from({ length: 10 }, (_, idx) => ({ round: idx + 1 }))
+    rounds: Array.from({ length: 10 }, (_, i) => ({ roundIndex: i + 1 }))
   };
   const accountStorageKey = "nanomesh_trace_history:u_vm";
-  storageMap.set("nanomesh_trace_history", JSON.stringify([{ sessionId: "other-account" }]));
+  const pendingKey = "nanomesh_history_run:u_vm:sess_vm_413:run413";
+  storageMap.set(
+    "nanomesh_trace_history",
+    JSON.stringify([{ id: "shared", title: "Shared private history" }])
+  );
   storageMap.set(accountStorageKey, JSON.stringify([localRecord]));
   vmSandbox.window.historyAccountId = "u_vm";
+  let acknowledgeHistory = false;
   customFetchHandler = async (url, init) => {
     assert.equal(url, "/api/history");
     assert.equal(init.headers["X-History-Account"], "u_vm");
-    if (init.method !== "POST") {
-      return { ok: true, status: 200, json: async () => ({ sessions: [syncedRecord] }) };
-    }
-    cloudBodiesSent.push(JSON.parse(init.body));
-    return { ok: false, status: 413 };
+    assert.equal(init.headers["X-History-Version"], "2");
+    if (init.method !== "POST")
+      return { ok: true, json: async () => ({ sessions: [syncedRecord] }) };
+    const body = JSON.parse(init.body);
+    cloudBodiesSent.push(body);
+    return acknowledgeHistory
+      ? {
+          ok: true,
+          json: async () => ({ success: true, sessionId: body.sessionId, runId: body.round.runId })
+        }
+      : { ok: false, status: 413 };
   };
-  await vmApi.syncSaveHistoryToCloud(localRecord);
-  await vmApi.fetchCloudHistory();
+  const historyWrite = { ...syncedRecord, round: { runId: "run413", assistantOutput: "Original" } };
+  assert.equal(await vmApi.syncSaveHistoryToCloud(historyWrite), false);
   assert.equal(cloudBodiesSent.length, 1);
-  assert.equal(cloudBodiesSent[0].rounds.length, 10);
+  assert.equal(cloudBodiesSent[0].round.assistantOutput, "Original");
+  assert.equal(cloudBodiesSent[0].rounds, undefined);
+  assert.ok(storageMap.has(pendingKey));
+  await vmApi.fetchCloudHistory();
+  assert.equal(await vmApi.syncSaveHistoryToCloud(historyWrite), false);
+  assert.equal(cloudBodiesSent.length, 2);
   assert.deepEqual(JSON.parse(storageMap.get(accountStorageKey)!), [localRecord]);
+  assert.ok(!storageMap.get(accountStorageKey)!.includes("Shared private history"));
+  acknowledgeHistory = true;
+  assert.equal(
+    await vmApi.syncSaveHistoryToCloud({
+      ...historyWrite,
+      round: { ...historyWrite.round, timestamp: 99 }
+    }),
+    true
+  );
+  assert.deepEqual(
+    cloudBodiesSent.at(-1),
+    cloudBodiesSent[0],
+    "Retry must keep the original record"
+  );
+  assert.equal(storageMap.has(pendingKey), false);
 
   // 24.3 Deferred WebGPU unlock + "甲" -> micro-tune to "乙" -> follow-up inherits "乙" -> failed micro-tune rollback keeps "乙"
   let resolveTailCommit!: (val: any) => void;
@@ -4133,6 +4170,134 @@ async function runUnitTests() {
   assert.equal(switchAfterFailReq.body.reRouteMode, "switch_template");
   assert.equal(switchAfterFailReq.body.chosenTemplateId, "tpl_cloud_fallback");
 
+  // NM-R01: a valid first handover must not excuse an incomplete continuation.
+  const previousSummary = vmApi.getState().lastRoundSummary;
+  const previousFetch = customFetchHandler;
+  const event = (kind: string, data: object) =>
+    "event: " + kind + "\ndata: " + JSON.stringify(data) + "\n\n";
+  const interruptedRun = "run_eof_handover";
+  let resultCheckStatus: "unavailable" | "failed" | "committed" = "unavailable";
+  let chatScenario: "handover" | "before_plan" | "regular" = "handover";
+  const newestState = {
+    active_branch_id: "main",
+    branches: {
+      main: {
+        branch_id: "main",
+        head_commit_id: "run_newest",
+        last_summary: "Newest committed revision"
+      }
+    },
+    commits: {
+      run_newest: { commit_id: "run_newest", branch_id: "main", revision: 2, round_index: 4 }
+    },
+    commit_order: ["run_newest"],
+    session_asset_ledger: []
+  };
+  const historyFromEof: any[] = [];
+  customFetchHandler = async (url, init) => {
+    if (url === "/api/history") {
+      const body = init?.body ? JSON.parse(init.body) : null;
+      if (!body) return Response.json({ sessions: [] });
+      historyFromEof.push(body.round);
+      return Response.json({ success: true, sessionId: body.sessionId, runId: body.round.runId });
+    }
+    if (url === "/api/chat" && chatScenario === "handover") {
+      return makeSseResponse([
+        event("dag_plan", {
+          run_id: interruptedRun,
+          topology_mode: "standard",
+          template: { template_id: "t1" },
+          nodes: [
+            {
+              node_id: "head",
+              role_id: "head",
+              selected_model: { model_id: "m_browser", inference_target: "browser" }
+            }
+          ],
+          reasoning_trace: { target_branch_id: "main" }
+        }),
+        event("dag_handover", {
+          run_id: interruptedRun,
+          node_id: "head",
+          role_id: "head",
+          model_id: "m_browser",
+          continuation_token: "handoff-eof",
+          is_tail_node: false
+        })
+      ]);
+    }
+    if (url === "/api/chat" && chatScenario === "before_plan") return makeSseResponse([]);
+    if (url === "/api/chat/continue")
+      return makeSseResponse([event("text_chunk", { chunk: "PARTIAL_UNCOMMITTED" })]);
+    if (url.includes("/run-result?")) {
+      if (resultCheckStatus === "unavailable") return Response.json({}, { status: 503 });
+      if (resultCheckStatus === "failed") return Response.json({ status: "failed" });
+      return Response.json({
+        status: "committed",
+        run_id: "run_recovered_older",
+        base_run_id: "run_recovered_older",
+        revision: 1,
+        round_index: 3,
+        final_output: "Recovered committed text",
+        generated_media: [],
+        state: newestState
+      });
+    }
+    return previousFetch!(url, init);
+  };
+  capturedFetches.length = 0;
+  mockElements.get("chat-input").value = "接力运行";
+  const interrupted = vmApi.sendChatMessage();
+  await new Promise((r) => setTimeout(r, 20));
+  const headWorker = vmSandbox.window._localWorker;
+  assert.ok(headWorker);
+  await headWorker.onmessage({
+    data: { type: "GENERATE_COMPLETE", output: "Head result", duration_ms: 15 },
+    currentTarget: headWorker
+  });
+  await interrupted;
+  assert.equal(capturedFetches.filter((f) => f.url === "/api/chat/continue").length, 1);
+  assert.ok(capturedFetches.some((f) => f.url.endsWith("/run-result?runId=" + interruptedRun)));
+  assert.equal(
+    vmApi.getState().isWorkflowExecuting,
+    true,
+    "An unavailable lookup must retain the actual input lock"
+  );
+  assert.equal(historyFromEof.length, 0);
+  assert.equal(vmApi.getState().lastRoundSummary, previousSummary);
+  mockElements.get("chat-input").value = "在结果未确认前禁止追问";
+  await vmApi.sendChatMessage();
+  await vmApi.sendChatMessage({ isSwitch: true, chosenTemplateId: "t2" });
+  assert.equal(countChatRequests(), 1);
+  resultCheckStatus = "failed";
+  const checkResult = [...mockElements.values()].find((el) => el.textContent === "检查结果");
+  assert.ok(checkResult, "Interrupted continuation has a visible result check");
+  await checkResult.onclick();
+  assert.equal(vmApi.getState().isWorkflowExecuting, false);
+  assert.equal(historyFromEof.length, 0);
+  chatScenario = "regular";
+  mockElements.get("chat-input").value = "接力断流之后继续追问";
+  await vmApi.sendChatMessage();
+  const afterEof = capturedFetches.filter((f) => f.url === "/api/chat").at(-1);
+  assert.equal(afterEof?.body.previousRoundSummary, previousSummary);
+  assert.equal(afterEof?.body.activeBranchSummary, previousSummary);
+  assert.doesNotMatch(JSON.stringify(afterEof?.body), /PARTIAL_UNCOMMITTED/);
+
+  chatScenario = "before_plan";
+  resultCheckStatus = "committed";
+  capturedFetches.length = 0;
+  mockElements.get("chat-input").value = "计划事件前断流";
+  await vmApi.sendChatMessage();
+  const clientOp = capturedFetches.find((f) => f.url === "/api/chat")?.body.clientOpId;
+  assert.ok(capturedFetches.some((f) => f.url.endsWith("/run-result?clientOpId=" + clientOp)));
+  assert.equal(countChatRequests(), 1, "Result reconciliation never resends /api/chat");
+  assert.equal(historyFromEof.at(-1).assistantOutput, "Recovered committed text");
+  assert.equal(vmApi.getState().lastRoundSummary, "Newest committed revision");
+  customFetchHandler = previousFetch;
+  console.log(
+    "  [PASS] NM-R01 handover EOF, pending lock, safe follow-up, and lookup before dag_plan"
+  );
+
   // The route label, menu and saved snapshot all use the actual template, including on rollback.
   const routeTitle = sandboxDocument.getElementById("macro-route-chain");
   const routeLabel = sandboxDocument.getElementById("macro-label");
@@ -4265,8 +4430,9 @@ async function runUnitTests() {
       asset_id: "revised",
       filename: "Revised output",
       modality: "image",
+      mime_type: "image/gif",
       origin: "generated",
-      r2_key: "tmp/u_vm/revised.png"
+      r2_key: "tmp/u_vm/revised.gif"
     }
   ];
   vmApi.renderHistoryMedia(
@@ -4301,7 +4467,11 @@ async function runUnitTests() {
   assert.match(uploadGrid.innerHTML, /tmp%2Fu_vm%2Fupload\.png/);
   assert.doesNotMatch(uploadGrid.innerHTML, /blob:old/);
   assert.match(originalGallery.children[0].children[0].src, /original\.png$/);
-  assert.match(revisedGallery.children[0].children[0].src, /revised\.png$/);
+  assert.match(revisedGallery.children[0].children[0].src, /revised\.gif$/);
+  assert.equal(
+    revisedGallery.children[0].children[1].children[1].download,
+    "generated-revised.gif"
+  );
   console.log(
     "  [PASS] History rendering restores upload references and places generated images in the correct revision"
   );
@@ -4368,7 +4538,7 @@ async function runUnitTests() {
     "app.js must keep UI locked during AWAITING_COMMIT and provide retry/abandon controls (NM-STATE-R03)"
   );
   assert.ok(
-    freshAppJs.includes("if (!isAwaitingCommitResolution)"),
+    freshAppJs.includes("if (!isAwaitingCommitResolution && !isAwaitingRunResult)"),
     "sendChatMessage finally must preserve UI lock when awaiting commit resolution"
   );
   assert.ok(
@@ -4992,7 +5162,7 @@ async function runUnitTests() {
   const registerHtmlSrc = fs.readFileSync(path.join(process.cwd(), "public/register.html"), "utf8");
   const authJsSrc = fs.readFileSync(path.join(process.cwd(), "public/auth.js"), "utf8");
   assert.ok(
-    indexHtmlSrc.includes(`/app.js?v=${expectedAssetVer}`) &&
+    indexHtmlSrc.includes("/app.js?v=20261203-history2") &&
       indexHtmlSrc.includes(`/i18n-init.js?v=${expectedAssetVer}`) &&
       loginHtmlSrc.includes(`/auth.js?v=${expectedAssetVer}`) &&
       loginHtmlSrc.includes(`/i18n-init.js?v=${expectedAssetVer}`) &&
@@ -5002,7 +5172,7 @@ async function runUnitTests() {
       freshAppJs.includes(`./i18n.js?v=${expectedAssetVer}`) &&
       freshAppJs.includes(`/local-runner.js?v=${expectedAssetVer}`) &&
       localRunnerSource.includes(`./local-image-generation.js?v=${expectedAssetVer}`),
-    `All modified frontend entrypoints must share ?v=${expectedAssetVer}`
+    "The updated app and unchanged browser dependencies must use their expected cache versions"
   );
 
   // P1-2: Every OAuth redirect error code emitted in auth.ts has a localized message

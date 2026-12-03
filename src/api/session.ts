@@ -1928,7 +1928,7 @@ export async function settleOrQueueBillingPhase(
   }
 }
 
-export async function retryPendingBillingSettlements(env: Env): Promise<void> {
+export async function retryPendingBillingSettlements(env: Env) {
   // Fence abandoned runs before releasing their reservations. Allow a full day
   // for active inference, handoff, and result submission before sweeping.
   await env.DB.prepare(
@@ -1957,7 +1957,9 @@ export async function retryPendingBillingSettlements(env: Env): Promise<void> {
   ).run();
   const rows = await env.DB.prepare(
     `SELECT user_id, run_id, phase, actual_cost, reserved_credits, detail_label
-     FROM pending_billing_settlements ORDER BY created_at LIMIT 50`
+     FROM pending_billing_settlements
+     ORDER BY COALESCE(last_attempt_at, created_at), created_at, user_id, run_id, phase
+     LIMIT 50`
   ).all<{
     user_id: string;
     run_id: string;
@@ -1966,6 +1968,7 @@ export async function retryPendingBillingSettlements(env: Env): Promise<void> {
     reserved_credits: number;
     detail_label: string;
   }>();
+  let failed = 0;
   for (const row of rows.results) {
     const settled = await settleRunBillingPhase(
       env,
@@ -2040,16 +2043,43 @@ export async function retryPendingBillingSettlements(env: Env): Promise<void> {
           reconciled = true;
         }
       }
-    } catch {}
+    } catch (err) {
+      console.warn("[BillingRetry] Could not reconcile a pending settlement:", err);
+    }
 
     if (!reconciled) {
       await env.DB.prepare(
-        "UPDATE pending_billing_settlements SET created_at = CURRENT_TIMESTAMP WHERE user_id = ? AND run_id = ? AND phase = ?"
+        "UPDATE pending_billing_settlements SET last_attempt_at = CURRENT_TIMESTAMP WHERE user_id = ? AND run_id = ? AND phase = ?"
       )
         .bind(row.user_id, row.run_id, row.phase)
         .run();
+      failed++;
     }
   }
+
+  const queue = await env.DB.prepare(
+    `SELECT COUNT(*) AS remaining, MIN(created_at) AS oldest_created_at,
+            CAST(strftime('%s', 'now') - strftime('%s', MIN(created_at)) AS INTEGER) AS oldest_age_seconds
+     FROM pending_billing_settlements`
+  ).first<{
+    remaining: number;
+    oldest_created_at: string | null;
+    oldest_age_seconds: number | null;
+  }>();
+  const result = {
+    attempted: rows.results.length,
+    settled: rows.results.length - failed,
+    failed,
+    remaining: Number(queue?.remaining ?? 0),
+    oldest_created_at: queue?.oldest_created_at ?? null,
+    oldest_age_seconds: queue?.oldest_age_seconds ?? null
+  };
+  if (failed || (result.oldest_age_seconds ?? 0) >= 3600) {
+    console.warn("[BillingRetry] Pending settlements need attention", result);
+  } else if (result.attempted) {
+    console.info("[BillingRetry] Settlement recovery completed", result);
+  }
+  return result;
 }
 
 export async function saveCloudTailResult(
@@ -2985,6 +3015,96 @@ async function loadHistoryGeneratedAssetIds(
     if (ids.length) result.set(commit.commit_id, ids);
   }
   return Object.fromEntries(result);
+}
+
+export async function handleGetSessionRunResult(
+  request: Request,
+  env: Env,
+  sessionId: string
+): Promise<Response> {
+  const respond = (body: object, status = 200) =>
+    Response.json(body, { status, headers: { "Cache-Control": "private, no-store" } });
+  const session = await getSession(request, env);
+  if (!session) return respond({ error: "Unauthorized" }, 401);
+  const cleanId = safeDecodeURIComponent(sessionId)?.trim();
+  const params = new URL(request.url).searchParams;
+  const runId = params.get("runId");
+  const clientOpId = params.get("clientOpId");
+  const lookupId = runId ?? clientOpId;
+  if (
+    !cleanId ||
+    cleanId.length > 64 ||
+    !!runId === !!clientOpId ||
+    !lookupId ||
+    !/^[a-zA-Z0-9._:-]{1,128}$/.test(lookupId)
+  ) {
+    return respond({ error: "invalid_run_lookup" }, 400);
+  }
+  try {
+    const lookup = env.DB.prepare(
+      "SELECT run_id, commit_state, base_commit_id, expected_base_revision, tail_result_json, " +
+        " CASE WHEN json_valid(envelope_json) THEN json_extract(envelope_json, '$.round_index') END AS round_index" +
+        " FROM dag_run_plans WHERE user_id = ? AND session_id = ? AND " +
+        (runId ? "run_id = ?" : "client_op_id = ?")
+    ).bind(session.userId, cleanId, lookupId);
+    const readRun = () =>
+      lookup.first<{
+        run_id: string;
+        commit_state: string;
+        base_commit_id: string | null;
+        expected_base_revision: number | null;
+        round_index: number | null;
+        tail_result_json: string | null;
+      }>();
+    let run = await readRun();
+    let snapshot = await loadAuthoritativeSessionState(env, session.userId, cleanId);
+    if ((!run || run.commit_state === "PENDING") && !snapshot.active_run_id) {
+      // The lease can disappear between the two reads when the run commits.
+      run = await readRun();
+      if (run?.commit_state === "COMMITTED") {
+        snapshot = await loadAuthoritativeSessionState(env, session.userId, cleanId);
+      }
+    }
+    const state = buildPublicSessionSnapshot(snapshot);
+    if (!run) return respond({ status: snapshot.active_run_id ? "pending" : "not_found", state });
+    if (run.commit_state === "COMMITTED") {
+      const tail = safeJsonParse<{
+        finalOutput?: string;
+        generatedAssetIds?: string[];
+        generatedMedia?: MediaArtifact[];
+      } | null>(run.tail_result_json, null);
+      if (typeof tail?.finalOutput !== "string")
+        return respond({ error: "run_result_unavailable" }, 503);
+      const commit = snapshot.commits[run.run_id];
+      const ids = new Set(
+        tail.generatedAssetIds ?? [
+          ...(commit?.generated_asset_ids || []),
+          ...(tail.generatedMedia || []).map((asset) => asset.asset_id)
+        ]
+      );
+      const media = state.session_asset_ledger.filter(
+        (asset) => asset.origin === "generated" && ids.has(asset.asset_id)
+      );
+      return respond({
+        status: "committed",
+        run_id: run.run_id,
+        base_run_id: run.base_commit_id || run.run_id,
+        round_index: Number(run.round_index || commit?.round_index || 1),
+        revision: run.base_commit_id ? Number(run.expected_base_revision || 1) + 1 : 1,
+        final_output: tail.finalOutput,
+        generated_media: media,
+        state
+      });
+    }
+    const status =
+      run.commit_state === "FAILED" || run.commit_state === "ABORTED" || !snapshot.active_run_id
+        ? "failed"
+        : "pending";
+    return respond({ status, run_id: run.run_id, state });
+  } catch (err) {
+    if (err instanceof SessionDeletedError) return respond({ error: "session_deleted" }, 410);
+    return respond({ error: "storage_unavailable" }, 503);
+  }
 }
 
 export async function handleGetSessionState(

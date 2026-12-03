@@ -2669,10 +2669,12 @@ function createMockAI() {
         return { text: "Mock Whisper transcription from voice audio stream." };
       }
       if (model === "@cf/black-forest-labs/flux-1-schnell") {
-        return new Uint8Array([
-          137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8,
-          6, 0, 0, 0, 31, 21, 196, 137
-        ]);
+        return new Uint8Array(
+          Buffer.from(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+            "base64"
+          )
+        );
       }
       if (model === "@cf/black-forest-labs/flux-broken-zero") {
         return new Uint8Array([]);
@@ -5659,50 +5661,17 @@ async function runIntegrationTests() {
     globalThis.fetch = origFetchSendCode;
   }
 
-  // 13.4 History Payload Defense Limit (Max 512KB & rounds slice)
+  // 13.4 Reject a single large round before attempting a database transaction.
   const hugeHistoryReq = new Request("https://nanomesh.local/api/history", {
     method: "POST",
-    headers: { ...user12ReqHeaders, "X-History-Account": testUser12Id },
+    headers: { ...user12ReqHeaders, "X-History-Version": "2", "X-History-Account": testUser12Id },
     body: JSON.stringify({
       sessionId: "sess_huge_history_01",
-      title: "Huge Payload Attack".repeat(20), // 380 chars -> should be sliced to 100
-      rounds: Array.from({ length: 200 }, (_, i) => ({
-        round: i,
-        largeData: "A".repeat(6000) // 100 * 6000 = ~600KB > 512KB
-      }))
+      round: { runId: "run-large", assistantOutput: "A".repeat(530000) }
     })
   });
-  const hugeHistoryRes = await handleSaveHistory(hugeHistoryReq, env);
-  assert.equal(
-    hugeHistoryRes.status,
-    413,
-    "History payload exceeding 512KB must return 413 Payload Too Large"
-  );
-
-  // Valid sized history with oversized title and > 100 rounds
-  const validHistoryReq = new Request("https://nanomesh.local/api/history", {
-    method: "POST",
-    headers: { ...user12ReqHeaders, "X-History-Account": testUser12Id },
-    body: JSON.stringify({
-      sessionId: "sess_defense_history_02",
-      title: "A".repeat(150), // should be clamped to 100 chars
-      rounds: Array.from({ length: 150 }, (_, i) => ({ round: i, text: `Hello ${i}` })) // should be clamped to 100 rounds
-    })
-  });
-  const validHistoryRes = await handleSaveHistory(validHistoryReq, env);
-  assert.equal(
-    validHistoryRes.status,
-    200,
-    "Sanitized history within limit must save successfully"
-  );
-  const savedSession = store.user_chat_sessions.find(
-    (s) => s.session_id === "sess_defense_history_02"
-  );
-  assert.ok(savedSession, "Saved session must exist in store");
-  assert.equal(savedSession.title.length, 100, "Title must be clamped to 100 chars");
-  const savedRounds = JSON.parse(savedSession.rounds_json);
-  assert.equal(savedRounds.length, 100, "Rounds array must be clamped to 100 items");
-  console.log("  ✓ History payload strictly limits rounds, title length & max 512KB size: PASSED");
+  assert.equal((await handleSaveHistory(hugeHistoryReq, env)).status, 413);
+  console.log("  ✓ History validates the 512 KiB per-run size: PASSED");
 
   // 13.5 NEW-04 & NEW-01: Admin Node Registration & Update with non-finite / NaN rates & 0-shot.ai endpoint
   const nanNodeReq = new Request("https://nanomesh.local/api/admin/nodes", {
@@ -6160,6 +6129,7 @@ async function runIntegrationTests() {
   const badSessionIdReq1 = new Request("https://nanomesh.local/api/history", {
     method: "POST",
     headers: {
+      "X-History-Version": "2",
       "X-History-Account": lowBalanceUserId,
       "Content-Type": "application/json",
       Cookie: `session=${histToken}`
@@ -6172,6 +6142,7 @@ async function runIntegrationTests() {
   const badSessionIdReq2 = new Request("https://nanomesh.local/api/history", {
     method: "POST",
     headers: {
+      "X-History-Version": "2",
       "X-History-Account": lowBalanceUserId,
       "Content-Type": "application/json",
       Cookie: `session=${histToken}`
@@ -7916,7 +7887,7 @@ async function runIntegrationTests() {
       }))
     };
   };
-  await worker.scheduled({} as any, env, {} as any);
+  await worker.scheduled({ cron: "0 3 * * *" } as ScheduledEvent, env, {} as any);
   (env.R2 as any).list = origList;
   assert.equal(await env.R2.get(oldTmpKey), null, "Cron must purge tmp/ objects > 24h");
   assert.ok(await env.R2.get(freshTmpKey), "Cron must preserve fresh tmp/ objects < 24h");
@@ -8055,6 +8026,7 @@ async function runIntegrationTests() {
     new Request("https://nanomesh.local/api/history", {
       method: "POST",
       headers: {
+        "X-History-Version": "2",
         "X-History-Account": s20UserId,
         Authorization: `Bearer ${freshS20Token}`,
         "Content-Type": "application/json"
@@ -8070,6 +8042,7 @@ async function runIntegrationTests() {
     new Request("https://nanomesh.local/api/history/sess_x", {
       method: "PATCH",
       headers: {
+        "X-History-Version": "2",
         "X-History-Account": s20UserId,
         Authorization: `Bearer ${freshS20Token}`,
         "Content-Type": "application/json"
@@ -12055,12 +12028,13 @@ async function runIntegrationTests() {
       headers: {
         "Content-Type": "application/json",
         Cookie: `session=${s27Token}`,
+        "X-History-Version": "2",
         "X-History-Account": s27UserId
       },
       body: JSON.stringify({
         sessionId: "sess_s28_hist",
         title: "Hist XSS Guard",
-        rounds: [{ runId: 'x" onfocus="alert(1)', userText: "hi" }]
+        round: { runId: "invalid/run-id", userText: "hi" }
       })
     }),
     env
@@ -12070,24 +12044,6 @@ async function runIntegrationTests() {
     400,
     "#2: Invalid runId characters in history must return 400"
   );
-  const okHistRunRes = await handleSaveHistory(
-    new Request("https://nanomesh.local/api/history", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Cookie: `session=${s27Token}`,
-        "X-History-Account": s27UserId
-      },
-      body: JSON.stringify({
-        sessionId: "sess_s28_hist",
-        title: "Valid Hist",
-        rounds: [{ runId: "run-valid_01:rev2", userText: "hi" }]
-      })
-    }),
-    env
-  );
-  assert.equal(okHistRunRes.status, 200, "#2: Legitimate runId formats must still save cleanly");
-
   // #3: 3-IP failed admin login flood (30 attempts) must not lock out a clean 4th IP
   const prevAdminCounters = [...store.system_counters];
   const prevAdminAttempts = [...store.admin_login_attempts];

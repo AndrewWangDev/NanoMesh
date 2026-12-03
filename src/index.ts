@@ -21,7 +21,8 @@ function getCorsHeaders(env: Env) {
   return {
     "Access-Control-Allow-Origin": env.FRONTEND_URL,
     "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type, Authorization, Cookie, X-History-Account",
+    "Access-Control-Allow-Headers":
+      "Content-Type, Authorization, Cookie, X-History-Account, X-History-Version",
     "Access-Control-Allow-Credentials": "true",
     "Access-Control-Max-Age": "86400",
     Vary: "Origin"
@@ -90,6 +91,8 @@ export default {
             res = await admin.handleAdminLogin(request, env, ctx);
           else if (adminPath === "/api/admin/logout")
             res = await admin.handleAdminLogout(request, env);
+          else if (adminPath === "/api/admin/billing/retry" && request.method === "POST")
+            res = await admin.handleAdminRetryBilling(request, env);
           // Compute Topology Nodes
           else if (adminPath === "/api/admin/nodes" && request.method === "GET")
             res = await admin.handleAdminListNodes(request, env);
@@ -224,6 +227,14 @@ export default {
           const sessionId = cleanPath.slice("/api/session/".length, -"/state".length);
           const { handleGetSessionState } = await import("./api/session");
           res = await handleGetSessionState(request, env, sessionId);
+        } else if (
+          cleanPath.startsWith("/api/session/") &&
+          cleanPath.endsWith("/run-result") &&
+          request.method === "GET"
+        ) {
+          const sessionId = cleanPath.slice("/api/session/".length, -"/run-result".length);
+          const { handleGetSessionRunResult } = await import("./api/session");
+          res = await handleGetSessionRunResult(request, env, sessionId);
         } else if (
           cleanPath.startsWith("/api/session/") &&
           cleanPath.endsWith("/renew") &&
@@ -544,11 +555,13 @@ export default {
     }
   },
 
-  /**
-   * Scheduled Cron Trigger (daily 03:00 UTC):
-   * Automatically purges orphaned R2 tmp/ objects older than 24 hours and stale operational counters (NM-AUD-02).
-   */
-  async scheduled(_event: ScheduledEvent, env: Env, _ctx: ExecutionContext): Promise<void> {
+  // Keep billing-only recovery separate from the legacy 03:00 UTC maintenance.
+  async scheduled(event: ScheduledEvent, env: Env, _ctx: ExecutionContext): Promise<void> {
+    if (event.cron === "*/15 * * * *") {
+      await retryPendingBillingSettlements(env);
+      return;
+    }
+    if (event.cron !== "0 3 * * *") return;
     const cutoffMs = Date.now() - 24 * 60 * 60 * 1000;
 
     if (
@@ -601,9 +614,7 @@ export default {
       const cutoffWindow15m = Math.floor((nowMs - 24 * 60 * 60 * 1000) / (15 * 60 * 1000));
       const cutoffWindow10m = Math.floor((nowMs - 24 * 60 * 60 * 1000) / (10 * 60 * 1000));
       await Promise.all([
-        retryPendingBillingSettlements(env).catch((err) =>
-          console.error("[Cron] Billing retry failed:", err)
-        ),
+        retryPendingBillingSettlements(env),
         env.DB.prepare(
           "DELETE FROM verification_codes WHERE expires_at < datetime('now', '-1 day')"
         )

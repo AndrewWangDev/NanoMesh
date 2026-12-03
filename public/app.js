@@ -1829,7 +1829,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       gs.branches[gs.activeBranchId]?.lastValidSummary ||
       activeHeadCommit?.output_summary ||
       '';
-    if (hydratedSummary) {
+    if (activeHeadCommit || hydratedSummary) {
       window.lastRoundSummary = hydratedSummary;
       window.currentDagBaseSummary = hydratedSummary;
     }
@@ -1929,12 +1929,14 @@ document.addEventListener('DOMContentLoaded', async () => {
   // Console Back Button & Workflow State Management
   let isWorkflowExecuting = false;
   let isAwaitingCommitResolution = false;
+  let isAwaitingRunResult = false;
+  let historyOpenRequest = 0;
   let pendingDownloadCancellation = null;
   window.isAwaitingCommitResolution = false;
   function setWorkflowExecutionLocked(isLocked) {
     const cancellingDownload = pendingDownloadCancellation?.sessionId === window.chatSessionId;
-    const effectiveLocked = !!isLocked || !!isAwaitingCommitResolution || cancellingDownload;
-    isWorkflowExecuting = !!isLocked || cancellingDownload;
+    const effectiveLocked = !!isLocked || !!isAwaitingCommitResolution || isAwaitingRunResult || cancellingDownload;
+    isWorkflowExecuting = !!isLocked || isAwaitingRunResult || cancellingDownload;
     window.isWorkflowExecuting = effectiveLocked;
     const macroCapsuleBtn = document.getElementById('macro-capsule-btn');
     const macroDropdown = document.getElementById('macro-dropdown');
@@ -2083,6 +2085,8 @@ document.addEventListener('DOMContentLoaded', async () => {
   function resetToRootInterface() {
     // 1. Abort active execution if running
     pendingDownloadCancellation = null;
+    historyOpenRequest++;
+    isAwaitingRunResult = false;
     isAwaitingCommitResolution = false;
     window.isAwaitingCommitResolution = false;
     window._awaitingCommitMeta = null;
@@ -2282,33 +2286,143 @@ document.addEventListener('DOMContentLoaded', async () => {
     ).trim();
   }
 
+  function historyHeaders(accountId) {
+    return { 'X-History-Account': accountId, 'X-History-Version': '2' };
+  }
+
+  function historyRunPrefix(accountId, sessionId = '') {
+    return 'nanomesh_history_run:' + encodeURIComponent(accountId) + ':' +
+      (sessionId ? encodeURIComponent(sessionId) + ':' : '');
+  }
+
+  function historyRunKeys(prefix) {
+    const keys = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (key?.startsWith(prefix)) keys.push(key);
+    }
+    return keys;
+  }
+
+  function readPendingHistoryRuns(accountId, sessionId) {
+    if (!accountId) return [];
+    const prefix = historyRunPrefix(accountId, sessionId);
+    return historyRunKeys(prefix).flatMap(key => {
+      try {
+        const item = JSON.parse(localStorage.getItem(key));
+        return item?.round?.runId ? [item] : [];
+      } catch { return []; }
+    });
+  }
+
   function readLocalHistory(accountId = window.historyAccountId) {
     if (!accountId) return [];
-    return JSON.parse(localStorage.getItem('nanomesh_trace_history:' + accountId) || '[]');
+    const items = JSON.parse(localStorage.getItem('nanomesh_trace_history:' + accountId) || '[]');
+    const bySession = new Map(items.map(item => [item.sessionId, item]));
+    for (const { round, ...item } of readPendingHistoryRuns(accountId)) {
+      if (!bySession.has(item.sessionId)) bySession.set(item.sessionId, item);
+    }
+    return [...bySession.values()];
   }
 
   function writeLocalHistory(history, accountId = window.historyAccountId) {
     if (!accountId || window.historyAccountId !== accountId) return;
-    // Keep unsynced copies even when older synced conversations are evicted.
-    const retained = history.filter((item, index) => index < 50 || item.pendingHistoryVersion);
-    localStorage.setItem('nanomesh_trace_history:' + accountId, JSON.stringify(retained));
+    localStorage.setItem('nanomesh_trace_history:' + accountId, JSON.stringify(history));
+  }
+
+  function mergeHistoryRounds(older, newer) {
+    const rounds = [...(older || []), ...(newer || [])];
+    const legacyContent = round => JSON.stringify([round.roundIndex, round.timestamp, round.userPrompt, round.assistantOutput]);
+    const archived = new Set(rounds.filter(round => round?.historyLegacyKey && !round.runId).map(legacyContent));
+    const entries = new Map();
+    for (const round of rounds) {
+      if (!round || typeof round !== 'object') continue;
+      const key = round.runId || (round.historyLegacyKey
+        ? 'legacy-position:' + round.historyLegacyKey
+        : 'legacy:' + legacyContent(round));
+      if (!round.runId && !round.historyLegacyKey && archived.has(legacyContent(round))) continue;
+      if (!entries.has(key)) entries.set(key, round);
+    }
+    return [...entries.values()].sort((a, b) =>
+      (Number(a.roundIndex) || 0) - (Number(b.roundIndex) || 0) ||
+      (Number(a.revision) || 1) - (Number(b.revision) || 1) ||
+      (Number(a.timestamp) || 0) - (Number(b.timestamp) || 0)
+    );
+  }
+
+  function historyDisplayRounds(record) {
+    return (record.rounds || []).map((round, index) => ({
+      ...round,
+      runId: round.runId || 'legacy-history-' + (round.historyLegacyKey || index)
+    }));
+  }
+
+  async function openHistoryConversation(record) {
+    if (window.isWorkflowExecuting) return;
+    const accountId = window.historyAccountId;
+    const sessionId = record.sessionId || record.id;
+    const requestId = ++historyOpenRequest;
+    const previousSessionId = window.chatSessionId;
+    const [page, snapshot] = await Promise.all([
+      fetchHistoryPage(accountId, sessionId).catch(() => null),
+      fetch('/api/session/' + encodeURIComponent(sessionId) + '/state?history_media=1')
+        .then(res => res.ok ? res.json() : null).catch(() => null)
+    ]);
+    if (requestId !== historyOpenRequest || accountId !== window.historyAccountId ||
+        previousSessionId !== window.chatSessionId || window.isWorkflowExecuting) return;
+    const pending = readPendingHistoryRuns(accountId, sessionId).map(item => item.round);
+    const rounds = mergeHistoryRounds(page?.rounds, [...(record.rounds || []), ...pending]);
+    restoreConversationFromHistory({ ...record, rounds }, snapshot, page ? page.nextBefore : false);
+  }
+
+  function setHistoryPageButton(container, record, snapshot, before) {
+    if (before === null) return;
+    const accountId = window.historyAccountId;
+    const sessionId = record.sessionId || record.id;
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'top-action-btn history-page-button';
+    button.textContent = getLocale() === 'en'
+      ? (before === false ? 'Retry loading history' : 'Load older messages')
+      : (before === false ? '重试加载历史' : '加载更早的消息');
+    container.prepend(button);
+    button.onclick = async () => {
+      if (window.isWorkflowExecuting) return;
+      const requestId = historyOpenRequest;
+      button.disabled = true;
+      try {
+        const page = await fetchHistoryPage(accountId, sessionId, before || null);
+        if (requestId !== historyOpenRequest || !container.isConnected || sessionId !== window.chatSessionId ||
+            accountId !== window.historyAccountId || window.isWorkflowExecuting) return;
+        const scroll = document.getElementById('chat-messages');
+        const previousHeight = scroll?.scrollHeight || 0;
+        const nextRecord = { ...record, rounds: mergeHistoryRounds(page.rounds, record.rounds) };
+        container.replaceChildren();
+        const { historyMediaEntries } = renderHistoryRounds(container, historyDisplayRounds(nextRecord));
+        renderHistoryMedia(historyMediaEntries, snapshot?.session_asset_ledger || [],
+          snapshot?.commits || {}, snapshot?.history_generated_asset_ids_by_run);
+        setHistoryPageButton(container, nextRecord, snapshot, page.nextBefore);
+        if (scroll) scroll.scrollTop += scroll.scrollHeight - previousHeight;
+      } catch {
+        localToast(getLocale() === 'en' ? 'Could not load history.' : '加载历史失败。', 'warning');
+      } finally {
+        button.disabled = false;
+      }
+    };
   }
 
   async function fetchCloudHistory() {
     const accountId = window.historyAccountId;
     if (!accountId) return;
     try {
-      const res = await fetch('/api/history', { headers: { 'X-History-Account': accountId } });
+      const res = await fetch('/api/history', { headers: historyHeaders(accountId) });
       if (!res.ok) return;
       const data = await res.json();
       if (accountId !== window.historyAccountId || !Array.isArray(data?.sessions)) return;
-
-      const localHistory = readLocalHistory(accountId);
       const merged = new Map(data.sessions.map(item => [item.sessionId, item]));
-      for (const item of localHistory) {
-        if (!merged.has(item.sessionId) || item.pendingHistoryVersion) {
-          merged.set(item.sessionId, item);
-        }
+      for (const item of readLocalHistory(accountId)) {
+        const cloud = merged.get(item.sessionId);
+        merged.set(item.sessionId, { ...item, ...cloud });
       }
       const sorted = [...merged.values()].sort((a, b) => {
         if (!!a.pinned !== !!b.pinned) return a.pinned ? -1 : 1;
@@ -2316,52 +2430,94 @@ document.addEventListener('DOMContentLoaded', async () => {
       });
       writeLocalHistory(sorted, accountId);
       renderHistoryList();
+
+      for (const record of readPendingHistoryRuns(accountId)) {
+        void syncSaveHistoryToCloud(record, accountId);
+      }
+      // Upgrade runs still queued by the old client. Keep its complete local copy,
+      // including legacy rounds for which it never generated a run ID.
+      for (const item of sorted.filter(item => item.pendingHistoryVersion)) {
+        void syncLegacyPendingHistory(item, accountId)
+          .catch(error => console.warn('Failed to sync previous pending history:', error));
+      }
     } catch (e) {
       console.warn('Failed to sync cloud history:', e);
     }
   }
 
-  async function syncSaveHistoryToCloud(record) {
-    const accountId = window.historyAccountId;
-    if (!accountId || !record?.sessionId) return;
-    const { pendingHistoryVersion, gitStateSnapshot: _localSnapshot, ...payload } = record;
-    if (Array.isArray(payload.rounds)) {
-      payload.rounds = payload.rounds.map(round => {
-        if (!round || typeof round !== 'object') return round;
-        const { gitStateSnapshot: _roundSnapshot, ...fields } = round;
-        return fields;
-      });
-    }
-    const isEn = getLocale() === 'en';
-    try {
-      const res = await fetch('/api/history', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-History-Account': accountId },
-        body: JSON.stringify(payload)
-      });
-      if (accountId !== window.historyAccountId) return;
-      const history = readLocalHistory(accountId);
-      const saved = history.find(item => item.sessionId === record.sessionId);
-      if (!saved || saved.pendingHistoryVersion !== pendingHistoryVersion) return;
+  const historySavesInFlight = new Map();
 
-      if (res.ok) {
-        delete saved.pendingHistoryVersion;
-        writeLocalHistory(history, accountId);
-      } else {
-        localToast(isEn
-          ? 'This conversation could not sync. The full copy is saved on this device.'
-          : '本次未同步，完整对话已保留在此设备。', 'warning');
-      }
-      renderHistoryList();
-    } catch (e) {
-      console.warn('Failed to persist history to cloud:', e);
-      if (accountId === window.historyAccountId) {
-        localToast(isEn
-          ? 'This conversation could not sync. The full copy is saved on this device.'
-          : '本次未同步，完整对话已保留在此设备。', 'warning');
-      }
+  async function syncLegacyPendingHistory(item, accountId) {
+    const rounds = (item.rounds || []).filter(round => round?.runId);
+    for (const round of rounds) {
+      if (accountId !== window.historyAccountId || !await syncSaveHistoryToCloud({ ...item, round }, accountId)) return;
+    }
+    if (accountId !== window.historyAccountId) return;
+    const history = readLocalHistory(accountId);
+    const current = history.find(entry => entry.sessionId === item.sessionId);
+    if (current?.pendingHistoryVersion === item.pendingHistoryVersion) {
+      delete current.pendingHistoryVersion;
+      writeLocalHistory(history, accountId);
     }
   }
+
+  async function syncSaveHistoryToCloud(record, accountId = window.historyAccountId) {
+    if (!accountId || !record?.sessionId || !record.round?.runId) return false;
+    const { round, sessionId, id, title, cost, duration, nodesCount, cached } = record;
+    const { gitStateSnapshot: _roundSnapshot, ...fields } = round;
+    const pendingKey = historyRunPrefix(accountId, sessionId) + encodeURIComponent(round.runId);
+    const payload = JSON.stringify({ sessionId, id, title, cost, duration, nodesCount, cached, round: fields });
+    if (historySavesInFlight.has(pendingKey)) return historySavesInFlight.get(pendingKey);
+    const save = (async () => {
+      let pending = payload;
+      let savedOnDevice = false;
+      try {
+        // Preserve the original payload if another completion or recovery path already queued it.
+        const existing = localStorage.getItem(pendingKey);
+        if (existing) pending = existing;
+        else localStorage.setItem(pendingKey, pending);
+        savedOnDevice = true;
+      } catch (e) {
+        console.warn('Could not queue history on this device:', e);
+      }
+      try {
+        const res = await fetch('/api/history', {
+          method: 'POST',
+          headers: { ...historyHeaders(accountId), 'Content-Type': 'application/json' },
+          body: pending
+        });
+        const ack = res.ok ? await res.json().catch(() => null) : null;
+        if (ack?.success === true && ack.sessionId === sessionId && ack.runId === round.runId) {
+          if (savedOnDevice && localStorage.getItem(pendingKey) === pending) localStorage.removeItem(pendingKey);
+          return true;
+        }
+      } catch (e) {
+        console.warn('Failed to persist history to cloud:', e);
+      }
+      if (accountId === window.historyAccountId) {
+        const isEn = getLocale() === 'en';
+        const warning = savedOnDevice
+          ? (isEn ? 'History did not sync. The pending round is saved on this device.' : '本次历史未同步，该轮已保留在此设备。')
+          : (isEn ? 'History could not be saved. Copy this response before leaving.' : '历史保存失败，请在离开前复制本次回复。');
+        localToast(warning, 'warning');
+      }
+      return false;
+    })();
+    historySavesInFlight.set(pendingKey, save);
+    try { return await save; }
+    finally { historySavesInFlight.delete(pendingKey); }
+  }
+
+  async function fetchHistoryPage(accountId, sessionId, before = null) {
+    const params = new URLSearchParams({ sessionId });
+    if (before) params.set('before', before);
+    const res = await fetch('/api/history?' + params, { headers: historyHeaders(accountId) });
+    if (!res.ok) throw new Error('history_page_unavailable');
+    const page = await res.json();
+    if (!Array.isArray(page.rounds)) throw new Error('invalid_history_page');
+    return page;
+  }
+
 
   async function syncHistoryItemUpdate(sessionId, patchData) {
     const accountId = window.historyAccountId;
@@ -2387,6 +2543,8 @@ document.addEventListener('DOMContentLoaded', async () => {
       });
       if (accountId !== window.historyAccountId) return { ok: false, status: 409 };
       if (res.ok || res.status === 404) {
+        const prefix = historyRunPrefix(accountId, sessionId);
+        for (const key of historyRunKeys(prefix)) localStorage.removeItem(key);
         return { ok: true, status: res.status };
       }
       const errBody = await res.json().catch(() => ({}));
@@ -2543,73 +2701,32 @@ document.addEventListener('DOMContentLoaded', async () => {
   }
 
   function saveTraceToHistory(record) {
-    if (!window.historyAccountId) return;
+    const accountId = window.historyAccountId;
+    const sessionId = record.sessionId || window.chatSessionId;
+    if (!accountId || !sessionId || !record.round?.runId) return;
+    const history = readLocalHistory(accountId);
+    const previous = history.find(item => item.sessionId === sessionId);
+    const item = {
+      ...previous,
+      id: previous?.id || record.id || sessionId,
+      sessionId,
+      title: previous?.title || record.title || '多模态任务编排',
+      cost: record.cost ?? previous?.cost,
+      duration: record.duration ?? previous?.duration,
+      nodesCount: record.nodesCount ?? previous?.nodesCount,
+      cached: record.cached ?? previous?.cached,
+      timestamp: Date.now()
+    };
+    // The outbox is keyed per run so separate tabs never replace each other's pending rounds.
+    void syncSaveHistoryToCloud({ ...item, round: record.round }, accountId);
     try {
-      let history = readLocalHistory();
-      const sessId = record.sessionId || window.chatSessionId || ('session-' + Date.now());
-      let existingIndex = history.findIndex(x => (x.sessionId && x.sessionId === sessId) || x.id === record.id);
-
-      let targetRecord;
-      if (existingIndex >= 0) {
-        targetRecord = history[existingIndex];
-        history.splice(existingIndex, 1);
-        targetRecord.title = record.title || targetRecord.title;
-        targetRecord.cost = record.cost || targetRecord.cost;
-        targetRecord.duration = record.duration || targetRecord.duration;
-        targetRecord.nodesCount = record.nodesCount || targetRecord.nodesCount;
-        targetRecord.cached = record.cached !== undefined ? record.cached : targetRecord.cached;
-        if (record.gitStateSnapshot) targetRecord.gitStateSnapshot = record.gitStateSnapshot;
-        targetRecord.timestamp = Date.now();
-        if (!targetRecord.rounds) targetRecord.rounds = [];
-        if (record.round) {
-          const { gitStateSnapshot: _dropRoundSnap, ...compactRound } = record.round;
-          const rIdx = targetRecord.rounds.findIndex(r => r.runId && r.runId === compactRound.runId);
-          if (rIdx >= 0) {
-            targetRecord.rounds[rIdx] = compactRound;
-          } else {
-            targetRecord.rounds.push(compactRound);
-          }
-        }
-      } else {
-        const initialRound = record.round
-          ? (() => {
-              const { gitStateSnapshot: _dropRoundSnap, ...compactRound } = record.round;
-              return compactRound;
-            })()
-          : null;
-        targetRecord = {
-          id: record.id || ('trace-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6)),
-          sessionId: sessId,
-          title: record.title || '多模态任务编排',
-          cost: record.cost || '120',
-          duration: record.duration || '2.8s',
-          nodesCount: record.nodesCount || 1,
-          cached: record.cached || false,
-          pinned: record.pinned || false,
-          gitStateSnapshot: record.gitStateSnapshot || null,
-          timestamp: Date.now(),
-          rounds: initialRound ? [initialRound] : []
-        };
-      }
-
-      targetRecord.pendingHistoryVersion = crypto.randomUUID();
-      history.unshift(targetRecord);
-
-      // Sort pinned first, then timestamp descending
-      history.sort((a, b) => {
-        if (!!a.pinned !== !!b.pinned) return a.pinned ? -1 : 1;
-        return (b.timestamp || 0) - (a.timestamp || 0);
-      });
-
-      // Maintain up to 50 conversations in history
-      writeLocalHistory(history);
+      writeLocalHistory([item, ...history.filter(entry => entry.sessionId !== sessionId)], accountId);
       renderHistoryList();
-      syncSaveHistoryToCloud(targetRecord);
     } catch (e) {
-      console.warn('Failed to save trace to history:', e);
-      localToast(getLocale() === 'en' ? 'Could not save conversation history on this device.' : '本设备无法保存对话历史。', 'warning');
+      console.warn('Failed to save history metadata:', e);
     }
   }
+
 
   function historyAssetUrl(asset) {
     const key = asset?.r2Key || asset?.r2_key;
@@ -2624,7 +2741,16 @@ document.addEventListener('DOMContentLoaded', async () => {
     container.replaceChildren(message);
   }
 
-  function appendGeneratedImage(gallery, { url, id, name }) {
+  function generatedImageExtension(mimeType) {
+    switch (mimeType) {
+      case 'image/jpeg': return 'jpg';
+      case 'image/gif': return 'gif';
+      case 'image/webp': return 'webp';
+      default: return 'png';
+    }
+  }
+
+  function appendGeneratedImage(gallery, { url, id, name, mimeType }) {
     const isEn = getLocale() === 'en';
     const card = document.createElement('div');
     card.className = 'generated-image-card';
@@ -2646,7 +2772,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     title.textContent = '🖼️ ' + image.alt;
     const download = document.createElement('a');
     download.href = url;
-    download.download = `generated-${id.slice(0, 8)}.png`;
+    download.download = `generated-${id.slice(0, 8)}.${generatedImageExtension(mimeType)}`;
     download.textContent = isEn ? 'Download' : '下载';
     footer.appendChild(title);
     footer.appendChild(download);
@@ -2710,7 +2836,10 @@ document.addEventListener('DOMContentLoaded', async () => {
           const asset = byId.get(id);
           if (!asset && !round.generatedImageIds?.includes(id)) continue;
           if (asset && (asset.origin !== 'generated' || !isImage(asset))) continue;
-          appendGeneratedImage(gallery, { id: String(id), url: historyAssetUrl(asset), name: asset?.name || asset?.filename });
+          appendGeneratedImage(gallery, {
+            id: String(id), url: historyAssetUrl(asset), name: asset?.name || asset?.filename,
+            mimeType: asset?.mime_type || asset?.type
+          });
         }
       }
     }
@@ -2722,29 +2851,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       .map(asset => asset.assetId);
   }
 
-  function restoreConversationFromHistory(record) {
-    if (!record) return;
-
-    // 1. Abort any currently running chat stream
-    if (window.activeChatAbortController) {
-      try { window.activeChatAbortController.abort(); } catch (e) {}
-    }
-
-    // 2. Close drawer
-    closeHistoryDrawer();
-
-    // 3. Switch to workbench split view
-    setWorkflowActive(true);
-
-    // 4. Reveal Unified Control Bar
-    const controlBar = document.getElementById('unified-control-bar') || document.getElementById('macro-workflow-bar');
-    if (controlBar) controlBar.style.display = 'inline-flex';
-
-    // 5. Empty messages flow
-    const messagesFlow = document.getElementById('messages-flow');
-    if (!messagesFlow) return;
-    messagesFlow.innerHTML = '';
-
+  function renderHistoryRounds(messagesFlow, rawRounds) {
     // 6. User avatar
     const u = window.currentUser;
     let userAvatarHtml = '<span class="msg-avatar-initial">U</span>';
@@ -2755,23 +2862,10 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
 
     // 7. Group rounds by baseRunId / original round (synthesize for legacy entries if needed)
-    const rawRounds = (record.rounds && record.rounds.length > 0) ? record.rounds : [{
-      runId: 'legacy-' + (record.id || Date.now()),
-      userPrompt: record.title || '历史会话',
-      assistantOutput: record.assistantOutput || '【历史归档记录】此记录创建于历史快照中，仅保留了路由摘要。',
-      nodes: record.nodes || [],
-      template: record.template || null,
-      candidateTemplates: record.candidateTemplates || [],
-      cost: record.cost,
-      duration: record.duration,
-      cached: record.cached,
-      timestamp: record.timestamp || Date.now()
-    }];
-
     const historyMediaEntries = [];
     const roundGroups = new Map();
     rawRounds.forEach(r => {
-      const groupKey = r.baseRunId || ('round-' + (r.roundIndex || r.runId));
+      const groupKey = r.baseRunId || (r.roundIndex ? 'round-' + r.roundIndex : r.runId);
       if (!roundGroups.has(groupKey)) {
         roundGroups.set(groupKey, []);
       }
@@ -2972,6 +3066,38 @@ document.addEventListener('DOMContentLoaded', async () => {
       });
     });
 
+    return { roundGroups, historyMediaEntries };
+  }
+
+  function restoreConversationFromHistory(record, snapshot = null, before = null) {
+    if (!record) return;
+
+    // 1. Abort any currently running chat stream
+    if (window.activeChatAbortController) {
+      try { window.activeChatAbortController.abort(); } catch (e) {}
+    }
+
+    // 2. Close drawer
+    closeHistoryDrawer();
+
+    // 3. Switch to workbench split view
+    setWorkflowActive(true);
+
+    // 4. Reveal Unified Control Bar
+    const controlBar = document.getElementById('unified-control-bar') || document.getElementById('macro-workflow-bar');
+    if (controlBar) controlBar.style.display = 'inline-flex';
+
+    // 5. Empty messages flow
+    const messagesFlow = document.getElementById('messages-flow');
+    if (!messagesFlow) return;
+    messagesFlow.innerHTML = '';
+
+    const rawRounds = historyDisplayRounds(record);
+    const historyMessages = document.createElement('div');
+    historyMessages.style.display = 'contents';
+    messagesFlow.appendChild(historyMessages);
+    const { historyMediaEntries, roundGroups } = renderHistoryRounds(historyMessages, rawRounds);
+
     // 9. Restore DAG canvas from the last SUCCESSFUL run (avoid restoring fast-failed/blocked revisions)
     const isRoundFailed = (r) => !!(
       r?.isFastFailed ||
@@ -3026,7 +3152,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     // 11. Restore session parameters & full Git tree topology for next follow-up round
     const successfulGroupsCount = allGroups.filter(g => g.some(r => !isRoundFailed(r))).length;
     window.chatSessionId = record.sessionId || record.id;
-    window.chatRoundIndex = successfulGroupsCount || roundGroups.size;
+    window.chatRoundIndex = Number(lastRound.roundIndex) || successfulGroupsCount || roundGroups.size;
     window.lastRoundSummary = lastRound.assistantOutput ? lastRound.assistantOutput.slice(0, 4000) : '';
     window.currentDagBaseSummary = window.lastRoundSummary;
     window.lastUserPrompt = lastRound.userPrompt || record.title || '';
@@ -3066,22 +3192,6 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
     syncLegacyGlobalsFromGitState();
     renderHistoryMedia(historyMediaEntries, Object.values(window.gitState.assetVault || {}), window.gitState.commits || {});
-    const restoreAccountId = window.historyAccountId;
-    // Refresh from server-authoritative Git session state asynchronously when available
-    if (window.chatSessionId && typeof fetch === 'function') {
-      const targetRestoreSessId = window.chatSessionId;
-      fetch('/api/session/' + encodeURIComponent(targetRestoreSessId) + '/state?history_media=1')
-        .then(r => (r.ok ? r.json() : null))
-        .then(snap => {
-          if (snap && window.chatSessionId === targetRestoreSessId && window.historyAccountId === restoreAccountId &&
-              historyMediaEntries.some(entry => entry.row.isConnected !== false)) {
-            hydrateGitStateFromServer(snap);
-            renderHistoryMedia(historyMediaEntries, snap.session_asset_ledger || [], snap.commits || {}, snap.history_generated_asset_ids_by_run);
-          }
-        })
-        .catch(() => {});
-    }
-
     // Reconstitute frozen input baseline from last successful round group
     window._currentRoundFrozenInput = {
       userText: firstOfLastGroup.userPrompt || window.lastUserPrompt || '',
@@ -3096,6 +3206,12 @@ document.addEventListener('DOMContentLoaded', async () => {
       committedRevision: lastRound.revision || 1,
       frozenResolvedPlan: lastRound.resolvedPlan || null
     };
+
+    if (snapshot?.commit_order?.length || snapshot?.occupancy_phase) {
+      hydrateGitStateFromServer(snapshot);
+      renderHistoryMedia(historyMediaEntries, snapshot.session_asset_ledger || [], snapshot.commits || {}, snapshot.history_generated_asset_ids_by_run);
+    }
+    setHistoryPageButton(historyMessages, record, snapshot, before);
 
     window.originalNodeConfigs = {};
     window.activeChosenRoleModels = {};
@@ -3204,7 +3320,7 @@ document.addEventListener('DOMContentLoaded', async () => {
           const hList = readLocalHistory();
           const target = hList.find(x => x.id === traceId);
           if (target) {
-            restoreConversationFromHistory(target);
+            void openHistoryConversation(target);
           }
         };
       });
@@ -4430,6 +4546,210 @@ document.addEventListener('DOMContentLoaded', async () => {
   }
 
   // Stage 1 & 2: Chat Sending & Panic Transition
+  async function readChatSSESegment(stream, dispatch) {
+    const reader = stream.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let event = 'message';
+    let dataLines = [];
+    let hasEndEvent = false;
+    let output = '';
+    const consume = async rawLine => {
+      const line = rawLine.replace(/\r$/, '');
+      if (line.startsWith('event:')) event = line.slice(6).trim();
+      else if (line.startsWith('data:')) dataLines.push(line.slice(5).replace(/^ /, ''));
+      if (line !== '') return;
+
+      const kind = event;
+      const payload = dataLines.join('\n');
+      event = 'message';
+      dataLines = [];
+      if (!payload) return;
+      let data;
+      try { data = JSON.parse(payload); }
+      catch { return; }
+      if (!data || typeof data !== 'object') return;
+      if (kind === 'text_chunk' && data.chunk) output += data.chunk;
+      if (kind === 'dag_complete' && typeof data.final_output === 'string') output = data.final_output;
+      await dispatch(kind, data);
+      if (kind === 'dag_complete' || kind === 'dag_error' || kind === 'error' || kind === 'clarification_required' ||
+          kind === 'dag_handover' || kind === 'client_exec_request') {
+        hasEndEvent = true;
+      }
+    };
+
+    try {
+      while (true) {
+        let chunk;
+        try { chunk = await reader.read(); }
+        catch (error) { return { hasEndEvent, output, error }; }
+        if (chunk.done) break;
+        buffer += decoder.decode(chunk.value, { stream: true });
+        const lines = buffer.split('\n');
+        buffer = lines.pop() || '';
+        for (const line of lines) await consume(line);
+      }
+      // SSE dispatches only frames followed by an empty line. A truncated final
+      // event cannot acknowledge a commit or a handover.
+      return { hasEndEvent, output };
+    } finally {
+      reader.releaseLock();
+    }
+  }
+
+  function buildHistoryRound(data) {
+    const frozen = window._currentRoundFrozenInput;
+    const constraints = window._lastChatEnvelope?.constraint_context;
+    return {
+      runId: data.runId,
+      baseRunId: data.baseRunId || data.runId,
+      revision: data.revision || 1,
+      isReRun: data.revision > 1,
+      roundIndex: data.roundIndex || window._lastChatEnvelope?.round_index || window.chatRoundIndex || 1,
+      userPrompt: data.userPrompt,
+      assistantOutput: data.finalOutput,
+      assets: window.currentRoundAssets || [],
+      targetLanguage: frozen?.targetLanguage || constraints?.target_language || 'auto',
+      outputStyle: frozen?.outputStyle || constraints?.output_style || 'concise',
+      generatedImageIds: data.isFastFailed ? [] : (data.generatedImageIds || []),
+      template: window.currentRunningTemplateObj || null,
+      candidateTemplates: currentCandidateTemplates || [],
+      nodes: JSON.parse(JSON.stringify(activeDagNodes || [])),
+      steps: data.steps || [],
+      intentState: window.currentRoundIntentState || null,
+      branchId: window.activeBranchId,
+      resolvedPlan: frozen?.frozenResolvedPlan || null,
+      isFastFailed: !!data.isFastFailed,
+      cost: data.cost,
+      duration: data.duration,
+      cached: !!data.cached,
+      timestamp: Date.now()
+    };
+  }
+
+  async function resolveInterruptedRun(context) {
+    const { sessionId, assistantId, accountId, clientOpId, userText, isSwitch, signal } = context;
+    const isCurrent = () => window.chatSessionId === sessionId && window.historyAccountId === accountId &&
+      currentActiveAssistantId === assistantId && !signal.aborted;
+    if (!isCurrent()) return '';
+    isAwaitingRunResult = true;
+    setWorkflowExecutionLocked(true);
+    if (streamingRafMap.has(assistantId)) cancelAnimationFrame(streamingRafMap.get(assistantId));
+    streamingRafMap.delete(assistantId);
+    streamingTextBuffers.delete(assistantId);
+    const isEn = getLocale() === 'en';
+    const response = document.getElementById('response-text-' + assistantId);
+    document.getElementById('gallery-' + assistantId)?.remove();
+    const actions = document.getElementById('actions-' + assistantId);
+    if (actions) actions.classList.remove('is-visible');
+    const pending = document.createElement('div');
+    pending.className = 'dag-execution-error-banner';
+    const label = document.createElement('div');
+    label.textContent = context.replayed
+      ? (isEn ? 'Checking the saved result…' : '正在读取已保存结果…')
+      : (isEn ? 'Connection ended. Checking the result…' : '连接已中断，正在确认本次结果…');
+    pending.appendChild(label);
+    response?.replaceChildren(pending);
+    const savedRunId = window._activeServerRunId;
+
+    const checkResult = async () => {
+      const query = new URLSearchParams(savedRunId ? { runId: savedRunId } : { clientOpId });
+      let result;
+      try {
+        const res = await fetch('/api/session/' + encodeURIComponent(sessionId) + '/run-result?' + query, { signal });
+        if (res.status === 410) result = { status: 'failed' };
+        else if (res.ok) result = await res.json();
+      } catch (error) {
+        if (!signal.aborted) console.warn('Run result lookup failed:', error);
+      }
+      if (!isCurrent()) return '';
+
+      if (result?.status === 'committed') {
+        window._activeServerRunId = result.run_id;
+        const runIsLatest = result.state?.commit_order?.at(-1) === result.base_run_id &&
+          Number(result.state.commits?.[result.base_run_id]?.revision || 1) === result.revision;
+        if (runIsLatest) commitStagedCanvasDraft(activeDagNodes);
+        else rollbackStagedCanvasDraft();
+        const output = sanitizePromptLeakage(result.final_output);
+        const media = result.generated_media || [];
+        const round = buildHistoryRound({
+          runId: result.run_id, baseRunId: result.base_run_id, revision: result.revision,
+          roundIndex: result.round_index, userPrompt: userText, finalOutput: output,
+          generatedImageIds: media.filter(asset => asset.modality === 'image').map(asset => asset.asset_id)
+        });
+        if (!runIsLatest) {
+          // This lookup can finish after another tab commits a newer round.
+          round.template = null;
+          round.nodes = [];
+        }
+        if (response) {
+          response.innerHTML = safeRenderMarkdown(output);
+          if (media.length) {
+            const gallery = document.createElement('div');
+            gallery.className = 'chat-multimodal-gallery';
+            for (const asset of media) {
+              const url = historyAssetUrl(asset);
+              if (asset.modality === 'image') {
+                appendGeneratedImage(gallery, {
+                  id: asset.asset_id, url, name: asset.filename, mimeType: asset.mime_type
+                });
+              } else if (asset.modality === 'audio' && url) {
+                const audio = document.createElement('audio');
+                audio.controls = true;
+                audio.src = url;
+                gallery.appendChild(audio);
+              }
+            }
+            response.appendChild(gallery);
+          }
+        }
+        actions?.classList.add('is-visible');
+        window._currentStagedNewFiles = [];
+        window.currentRoundAssets?.forEach(asset => { asset.isNew = false; });
+        window._currentRoundFrozenInput?.frozenAssets?.forEach(asset => { asset.isNew = false; });
+        isAwaitingRunResult = false;
+        hydrateGitStateFromServer(result.state);
+        setWorkflowExecutionLocked(false);
+        document.getElementById('dag-sink-anchor')?.classList.add('completed');
+        saveTraceToHistory({ sessionId, title: userText.slice(0, 30), round });
+        return output;
+      }
+
+      if (result?.status === 'failed' || result?.status === 'not_found') {
+        isAwaitingRunResult = false;
+        handleSSEMessage('dag_error', { error: isEn
+          ? 'The response was incomplete. No partial text was saved. You can try again.'
+          : '响应未完整结束，半截内容未保存。可以重试。' }, assistantId, userText);
+        if (result.state?.commit_order?.length) hydrateGitStateFromServer(result.state);
+        if (!isSwitch) {
+          const input = document.getElementById('chat-input');
+          if (input && !input.value) input.value = userText;
+        }
+        return '';
+      }
+
+      if (result?.state?.occupancy_phase === 'AWAITING_COMMIT' &&
+          result.state.awaiting_commit?.run_id === result.run_id) {
+        hydrateGitStateFromServer(result.state);
+      }
+      label.textContent = isEn ? 'Result not confirmed yet.' : '本次结果仍待确认。';
+      return '';
+    };
+    const retry = document.createElement('button');
+    retry.type = 'button';
+    retry.className = 'top-action-btn';
+    retry.textContent = isEn ? 'Check result' : '检查结果';
+    retry.disabled = true;
+    pending.appendChild(retry);
+    retry.onclick = async () => {
+      retry.disabled = true;
+      try { await checkResult(); }
+      finally { retry.disabled = false; }
+    };
+    try { return await checkResult(); }
+    finally { retry.disabled = false; }
+  }
+
   async function sendChatMessage(reRouteOptions = {}) {
     const isEn = (typeof getLocale === 'function' ? getLocale() : 'zh') === 'en';
     if (!user) {
@@ -4504,6 +4824,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
 
     const clientOpId = reRouteOptions.retryClientOpId || (typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : ('op-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8)));
+    historyOpenRequest++;
     window._activeServerRunId = null;
     window._pendingClientTailCommit = null;
 
@@ -4900,7 +5221,17 @@ document.addEventListener('DOMContentLoaded', async () => {
       try { window.activeChatAbortController.abort(); } catch (e) {}
     }
     window.activeChatAbortController = new AbortController();
+    const runRecoveryContext = {
+      sessionId: window.chatSessionId,
+      accountId: window.historyAccountId,
+      signal: window.activeChatAbortController.signal,
+      clientOpId,
+      assistantId,
+      userText,
+      isSwitch: !!reRouteOptions.isSwitch
+    };
 
+    let responseReceived = false;
     try {
       const res = await fetch('/api/chat', {
         method: 'POST',
@@ -4968,6 +5299,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         disableBrowserInference: !!window.disableLocalInference
       };
 
+      responseReceived = true;
       if (res.status === 403) {
         rollbackStagedCanvasDraft();
         window.showZeroBalanceModal();
@@ -5028,103 +5360,48 @@ document.addEventListener('DOMContentLoaded', async () => {
       if (respContentType.includes('application/json')) {
         const jsonRes = await res.json().catch(() => ({}));
         if (jsonRes && jsonRes.already_completed) {
-          if (jsonRes.run_id) {
-            window._activeServerRunId = jsonRes.run_id;
-            if (!reRouteOptions.isSwitch && window._currentRoundFrozenInput) {
-              window._currentRoundFrozenInput.baseRunId = jsonRes.run_id;
-            }
-          }
-          const respEl = document.getElementById('response-text-' + assistantId);
-          if (respEl && jsonRes.final_output) {
-            respEl.innerHTML = safeRenderMarkdown(sanitizePromptLeakage(jsonRes.final_output));
-          }
-          const actionsEl = document.getElementById('actions-' + assistantId);
-          if (actionsEl) actionsEl.classList.add('is-visible');
-          commitStagedCanvasDraft(activeDagNodes);
-          if (jsonRes.authoritative_git_state) {
-            hydrateGitStateFromServer(jsonRes.authoritative_git_state);
-          }
-          setWorkflowExecutionLocked(false);
-          sendBtn.disabled = false;
-          return;
+          window._activeServerRunId = jsonRes.run_id || null;
+          runRecoveryContext.replayed = true;
         }
+        await resolveInterruptedRun(runRecoveryContext);
+        return;
       }
 
       async function pumpSSEStream(stream, targetAssistantId, targetUserText, streamOptions = {}) {
-        const reader = stream.getReader();
-        const decoder = new TextDecoder();
-        let buffer = '';
-        let streamedOutput = '';
-        let currentEvent = 'message';
-
-        const processSSELine = async (rawLine) => {
-          const line = rawLine.replace(/\r$/, '');
-          if (line === '') {
-            currentEvent = 'message';
-            return;
-          }
-          if (line.startsWith('event: ')) {
-            currentEvent = line.slice(7).trim() || 'message';
-          } else if (line.startsWith('data: ')) {
-            const dataStr = line.slice(6).trim();
-            if (!dataStr) return;
-            const eventToDispatch = currentEvent;
-            let data;
-            try {
-              data = JSON.parse(dataStr);
-            } catch (parseErr) {
-              console.warn('SSE JSON parse warning:', parseErr);
-              return;
-            }
-            if (eventToDispatch === 'text_chunk' && data.chunk) {
-              streamedOutput += data.chunk;
-            } else if (eventToDispatch === 'dag_complete' && data.final_output) {
-              streamedOutput = data.final_output;
-            }
-            await handleSSEMessage(eventToDispatch, data, targetAssistantId, targetUserText, pumpSSEStream, streamOptions);
-          }
-        };
-
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          buffer += decoder.decode(value, { stream: true });
-          const lines = buffer.split('\n');
-          buffer = lines.pop() ?? ''; // keep last incomplete line
-
-          for (const rawLine of lines) {
-            await processSSELine(rawLine);
-          }
-        }
-        buffer += decoder.decode();
-        if (buffer.trim()) {
-          await processSSELine(buffer);
-        }
-        return streamedOutput;
+        if (!stream) return resolveInterruptedRun(runRecoveryContext);
+        const segment = await readChatSSESegment(stream, (event, data) =>
+          handleSSEMessage(
+            event === 'error' ? 'dag_error' : event,
+            event === 'error' ? { error: data.message } : data,
+            targetAssistantId, targetUserText, pumpSSEStream, streamOptions
+          )
+        );
+        if (segment.hasEndEvent) return segment.output;
+        if (runRecoveryContext.signal.aborted) throw new DOMException('Aborted', 'AbortError');
+        return resolveInterruptedRun(runRecoveryContext);
       }
 
-      let fullOutput = await pumpSSEStream(res.body, assistantId, userText, { isSwitch: !!reRouteOptions.isSwitch, isReRun: effectiveSwitchIsReRun });
+      await pumpSSEStream(res.body, assistantId, userText, { isSwitch: !!reRouteOptions.isSwitch, isReRun: effectiveSwitchIsReRun });
 
-      // Await in-browser local execution if dispatched
-      if (window._activeLocalRunnerPromise) {
+      // The first segment may end at a browser handover. The browser and every
+      // continuation have their own completion path.
+      while (window._activeLocalRunnerPromise) {
+        const currentRunner = window._activeLocalRunnerPromise;
         try {
-          const clientOutput = await window._activeLocalRunnerPromise;
-          if (clientOutput) fullOutput = clientOutput;
+          await currentRunner;
         } catch (clientErr) {
           console.error('Local runner execution error:', clientErr);
-          rollbackTurnToPreFlight();
+          if (!isAwaitingRunResult) rollbackTurnToPreFlight();
         } finally {
-          window._activeLocalRunnerPromise = null;
+          if (window._activeLocalRunnerPromise === currentRunner) {
+            window._activeLocalRunnerPromise = null;
+          }
         }
       }
 
-      // If stream ended without emitting dag_complete or dag_error, ensure staged draft rolls back
-      if (window._stagedCanvasDraft) {
-        rollbackStagedCanvasDraft();
-      }
 
-      if (fullOutput && !window._isCurrentTurnRolledBack && !window._isCurrentTurnClarification) {
-        window.lastRoundSummary = fullOutput.slice(0, 4000);
+      if (window._stagedCanvasDraft && !isAwaitingRunResult) {
+        rollbackStagedCanvasDraft();
       }
       window.lastHadMedia = (window.sessionAssets || []).some(a => {
         const m = a.modality || (a.type && a.type.startsWith('image/') ? 'image' : (a.type && a.type.startsWith('audio/') ? 'audio' : ''));
@@ -5132,6 +5409,10 @@ document.addEventListener('DOMContentLoaded', async () => {
       });
 
     } catch (err) {
+      if (!responseReceived && err.name !== 'AbortError') {
+        await resolveInterruptedRun(runRecoveryContext);
+        return;
+      }
       rollbackTurnToPreFlight();
       if (err.name !== 'AbortError' && window._currentRoundFrozenInput && assistantId === currentActiveAssistantId && window.currentRunningTemplateId) {
         window._currentRoundFrozenInput.failedAssistantId = assistantId;
@@ -5149,12 +5430,10 @@ document.addEventListener('DOMContentLoaded', async () => {
         respEl.innerHTML = `<span style="color:var(--error-color)">❌ 任务调度失败: ${escapeHtml(err.message)}</span>`;
       }
     } finally {
-      if (!isAwaitingCommitResolution) {
+      if (!isAwaitingCommitResolution && !isAwaitingRunResult) {
         sendBtn.disabled = false;
-        setWorkflowExecutionLocked(false);
-      } else {
-        setWorkflowExecutionLocked(true);
       }
+      setWorkflowExecutionLocked(false);
       if (typeof fetchUserData === 'function') fetchUserData();
     }
   }
@@ -5971,6 +6250,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                 requestAnimationFrame(() => renderDagSvgConnectors());
                 // Intermediate node: Call /api/chat/continue
                 (async () => {
+                  let received = false;
                   try {
                     const continueRes = await fetch('/api/chat/continue', {
                       method: 'POST',
@@ -5986,16 +6266,11 @@ document.addEventListener('DOMContentLoaded', async () => {
                         orchestration_options: window._lastOrchestrationOptions
                       })
                     });
+                    received = true;
 
                     if (continueRes.status === 409) {
-                      if (respEl) {
-                        respEl.innerHTML = `<span style="color:var(--color-danger, #ef4444);font-size:13px;">⚠️ 该任务步骤已被消费或已超时，请刷新重试。</span>`;
-                      }
-                      setWorkflowExecutionLocked(false);
-                      window._isCurrentTurnRolledBack = true;
-                      const sendBtn = document.getElementById('send-btn');
-                      if (sendBtn) sendBtn.disabled = false;
-                      resolve('');
+                      stopLease();
+                      resolve(pumpSSEStream ? await pumpSSEStream(null, assistantId, userPrompt) : '');
                       return;
                     }
 
@@ -6012,6 +6287,11 @@ document.addEventListener('DOMContentLoaded', async () => {
                       resolve(msg.output || '');
                     }
                   } catch (contErr) {
+                    if (!received && pumpSSEStream && !leaseSignal?.aborted) {
+                      stopLease();
+                      resolve(await pumpSSEStream(null, assistantId, userPrompt));
+                      return;
+                    }
                     console.error('[Handover] Continuation failed:', contErr);
                     window._isCurrentTurnRolledBack = true;
                     if (respEl) {
@@ -6094,31 +6374,16 @@ document.addEventListener('DOMContentLoaded', async () => {
                     nodesCount: totalNodes,
                     cached: false,
                     gitStateSnapshot: gitSnap,
-                    round: {
+                    round: buildHistoryRound({
                       runId: serverRunId,
-                      baseRunId: baseRunId,
+                      baseRunId,
                       revision: committedRev,
-                      isReRun: isReRun,
-                      roundIndex: window.chatRoundIndex || 1,
                       userPrompt: promptText,
-                      assets: window.currentRoundAssets || [],
-                      targetLanguage: window._currentRoundFrozenInput?.targetLanguage || window._lastChatEnvelope?.constraint_context?.target_language || (localStorage.getItem('nanomesh_lang') || 'auto'),
-                      outputStyle: window._currentRoundFrozenInput?.outputStyle || window._lastChatEnvelope?.constraint_context?.output_style || (localStorage.getItem('nanomesh_style') || 'concise'),
-                      assistantOutput: fullText,
+                      finalOutput: sanitizePromptLeakage(fullText),
                       generatedImageIds,
-                      template: window.currentRunningTemplateObj || null,
-                      candidateTemplates: currentCandidateTemplates || [],
-                      nodes: JSON.parse(JSON.stringify(activeDagNodes || [])),
-                      steps: [],
-                      intentState: window.currentRoundIntentState || null,
-                      branchId: window.activeBranchId,
-                      resolvedPlan: window._currentRoundFrozenInput?.frozenResolvedPlan || null,
-                      isFastFailed: false,
                       cost: '0',
-                      duration: (msg.duration_ms ? (msg.duration_ms / 1000).toFixed(1) + 's' : '1.2s'),
-                      cached: false,
-                      timestamp: Date.now()
-                    }
+                      duration: (msg.duration_ms ? (msg.duration_ms / 1000).toFixed(1) + 's' : '1.2s')
+                    })
                   });
                 };
 
@@ -6370,6 +6635,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       const modality = data.modality;
       const r2Key = data.r2_key;
       const previewUrl = data.preview_url || `/api/assets/${assetId}?key=${encodeURIComponent(r2Key || '')}`;
+      const imageExtension = generatedImageExtension(data.mime_type);
 
       // Stage generated media artifact in current round buffer (committed atomically on turn completion)
       window._currentRoundGeneratedAssets = window._currentRoundGeneratedAssets || [];
@@ -6377,7 +6643,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         window._currentRoundGeneratedAssets.push({
           id: assetId,
           assetId: assetId,
-          name: data.role_name ? `${data.role_name}_产物.png` : (isEn ? `Generated_${assetId.slice(0, 8)}.png` : `生成资产_${assetId.slice(0, 8)}.png`),
+          name: data.role_name ? `${data.role_name}_产物.${imageExtension}` : (isEn ? `Generated_${assetId.slice(0, 8)}.${imageExtension}` : `生成资产_${assetId.slice(0, 8)}.${imageExtension}`),
           modality: modality || 'image',
           type: data.mime_type || (modality === 'image' ? 'image/png' : 'audio/wav'),
           mime_type: data.mime_type || (modality === 'image' ? 'image/png' : 'audio/wav'),
@@ -6423,7 +6689,9 @@ document.addEventListener('DOMContentLoaded', async () => {
         }
 
         if (modality === 'image') {
-          appendGeneratedImage(mediaGallery, { url: previewUrl, id: assetId, name: data.role_name });
+          appendGeneratedImage(mediaGallery, {
+            url: previewUrl, id: assetId, name: data.role_name, mimeType: data.mime_type
+          });
         } else if (modality === 'audio') {
           const audioEl = document.createElement('audio');
           audioEl.controls = true;
@@ -6790,31 +7058,12 @@ document.addEventListener('DOMContentLoaded', async () => {
         });
       }
 
-      const buildRoundRecord = (revNum, runIdForRound, baseRunIdForRound) => ({
-        runId: runIdForRound,
-        baseRunId: baseRunIdForRound,
-        revision: revNum,
-        isReRun: Boolean(revNum > 1),
-        roundIndex: window.chatRoundIndex || 1,
-        userPrompt: promptText,
-        assets: window.currentRoundAssets || [],
-        targetLanguage: window._currentRoundFrozenInput?.targetLanguage || window._lastChatEnvelope?.constraint_context?.target_language || (localStorage.getItem('nanomesh_lang') || 'auto'),
-        outputStyle: window._currentRoundFrozenInput?.outputStyle || window._lastChatEnvelope?.constraint_context?.output_style || (localStorage.getItem('nanomesh_style') || 'concise'),
-        assistantOutput: finalAssistantOutput,
-        generatedImageIds: isFastFailed ? [] : generatedImageIds,
-        template: window.currentRunningTemplateObj || (currentCandidateTemplates.find(t => t.template_id === window.currentRunningTemplateId)) || null,
-        candidateTemplates: currentCandidateTemplates || [],
-        nodes: JSON.parse(JSON.stringify(activeDagNodes || [])),
-        steps: stepsList,
-        intentState: window.currentRoundIntentState || null,
-        branchId: window.activeBranchId,
-        resolvedPlan: window._currentRoundFrozenInput?.frozenResolvedPlan || null,
-        isFastFailed: isFastFailed,
-        cost: costStr,
-        duration: durStr,
-        cached: anyCached,
-        timestamp: Date.now()
+      const buildRoundRecord = (revision, runId, baseRunId) => buildHistoryRound({
+        revision, runId, baseRunId, userPrompt: promptText, finalOutput: finalAssistantOutput,
+        generatedImageIds, cost: costStr, duration: durStr, cached: anyCached,
+        steps: stepsList, isFastFailed
       });
+
 
       if (commitFailed && respEl) {
         const isEn = (typeof getLocale === 'function' ? getLocale() : 'zh') === 'en';

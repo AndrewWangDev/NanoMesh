@@ -6,6 +6,7 @@ import { getCloudflareAccountId, getSinglePresignedPutUrl } from "../lib/r2s3";
 import { hashGiftCode, normalizeGiftCode, getPersistentSalt } from "./billing";
 import { resolveRoleCompetence } from "../orchestration/competence";
 import { isSafeExternalUrl } from "../orchestration/dispatcher";
+import { retryPendingBillingSettlements } from "./session";
 import type { DAGRole, ModelMetadata } from "../orchestration/types";
 
 function safeJsonParse<T>(val: any, fallback: T): T {
@@ -558,6 +559,18 @@ async function findImpactedActiveTemplates(
   }
 
   return impacted;
+}
+
+export async function handleAdminRetryBilling(request: Request, env: Env): Promise<Response> {
+  const session = await getAdminSession(request, env);
+  if (!session) return new Response("Unauthorized", { status: 401 });
+  try {
+    const result = await retryPendingBillingSettlements(env);
+    return Response.json(result, { headers: { "Cache-Control": "no-store" } });
+  } catch (err) {
+    console.error("[BillingRetry] Admin recovery failed:", err);
+    return Response.json({ error: "billing_retry_unavailable" }, { status: 503 });
+  }
 }
 
 export async function handleAdminListNodes(request: Request, env: Env): Promise<Response> {
