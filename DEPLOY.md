@@ -113,6 +113,15 @@ RESEND_FROM_EMAIL = "noreply@yourdomain.com"              # Verification email s
 FRONTEND_URL = "https://nano.yourdomain.com"              # Fully qualified domain name of your frontend
 ```
 
+### Optional scheduled maintenance
+
+The sample leaves `[triggers]` commented out. A fresh Worker installed from it has no Cron schedule unless the operator configures one. The optional `0 3 * * *` example runs daily at 03:00 UTC. Each invocation runs the following maintenance:
+
+- With D1 and R2 bound, `scheduled()` checks `tmp/` objects older than 24 hours. It keeps objects referenced by committed assets, or by uploaded or staged assets in a locked session. Other old objects, including uploads never attached to a session, are eligible for deletion.
+- With D1 bound, it reconciles stranded credit reservations, retries up to 50 queued billing settlements, and removes expired verification codes, handshakes and operational counters.
+
+Both jobs share the trigger. Enabling it with D1 and R2 can delete attachments. Without scheduled invocations, failed immediate settlements can remain in `pending_billing_settlements`. There is no separate billing-only trigger in this version. To verify a deployment, open the Worker’s **Settings → Trigger Events → View events** and compare recent invocations with Worker logs and the age of pending settlements. [Cloudflare Cron Triggers](https://developers.cloudflare.com/workers/configuration/cron-triggers/#view-past-events)
+
 ---
 
 ### Step 4: Apply Database Migrations
@@ -247,7 +256,7 @@ Administrators can compose custom multi-stage DAG pipelines with three built-in 
 Run the local automated test suite before opening pull requests or deploying changes:
 
 ```bash
-# Run all 19 unit test suites and 18 mock-backed integration scenarios
+# Run unit, Worker integration and in-memory SQLite tests
 npm test
 
 # Run TypeScript static type check (source and test suites)
@@ -262,51 +271,13 @@ npm run lint
 npm run dev
 ```
 
-> [!NOTE]
-> **Mock-Backed Integration Testing Boundary**:
-> The integration test suite (`tests/integration_test.ts`) executes in-memory against a high-fidelity Cloudflare Worker execution harness (mocked D1 SQLite database, mocked R2 bucket storage, and simulated fetch transport). It comprehensively validates SQL migration schema integrity, multi-controller state machines, SSE event streaming, token bucket rate limits, and defensive fallbacks without incurring live cloud billing or external network jitter.
+### What each suite verifies
 
-### Test Suite Coverage Matrix
-- **Unit Test Suite (`tests/unit_test.ts` - 19 Suites)**:
-  - `[Suite 1]` Auth & Token Cryptography: JWT signing, verification, tampering defense, and expiration checks.
-  - `[Suite 2]` Billing & Crockford Base32 Hashes: Character set normalization and SHA-256 gift card hashing.
-  - `[Suite 3]` Network Security (SSRF) & Context Guard: Loopback, RFC1918, metadata IP filtering, and 4K sliding window compaction.
-  - `[Suite 4]` Subsistence Law & Hard Model Filtering: Cumulative supply and no-orphan asset constraints.
-  - `[Suite 5]` Competence Matrix & Modality Fallback: Bidirectional modality matching and compensation prompt injection.
-  - `[Suite 6]` Serverless-Native Scoring Formula: Context fit, tier preference weights, and session hash jitter.
-  - `[Suite 7]` Trust Boundary Isolation: Derived administrative signing keys and separation of privilege.
-  - `[Suite 8]` Resource Defense & Persistent Salt Decoupling: Dedicated hash salting and binary stream handling.
-  - `[Suite 9]` Arbitrary WebGPU Topology & Compaction: Attention-Sink linear compaction and blast-radius prompt formatting.
-  - `[Suite 10]` Pipeline State & Downstream Document Propagation: Datetime normalization, continuation token locking, and cognitive document passthrough.
-  - `[Suite 11]` Multimodal Orchestration & Targeted Claiming: Upstream media priority and user asset penetration rules.
-  - `[Suite 12]` Cognitive Document Claiming & SSRF Defense: Unconsumed document propagation and external URL safety.
-  - `[Suite 13]` Passkey Verification & Namespace Isolation: WebAuthn RS256/ES256 attestation and strict origin checks.
-  - `[Suite 14]` Context Compaction Surrogate Healing & Session Sanitization: UTF-16 surrogate pair preservation and session path security.
-  - `[Suite 15]` OAuth CSRF Defense & Provider Auth Headers: State user binding, static API key headers, and CSV formula neutralization.
-  - `[Suite 16]` Turnstile Verification & Path Traversal Guards: Remote IP forwarding and asset key traversal sanitization.
-  - `[Suite 17]` Multi-Modality Validation & Session Bounds: Role modality arrays, envelope serialization, and referral filtering.
-  - `[Suite 18]` Safe JSON Handling & Environment Guards: Null/primitive JSON safety, 512KB payload limits, RFC 4180 CSV parsing, and production salt enforcement.
-  - `[Suite 19]` Orchestration Defect Remediation & Defense-in-Depth Hardening: Template re-routing identifier normalization, defensive optional metadata handling, assets manifest array safety, /api/health configuration probe, and case-insensitive email constraints.
+- `tests/unit_test.ts` checks model filtering, template eligibility, role selection, scoring and cache signatures with controlled inputs.
+- `tests/integration_test.ts` sends requests through the Worker with simulated D1, R2, AI and upstream responses. It exercises all nine browser/Edge/VPS head–tail combinations, browser handover, cloud resumption and SSE completion.
+- `tests/sqlite_state_closure_test.ts` applies the repository migrations to an in-memory SQLite database. It exercises actual unique constraints, transactions, concurrent updates, billing retries, session ownership and frozen-plan continuation. R2 and inference are simulated.
 
-- **Integration Test Suite (`tests/integration_test.ts` - 18 Scenarios)**:
-  - `[Scenario 1]` User Registration, Referral & Atomic Batch Ledger: Referral bonuses, balance ledger transactions, and input validation.
-  - `[Scenario 2]` R2 Asset Management & Access Control Isolation: Public model distribution vs. private multi-tenant asset isolation.
-  - `[Scenario 3]` Admin Node Registry, SSRF Guard & Secret Masking: Node registration, SSRF filtering, and credential masking.
-  - `[Scenario 4]` Linear Pipeline Splicer & Validation Gates: Modality continuity, active model checks, and pipeline compilation.
-  - `[Scenario 5]` End-to-End Chat Orchestration & Atomic Billing Settlement: SSE event streaming, heartbeat pinging, and atomic credit debiting.
-  - `[Scenario 6]` Premature Stream Cancellation & Refund Handshake: Client disconnection detection and pre-billed credit refunds.
-  - `[Scenario 7]` Account Deletion & GDPR Private Session Erasure: Cascading session erasure, asset removal, and tombstone insertion.
-  - `[Scenario 8]` Distributed Topology & Stream Protocol Verification: Password rotation revocation and safe OAuth unbinding.
-  - `[Scenario 9]` Arbitrary WebGPU Topology, Handshake CAS & Dynamic Billing: Multi-stage browser execution, CAS anti-replay, and credit settlement.
-  - `[Scenario 10]` Multimodal Orchestration, ASR & Targeted Claiming: Audio transcription, image generation, and zero-byte fallback recovery.
-  - `[Scenario 11]` Credit Bounds & Handshake Two-Phase Commitment: Zero-credit fallback blocking and non-destructive continuation retries.
-  - `[Scenario 12]` Dynamic Node Failover, Budget Protection & Redirect Interception: Symmetrical cloud-to-browser failover and 302 redirect interception.
-  - `[Scenario 13]` Rate Limiting, Modality Bounds & Continuation Guards: Node modality persistence, chat payload guards, and IP rate limiting.
-  - `[Scenario 14]` Session Security, Deduplication & Atomic Key Lifecycle: CSRF binding defense, low-balance alerts, and challenge replay guards.
-  - `[Scenario 15]` CORS Enforcement, Method Validation & Path Isolation: Read-only endpoint method enforcement and path traversal interception.
-  - `[Scenario 16]` Referral Integrity, Admin Anti-DoS & CSRF Protection: Deleted account referrer filtering, admin login anti-DoS, and logout CSRF guards.
-  - `[Scenario 17]` Payload Boundaries, Password Recovery & Storage Lifecycle: 512KB payload enforcement, deadlock-free password recovery, and avatar storage cleanup.
-  - `[Scenario 18]` Template Re-Routing, Defensive Invariants & Health Diagnostics: Stream initiation without metadata or assets_manifest, /api/health probe readiness, tpl-direct-chat media pruning, and email NOCASE enforcement.
+Before shipping changes to media handling or inference, record browser and live-node checks separately. The scheduling matrix tests dispatch and continuation; WebGPU model loading, PDF rendering, Workers AI inference and the VPS gateway each require their corresponding runtime.
 
 ---
 

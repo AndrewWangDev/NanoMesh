@@ -150,7 +150,7 @@ The routing pipeline implements a three-stage arbitration algorithm:
 │ Stage 3: Semantic Anchor Matching & Traffic Shaping    │
 │ - Dense Vector Embedding via @cf/baai/bge-m3           │
 │ - Cosine Similarity against Model Anchors              │
-│ - Ultimate Scoring Formula with Quadratic Penalty      │
+│ - Model scoring with context fit and tier affinity     │
 │ - Instantiation of Primary (Top 1) & Standby Models    │
 └────────────────────────────────────────────────────────┘
 ```
@@ -160,15 +160,11 @@ The routing pipeline implements a three-stage arbitration algorithm:
 1. **Shadow String Preprocessing**: Strips zero-width characters, control codes, spaces, and punctuation; applies Unicode NFKC normalization and case folding.
 2. **Heuristic Sniffing**: Inspects patterns for unauthorized exploits, credential theft, denial-of-service tools, and destructive instructions. Benign queries pass immediately (0ms). High-risk red lines (e.g., CSAM, physical violence) are blocked directly.
 3. **JEV Safety Bypass Classification**: Suspicious patterns are evaluated using `@cf/cloudflare/clef-flash` binary classification (`is_malicious: noul`) to distinguish genuine threats from defensive or academic inquiries.
-4. **Hard Model Filtering**: Discards models failing any of the following constraints:
-   - User rating $R_m < 1.0$
-   - Active concurrency $> 300$ or active connections $\ge$ maximum concurrency limit
-   - Context window $<$ estimated token requirement
-   - Model status $\neq$ `'active'`
-   - Client preferences (disables `inference_target === 'browser'` if local inference is toggled off)
-5. **Subsistence Law**: Filters candidate DAG templates based on user asset modalities:
-   $$\{ \text{Head In-Modalities} \} \subseteq A_{\text{user}} \subseteq \{ \text{Head In-Modalities} \} \cup \{ \text{Tail In-Modalities} \}$$
-   In single-node DAGs ($\text{in} = 0, \text{out} = 0$), this enforces exact equivalence: $A_{\text{user}} \equiv N_{\text{in}}$.
+4. **Hard model filtering.** A model must be active, have an effective rating of at least 1 and fit the estimated input in its context window. Turning off browser inference excludes browser models. The hard filter reads no live connection counter.
+5. **Template inputs.** For an active single-role template, the set of media types still needed as originals (image or audio) must match the role's physical inputs. A prompt, a text asset or a media result reused as text can satisfy a text requirement. Adding a caption to an image still allows a role that requires only an image.
+
+   - For a multi-role template, each role must obtain all its input types from the user or earlier roles. Every user media type must be consumed by at least one role. With text alone, some role must consume text.
+   - When selecting a new plan, a role declaring `original_media` needs exactly one original of that type. If a previous role already claimed the only original and no earlier role produced that media type, a later role must declare `original_media` to read it again. Frozen plans keep their saved assignments.
 
 #### 4.2 Stage 2: JEV Scoring and Role Competence
 
@@ -185,7 +181,7 @@ The routing pipeline implements a three-stage arbitration algorithm:
 Eligible models undergo quantitative ranking:
 1. **Vector Semantic Matching**: Generates user prompt embeddings via `@cf/baai/bge-m3` and calculates cosine similarity against model scenario anchors:
    $$\text{sim} = \max_{a \in \text{Anchors}} \cos(\vec{v}_{\text{prompt}}, \vec{v}_a)$$
-2. **Ultimate Scoring Formula**:
+2. **Theoretical scoring formula.** The runtime sums the generalist prior, semantic match, rating, context fit, tier preference and session hash jitter. Its `concurrency_penalty` is zero.
    $$S = \mu_0 + \alpha \cdot \max(0, \text{sim} - \tau) + \beta \cdot \frac{R_m}{5.0} - \gamma \cdot \left(\frac{C_{\text{active}}}{C_{\text{max}}}\right)^2$$
    - $\mu_0 = 0.25$ (Generalist prior score; 0.0 for specialists)
    - $\alpha = 0.50$ (Specialist activation boost weight)
@@ -537,7 +533,7 @@ interface AssetDescriptor {
 │ 第三步：锚点向量匹配与流量整形                         │
 │ - @cf/baai/bge-m3 提取多语言密集语义向量               │
 │ - 与模型高频场景锚点计算余弦相似度                     │
-│ - 终极量化打分公式计算（含二次方并发惩罚）             │
+│ - 模型评分（含上下文余量与节点偏好）                   │
 │ - 实例化主执行模型 (Top 1) 与备选模型池 (Top 2 & 3)    │
 └────────────────────────────────────────────────────────┘
 ```
@@ -547,15 +543,11 @@ interface AssetDescriptor {
 1. **影子字符串预处理**：剥离零宽字符与不可见格式控制符，执行 Unicode NFKC 标准化，压平空白与标点符号，统一转小写。
 2. **启发式嗅探打标**：对恶意代码、未授权渗透、网络拒绝服务工具及凭据窃取等风险特征进行模式扫描。常规良性请求 0ms 直接放行；高危红线（如违禁暴力）直接熔断阻断。
 3. **JEV Safety 旁路拦截**：仅对命中可疑特征的输入，调用 `@cf/cloudflare/clef-flash` 执行 `is_malicious: noul` 二元分类，区分实际恶意利用与良性安全防护配置。
-4. **模型硬筛选**：从元数据库剔除不符合以下条件的模型：
-   - 综合评分 $R_m < 1.0$；
-   - 实时并发数 $> 300$ 或当前并发达到自身上限（满载）；
-   - 上下文窗口容量小于当前预估所需 Token；
-   - 模型状态非激活（`status !== 'active'`）；
-   - 满足客户端本地推理偏好（若用户开启“不使用本地模型推理”，屏蔽 `inference_target === 'browser'`）。
-5. **温饱规则（模板收敛）**：
-   $$\{ \text{头节点输入模态} \} \subseteq A_{\text{用户资产}} \subseteq \{ \text{头节点输入模态} \} \cup \{ \text{尾节点输入模态} \}$$
-   对于单节点 DAG（$\text{in} = 0, \text{out} = 0$），强制等价收敛：$A_{\text{用户资产}} \equiv N_{\text{输入模态}}$。
+4. **模型硬筛选。** 模型须已启用、有效评分至少为 1，且上下文窗口能容纳预估输入。用户关闭浏览器推理时，排除浏览器模型。硬筛选不读取实时连接数。
+5. **模板输入。** 对已启用的单岗位模板，本次仍需读取的原图、原音频的种类集合，须与岗位要求的物理媒体种类相等。岗位要求文本时，用户指令、文本资产或本轮以文本方式复用的媒体结果均可提供文本。给图片附加文字指令仍可选中只要求图片的岗位。
+
+   - 多岗位模板按执行顺序检查。每个岗位需要的输入种类须来自用户或前序岗位的输出。用户提供的每种物理媒体都要有岗位消费。纯文本输入也要有岗位消费文本。
+   - 选择新计划时，声明 `original_media` 的岗位需要恰好一份该类型的原图或原音频。若前序岗位已经认领了唯一原件，又没有前序岗位产出同类媒体，后续岗位必须声明 `original_media` 才能重读。冻结计划沿用已保存的分配。
 
 #### 4.2 第二步：JEV 评分与岗位胜任力
 
@@ -572,7 +564,7 @@ interface AssetDescriptor {
 在精选模型池内执行最终量化选拔：
 1. **语义向量匹配**：调用 `@cf/baai/bge-m3` 提取提示词向量，与模型预设的高频场景锚点做批量余弦相似度计算：
    $$\text{sim} = \max_{a \in \text{Anchors}} \cos(\vec{v}_{\text{prompt}}, \vec{v}_a)$$
-2. **终极量化打分公式**：
+2. **理论评分公式。** 运行时累加通才先验、语义匹配、评分、上下文余量、节点偏好和会话哈希扰动，`concurrency_penalty` 为 0。
    $$S = \mu_0 + \alpha \cdot \max(0, \text{sim} - \tau) + \beta \cdot \frac{R_m}{5.0} - \gamma \cdot \left(\frac{C_{\text{active}}}{C_{\text{max}}}\right)^2$$
    - $\mu_0 = 0.25$（通才先验分；专才模型为 0.0）
    - $\alpha = 0.50$（专才权重系数）

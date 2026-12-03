@@ -3,16 +3,18 @@
 
 let generatorPromise = null;
 let currentLoadedEndpoint = null;
+let currentLoadedRevision = null;
 let currentTask = null;
 let currentLoadedDevice = null;
 
-async function getGenerator(modelEndpoint, onProgress, forceDevice = null, task = 'text-generation') {
-  if (generatorPromise && currentTask === task && currentLoadedEndpoint === modelEndpoint && (!forceDevice || currentLoadedDevice === forceDevice)) {
+async function getGenerator(modelEndpoint, revision, onProgress, forceDevice = null, task = 'text-generation') {
+  if (generatorPromise && currentTask === task && currentLoadedEndpoint === modelEndpoint && currentLoadedRevision === revision && (!forceDevice || currentLoadedDevice === forceDevice)) {
     return await generatorPromise;
   }
 
   currentTask = task;
   currentLoadedEndpoint = modelEndpoint;
+  currentLoadedRevision = revision;
   generatorPromise = (async () => {
     // Load same-origin vendored polyfill & Transformers.js v3.8.1 runtime (M-07a)
     if (typeof globalThis.Float16Array === 'undefined') {
@@ -23,7 +25,24 @@ async function getGenerator(modelEndpoint, onProgress, forceDevice = null, task 
 
     // Configure Transformers.js environment
     env.allowLocalModels = false;
-    env.useBrowserCache = true; // Use Cache API / OPFS for local weight persistence
+    env.useBrowserCache = !revision;
+    env.useCustomCache = false;
+    env.customCache = null;
+    if (revision && typeof caches !== 'undefined') {
+      try {
+        const cache = await caches.open('transformers-cache');
+        const prefix = `${env.remoteHost}${modelEndpoint}/resolve/${revision}/`;
+        // Ignore the revisionless local-path key checked first by Transformers.js.
+        env.customCache = {
+          match: key => key.startsWith(prefix) ? cache.match(key) : undefined,
+          put: (key, response) => key.startsWith(prefix) ? cache.put(key, response) : undefined
+        };
+        env.useCustomCache = true;
+      } catch (error) {
+        console.warn('[LocalRunner] Model cache unavailable:', error);
+      }
+    }
+    const modelOptions = revision ? { revision } : {};
     if (env.backends?.onnx?.wasm) {
       env.backends.onnx.wasm.wasmPaths = '/vendor/transformers/';
     }
@@ -41,6 +60,7 @@ async function getGenerator(modelEndpoint, onProgress, forceDevice = null, task 
       } catch (threadErr) {}
 
       gen = await pipeline(task, modelEndpoint, {
+        ...modelOptions,
         ...(task === 'text-generation' ? {dtype: 'q4'} : {}),
         device: 'wasm',
         progress_callback: onProgress
@@ -71,6 +91,7 @@ async function getGenerator(modelEndpoint, onProgress, forceDevice = null, task 
       try {
         console.log('[LocalRunner] Allocating WebGPU pipeline with q4 precision...');
         gen = await pipeline(task, modelEndpoint, {
+          ...modelOptions,
           ...(task === 'text-generation' ? {dtype: 'q4'} : {}),
           device: 'webgpu',
           progress_callback: onProgress
@@ -93,6 +114,7 @@ async function getGenerator(modelEndpoint, onProgress, forceDevice = null, task 
       } catch (threadErr) {}
 
       gen = await pipeline(task, modelEndpoint, {
+        ...modelOptions,
         ...(task === 'text-generation' ? {dtype: 'q4'} : {}),
         device: 'wasm',
         progress_callback: onProgress
@@ -110,6 +132,7 @@ async function getGenerator(modelEndpoint, onProgress, forceDevice = null, task 
     if (generatorPromise === pending) {
       generatorPromise = null;
       currentLoadedEndpoint = null;
+      currentLoadedRevision = null;
       currentLoadedDevice = null;
     }
     throw err;
@@ -142,15 +165,16 @@ self.onmessage = async (e) => {
   const { type, payload } = e.data || {};
 
   if (type === 'GENERATE') {
-    const { role_id, model_id, endpoint, system_prompt, user_prompt } = payload;
+    const { role_id, model_id, endpoint, browser_revision: revision = null, system_prompt, user_prompt } = payload;
     const forceDevice = payload.forceDevice === 'wasm' ? 'wasm' : null;
     const startTime = performance.now();
     let targetEndpoint = endpoint || 'onnx-community/SmolLM2-135M-Instruct-ONNX-GQA';
-    if (targetEndpoint === 'onnx-community/SmolLM2-135M-Instruct' || targetEndpoint.endsWith('SmolLM2-135M-Instruct')) {
+    if (!revision && (targetEndpoint === 'onnx-community/SmolLM2-135M-Instruct' || targetEndpoint.endsWith('SmolLM2-135M-Instruct'))) {
       targetEndpoint = 'onnx-community/SmolLM2-135M-Instruct-ONNX-GQA';
     }
 
     try {
+      if (revision && !/^[a-f0-9]{40}$/.test(revision)) throw new Error('无效的浏览器模型提交版本');
       const files = new Map();
       let loadedBytes = 0;
       let readyFiles = 0;
@@ -180,7 +204,7 @@ self.onmessage = async (e) => {
       if (!media && payload.inputs?.some(m => m === 'image' || m === 'audio')) throw new Error('本地感知节点缺少媒体');
       if (outputModality === 'image' && !media) {
         self.postMessage({ type: 'IMAGE_GENERATION_PROGRESS', role_id, model_id, completed: 0, total: 0 });
-        const { generateTextImage } = await import('./local-image-generation.js?v=20261202-release1');
+        const { generateTextImage } = await import('./local-image-generation.js?v=20261203-browser3');
         if (forceDevice) throw new Error('浏览器端文生图需要 WebGPU');
         const previous = generatorPromise;
         generatorPromise = null;
@@ -210,7 +234,7 @@ self.onmessage = async (e) => {
             const {RawImage} = await import('/vendor/transformers/transformers.min.js');
             image = new RawImage(pixels.data, input.width, input.height, 4).rgb();
           }
-          const runner = await getGenerator(targetEndpoint, onProgress, forceDevice, task);
+          const runner = await getGenerator(targetEndpoint, revision, onProgress, forceDevice, task);
            onModelReady();
           let result;
           try { result = await runner.gen(image || input); }
@@ -238,7 +262,7 @@ self.onmessage = async (e) => {
           return;
         } finally { if (media?.modality === 'image') input.close(); }
       }
-      const { gen, TextStreamer, usedDevice } = await getGenerator(targetEndpoint, onProgress, forceDevice);
+      const { gen, TextStreamer, usedDevice } = await getGenerator(targetEndpoint, revision, onProgress, forceDevice);
       onModelReady();
 
       // Download complete, flash compiling pipeline

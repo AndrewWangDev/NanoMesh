@@ -3,7 +3,7 @@ import {
   t, setLocale, getLocale, 
   getCompactRoleName, getCompactModelName, 
   getCompactIntentName, getCompactArbitrationText
-} from './i18n.js?v=20261202-release1';
+} from './i18n.js?v=20261203-browser3';
 
 function localToast(message, type = 'error') {
   const container = document.getElementById('toast-container');
@@ -1111,112 +1111,107 @@ document.addEventListener('DOMContentLoaded', async () => {
   }
 
   // Mozilla PDF.js Shift-Left Loader & Parser (Client-side 0-server-cost extraction, same-origin self-hosted)
-  const PDF_LIB_URL = '/vendor/pdfjs/pdf.min.js';
-  const PDF_WORKER_URL = '/vendor/pdfjs/pdf.worker.min.js';
+  const PDF_VENDOR_ROOT = '/vendor/pdfjs/6.5.438/';
   let pdfjsLibPromise = null;
 
   async function getPdfJsLib() {
-    if (window.pdfjsLib) {
-      if (window.pdfjsLib.GlobalWorkerOptions) {
-        window.pdfjsLib.GlobalWorkerOptions.workerSrc = PDF_WORKER_URL;
-      }
-      return window.pdfjsLib;
-    }
-    if (pdfjsLibPromise) return pdfjsLibPromise;
-
-    pdfjsLibPromise = new Promise((resolve, reject) => {
-      const script = document.createElement('script');
-      script.src = PDF_LIB_URL;
-      script.onload = () => {
-        if (window.pdfjsLib) {
-          if (window.pdfjsLib.GlobalWorkerOptions) {
-            window.pdfjsLib.GlobalWorkerOptions.workerSrc = PDF_WORKER_URL;
-          }
-          resolve(window.pdfjsLib);
-        } else {
-          pdfjsLibPromise = null;
-          script.remove();
-          reject(new Error('PDF.js failed to initialize'));
-        }
-      };
-      script.onerror = () => {
-        pdfjsLibPromise = null;
-        script.remove();
-        reject(new Error('Failed to load PDF.js from local vendor bundle'));
-      };
-      document.head.appendChild(script);
+    pdfjsLibPromise ??= import('/vendor/pdfjs/6.5.438/pdf.min.mjs').then(pdfjs => {
+      pdfjs.GlobalWorkerOptions.workerSrc = PDF_VENDOR_ROOT + 'pdf.worker.min.mjs';
+      return pdfjs;
+    }).catch(error => {
+      pdfjsLibPromise = null;
+      throw error;
     });
-
     return pdfjsLibPromise;
   }
 
   async function parsePdfShiftLeft(file) {
     const pdfjs = await getPdfJsLib();
     const arrayBuffer = await file.arrayBuffer();
-    const loadingTask = pdfjs.getDocument({ data: arrayBuffer, isEvalSupported: false });
-    const pdf = await loadingTask.promise;
-    const numPages = pdf.numPages;
+    const resourceUrl = directory => new URL(PDF_VENDOR_ROOT + directory, window.location.origin).href;
+    const loadingTask = pdfjs.getDocument({
+      data: arrayBuffer,
+      cMapUrl: resourceUrl('cmaps/'),
+      standardFontDataUrl: resourceUrl('standard_fonts/'),
+      wasmUrl: resourceUrl('wasm/'),
+      iccUrl: resourceUrl('iccs/')
+    });
+    try {
+      const pdf = await loadingTask.promise;
+      const numPages = pdf.numPages;
 
-    const pageTexts = [];
-    const maxPagesToRead = Math.min(numPages, 40);
+      const pageTexts = [];
+      const maxPagesToRead = Math.min(numPages, 40);
 
-    for (let pageNum = 1; pageNum <= maxPagesToRead; pageNum++) {
-      try {
-        const page = await pdf.getPage(pageNum);
-        const textContent = await page.getTextContent();
-        const str = textContent.items.map(it => it.str || '').filter(Boolean).join(' ').trim();
-        if (str) {
-          pageTexts.push(`--- [ 第 ${pageNum} 页 / Page ${pageNum} ] ---\n${str}`);
+      for (let pageNum = 1; pageNum <= maxPagesToRead; pageNum++) {
+        try {
+          const page = await pdf.getPage(pageNum);
+          const textContent = await page.getTextContent();
+          const str = textContent.items.map(it => it.str || '').filter(Boolean).join(' ').trim();
+          if (str) {
+            pageTexts.push(`--- [ 第 ${pageNum} 页 / Page ${pageNum} ] ---\n${str}`);
+          }
+        } catch (pageErr) {
+          console.warn(`Error reading PDF page ${pageNum}:`, pageErr);
         }
-      } catch (pageErr) {
-        console.warn(`Error reading PDF page ${pageNum}:`, pageErr);
       }
-    }
 
-    const fullText = pageTexts.join('\n\n').trim();
+      const fullText = pageTexts.join('\n\n').trim();
 
-    // If extractable text was found (digital text PDF)
-    if (fullText.length >= 40) {
+      // If extractable text was found (digital text PDF)
+      if (fullText.length >= 40) {
+        return {
+          isScanned: false,
+          text: fullText,
+          pageCount: numPages
+        };
+      }
+
+      // Scanned / Image-only PDF: render first 3 pages to JPEG images for Vision VLM OCR
+      const scannedImages = [];
+      const maxScanPages = Math.min(numPages, 3);
+
+      for (let pageNum = 1; pageNum <= maxScanPages; pageNum++) {
+        try {
+          const page = await pdf.getPage(pageNum);
+          const viewport = page.getViewport({ scale: 1.5 });
+          const canvas = document.createElement('canvas');
+          canvas.width = viewport.width;
+          canvas.height = viewport.height;
+          const ctx = canvas.getContext('2d');
+          await page.render({ canvasContext: ctx, viewport }).promise;
+
+          const blob = await new Promise(res => canvas.toBlob(res, 'image/jpeg', 0.85));
+          if (blob) {
+            const imgFile = new File([blob], `${file.name.replace(/\.pdf$/i, '')}_p${pageNum}.jpg`, { type: 'image/jpeg' });
+            scannedImages.push(imgFile);
+          }
+        } catch (renderErr) {
+          console.warn(`Error rendering scanned PDF page ${pageNum}:`, renderErr);
+        }
+      }
+
       return {
-        isScanned: false,
-        text: fullText,
+        isScanned: true,
+        images: scannedImages,
         pageCount: numPages
       };
+    } finally {
+      await loadingTask.destroy().catch(error => console.warn('PDF cleanup failed:', error));
     }
-
-    // Scanned / Image-only PDF: render first 3 pages to JPEG images for Vision VLM OCR
-    const scannedImages = [];
-    const maxScanPages = Math.min(numPages, 3);
-
-    for (let pageNum = 1; pageNum <= maxScanPages; pageNum++) {
-      try {
-        const page = await pdf.getPage(pageNum);
-        const viewport = page.getViewport({ scale: 1.5 });
-        const canvas = document.createElement('canvas');
-        canvas.width = viewport.width;
-        canvas.height = viewport.height;
-        const ctx = canvas.getContext('2d');
-        await page.render({ canvasContext: ctx, viewport }).promise;
-
-        const blob = await new Promise(res => canvas.toBlob(res, 'image/jpeg', 0.85));
-        if (blob) {
-          const imgFile = new File([blob], `${file.name.replace(/\.pdf$/i, '')}_p${pageNum}.jpg`, { type: 'image/jpeg' });
-          scannedImages.push(imgFile);
-        }
-      } catch (renderErr) {
-        console.warn(`Error rendering scanned PDF page ${pageNum}:`, renderErr);
-      }
-    }
-
-    return {
-      isScanned: true,
-      images: scannedImages,
-      pageCount: numPages
-    };
   }
 
   // File Upload Logic with Pre-flight Quota Gatekeeper & Pipelined Uploading
   // File Upload Logic with Pre-flight Quota Gatekeeper & Pipelined Uploading
+  document.querySelectorAll('[data-upload-input]').forEach(button => {
+    button.addEventListener('click', () => document.getElementById(button.dataset.uploadInput)?.click());
+  });
+  document.querySelectorAll('.invite-capsule').forEach(button => {
+    button.addEventListener('click', event => window.showInviteBubble(button, event));
+  });
+  document.querySelectorAll('[data-hide-modal]').forEach(button => {
+    button.onclick = () => window.hideModal();
+  });
   const inputs = ['upload-image', 'upload-audio', 'upload-text'];
   inputs.forEach(id => {
     document.getElementById(id)?.addEventListener('change', (e) => {
@@ -1404,6 +1399,11 @@ document.addEventListener('DOMContentLoaded', async () => {
               } else {
                 console.warn(`S3 direct upload failed with status ${putRes.status}, falling back to worker proxy upload`);
               }
+            } else if (presignRes.status === 400 && (await presignRes.json().catch(() => null))?.error === 'invalid_modality') {
+              fileDesc.uploadStatus = 'error';
+              renderFileChips();
+              localToast(isEn ? 'Unsupported attachment type.' : '不支持此附件类型。', 'error');
+              continue;
             } else {
               console.warn('Presign endpoint failed, falling back to worker proxy upload');
             }
@@ -4939,7 +4939,7 @@ document.addEventListener('DOMContentLoaded', async () => {
           resolvedClarificationTargetBranchId: resolvedClarificationTargetBranchId || undefined,
           frozenResolvedPlan: effectiveSwitchIsReRun ? (window._currentRoundFrozenInput?.frozenResolvedPlan || undefined) : undefined,
           capabilities: {
-            webgpu_handover_v3: true
+            webgpu_handover_v3: true, browser_model_revision: true
           }
         })
       });
@@ -5667,7 +5667,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       }
       window._activeLocalRunnerPromise = new Promise((resolve, reject) => {
         try {
-          const createLocalWorker = () => new Worker('/local-runner.js?v=20261202-release1', { type: 'module' });
+          const createLocalWorker = () => new Worker('/local-runner.js?v=20261203-browser3', { type: 'module' });
           if (!window._localWorker) window._localWorker = createLocalWorker();
           let worker = window._localWorker;
           let generationPayload;
@@ -5803,7 +5803,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                       failed_model_id: data.model_id,
                       error_reason: err.message || 'Worker thread execution error',
                       upstream_context: data.raw_upstream_output || '',
-                      capabilities: { webgpu_handover_v3: true },
+                      capabilities: { webgpu_handover_v3: true, browser_model_revision: true },
                       envelope: window._lastChatEnvelope,
                       orchestration_options: window._lastOrchestrationOptions
                     })
@@ -5981,7 +5981,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                         status: 'success',
                         client_step_output: msg.output || '',
                         output_asset_id: outputAssetId,
-                        capabilities: { webgpu_handover_v3: true },
+                        capabilities: { webgpu_handover_v3: true, browser_model_revision: true },
                         envelope: window._lastChatEnvelope,
                         orchestration_options: window._lastOrchestrationOptions
                       })
@@ -6289,7 +6289,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                         failed_model_id: data.model_id,
                         error_reason: msg.error || 'Local execution failed',
                         upstream_context: data.raw_upstream_output || '',
-                        capabilities: { webgpu_handover_v3: true },
+                        capabilities: { webgpu_handover_v3: true, browser_model_revision: true },
                         envelope: window._lastChatEnvelope,
                         orchestration_options: window._lastOrchestrationOptions
                       })
@@ -6351,7 +6351,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             }
             if (workerCrashed) return;
             generationPayload = {
-              role_id: data.role_id, model_id: data.model_id, endpoint: data.endpoint,
+              role_id: data.role_id, model_id: data.model_id, endpoint: data.endpoint, browser_revision: data.browser_revision,
               system_prompt: data.system_prompt, user_prompt: data.user_prompt, inputs, outputs, attachment
             };
             worker.postMessage({ type: 'GENERATE', payload: generationPayload });

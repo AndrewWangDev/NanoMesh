@@ -916,6 +916,8 @@ export async function runOrchestrationPipeline(
       : null,
     inference_target: r.inference_target || "cloud",
     browser_runtime: r.browser_runtime || undefined,
+    browser_revision:
+      r.inference_target === "browser" ? r.browser_revision || undefined : undefined,
     download_size_bytes: r.download_size_bytes || 0,
     auth_mode: r.auth_mode || "none",
     auth_secret: r.auth_secret || null,

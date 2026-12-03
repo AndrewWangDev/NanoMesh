@@ -1,7 +1,7 @@
 import { Env } from "../types";
 import { getSession } from "../auth/middleware";
 import { getSinglePresignedPutUrl } from "../lib/r2s3";
-import { registerPresignedAssetTicket } from "./session";
+import { normalizeUploadModality, registerPresignedAssetTicket } from "./session";
 import {
   parseMultipartWithLimit,
   safeDecodeURIComponent,
@@ -137,7 +137,7 @@ export async function handleChatPresign(
   const presignCounterKey = quota.counterKey;
 
   // 2. Parse request
-  let body: { file_name?: string; file_size?: number; mime_type?: string; modality?: string };
+  let body: { file_name?: string; file_size?: number; mime_type?: string; modality?: unknown };
   try {
     body = await request.json();
     if (!body || typeof body !== "object") throw new Error("Not an object");
@@ -189,6 +189,8 @@ export async function handleChatPresign(
       }
     );
   }
+  const modality = normalizeUploadModality(body.modality);
+  if (!modality) return Response.json({ error: "invalid_modality" }, { status: 400 });
   const mimeType = normalizeUploadMimeType(body.mime_type || (body as any).fileType);
 
   // 3. Generate presigned URL targeting tmp/ directory
@@ -213,7 +215,7 @@ export async function handleChatPresign(
       assetId,
       userId: session.userId,
       filename: fileName,
-      modality: body.modality || "image",
+      modality,
       mimeType,
       fileSize,
       r2Key,
@@ -224,7 +226,7 @@ export async function handleChatPresign(
         assetId,
         r2Key,
         uploadUrl,
-        modality: body.modality || "image"
+        modality
       }),
       {
         status: 200,
@@ -322,14 +324,8 @@ export async function handleChatUpload(
   const formData = parsedMultipart.formData;
 
   const rawFile = formData.get("file");
-  const rawModality = formData.get("modality");
-  if (rawModality !== null && typeof rawModality !== "string") {
-    return new Response(JSON.stringify({ error: "Invalid modality parameter" }), {
-      status: 400,
-      headers: { "Content-Type": "application/json" }
-    });
-  }
-  const modality = (rawModality as string | null) || "image";
+  const modality = normalizeUploadModality(formData.get("modality"));
+  if (!modality) return Response.json({ error: "invalid_modality" }, { status: 400 });
 
   if (
     !rawFile ||

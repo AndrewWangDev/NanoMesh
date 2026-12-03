@@ -4893,7 +4893,7 @@ async function runUnitTests() {
   vm.runInContext(localRunnerSource, workerScope);
   vm.runInContext(
     `
-    getGenerator = async (_endpoint, report) => {
+    getGenerator = async (_endpoint, _revision, report) => {
       report({name:'model',file:'a',status:'progress',loaded:100,total:900});
       report({name:'model',file:'b',status:'progress',loaded:25,total:800});
       report({name:'model',file:'a',status:'progress',loaded:50,total:500});
@@ -4986,18 +4986,18 @@ async function runUnitTests() {
   );
 
   // P1-1: Cache-busting ?v= version synchronization across HTML & Worker entries
-  const expectedAssetVer = "20261202-release1";
+  const expectedAssetVer = "20261203-browser3";
   const indexHtmlSrc = fs.readFileSync(path.join(process.cwd(), "public/index.html"), "utf8");
   const loginHtmlSrc = fs.readFileSync(path.join(process.cwd(), "public/login.html"), "utf8");
   const registerHtmlSrc = fs.readFileSync(path.join(process.cwd(), "public/register.html"), "utf8");
   const authJsSrc = fs.readFileSync(path.join(process.cwd(), "public/auth.js"), "utf8");
   assert.ok(
     indexHtmlSrc.includes(`/app.js?v=${expectedAssetVer}`) &&
-      indexHtmlSrc.includes(`./i18n.js?v=${expectedAssetVer}`) &&
+      indexHtmlSrc.includes(`/i18n-init.js?v=${expectedAssetVer}`) &&
       loginHtmlSrc.includes(`/auth.js?v=${expectedAssetVer}`) &&
-      loginHtmlSrc.includes(`./i18n.js?v=${expectedAssetVer}`) &&
+      loginHtmlSrc.includes(`/i18n-init.js?v=${expectedAssetVer}`) &&
       registerHtmlSrc.includes(`/auth.js?v=${expectedAssetVer}`) &&
-      registerHtmlSrc.includes(`./i18n.js?v=${expectedAssetVer}`) &&
+      registerHtmlSrc.includes(`/i18n-init.js?v=${expectedAssetVer}`) &&
       authJsSrc.includes(`./i18n.js?v=${expectedAssetVer}`) &&
       freshAppJs.includes(`./i18n.js?v=${expectedAssetVer}`) &&
       freshAppJs.includes(`/local-runner.js?v=${expectedAssetVer}`) &&
@@ -5143,11 +5143,11 @@ async function runUnitTests() {
     "L-08: auth.js must never reflect raw ?error= values in toast"
   );
 
-  for (const legalFile of ["public/privacy.html", "public/terms.html"]) {
-    const html = fs.readFileSync(path.join(process.cwd(), legalFile), "utf8");
+  for (const legalFile of ["public/privacy.js", "public/terms.js"]) {
+    const script = fs.readFileSync(path.join(process.cwd(), legalFile), "utf8");
     assert.ok(
-      html.includes("new URL(document.referrer)") &&
-        html.includes("refUrl.origin === window.location.origin"),
+      script.includes("new URL(document.referrer)") &&
+        script.includes("refUrl.origin === window.location.origin"),
       `#11: ${legalFile} must validate document.referrer via strict URL.origin equality`
     );
   }
@@ -5157,12 +5157,12 @@ async function runUnitTests() {
     "#11: Cross-origin URL containing host in query must fail strict origin equality"
   );
 
-  const adminHtmlSrc = fs.readFileSync(path.join(process.cwd(), "public/admin.html"), "utf8");
+  const adminJsSrc = fs.readFileSync(path.join(process.cwd(), "public/admin.js"), "utf8");
   assert.ok(
-    adminHtmlSrc.includes("escapeHtml((r.in_modalities || []).join(','))") &&
-      adminHtmlSrc.includes("escapeHtml(String(b.batch_id || '').slice(0, 8))") &&
-      adminHtmlSrc.includes("Number(b.code_count || 0)"),
-    "L-07: admin.html must escape modality arrays, batch shortId, and coerce numeric counts"
+    adminJsSrc.includes("escapeHtml((r.in_modalities || []).join(','))") &&
+      adminJsSrc.includes("escapeHtml(String(b.batch_id || '').slice(0, 8))") &&
+      adminJsSrc.includes("Number(b.code_count || 0)"),
+    "L-07: admin.js must escape modality arrays, batch shortId, and coerce numeric counts"
   );
 
   const depScriptSrc = fs.readFileSync(

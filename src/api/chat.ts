@@ -194,6 +194,7 @@ export async function handleChat(
     baseCommitId?: string;
     capabilities?: {
       webgpu_handover_v3?: boolean;
+      browser_model_revision?: boolean;
     };
   };
 
@@ -922,6 +923,19 @@ export async function handleChat(
   let planHash: string | undefined = undefined;
 
   if (!dag.is_security_violation && !dag.is_unreachable && !dag.is_clarification_required) {
+    if (
+      body.capabilities?.browser_model_revision !== true &&
+      dag.nodes.some((node) => node.selected_model?.browser_revision)
+    ) {
+      const message = "请刷新页面后重试。当前页面不支持加载固定版本的浏览器模型。";
+      await releaseLockOnAbort({
+        outcome: "FAILED",
+        failureStatus: 409,
+        failureCode: "browser_model_revision_required",
+        failureMessage: message
+      });
+      return Response.json({ error: "browser_model_revision_required", message }, { status: 409 });
+    }
     try {
       dag.node_cache_version = 2;
       dag.browser_media_version = 1;
@@ -1200,7 +1214,8 @@ export async function handleChat(
       },
       ctx,
       clientCapabilities: {
-        webgpu_handover_v3: body.capabilities?.webgpu_handover_v3 ?? !body.disableBrowserInference
+        webgpu_handover_v3: body.capabilities?.webgpu_handover_v3 ?? !body.disableBrowserInference,
+        browser_model_revision: body.capabilities?.browser_model_revision === true
       }
     });
 
@@ -1687,6 +1702,19 @@ export async function handleChatContinue(
   // 4. Two-Phase Commit (2PC) for Phase 2: credit reservation followed by atomic handshake transition
   let hasReservedCredit = false;
   const remainingNodes = dag.nodes.slice(startStepIndex);
+  const supportsBrowserRevision = (body as any).capabilities?.browser_model_revision === true;
+  if (
+    !supportsBrowserRevision &&
+    remainingNodes.some((node) => node.selected_model?.browser_revision)
+  ) {
+    return Response.json(
+      {
+        error: "browser_model_revision_required",
+        message: "请刷新页面后重试。当前页面不支持加载固定版本的浏览器模型。"
+      },
+      { status: 409 }
+    );
+  }
   let expectedContinueCost = 0;
   const clientSupportsWebGPU =
     (body as any).capabilities?.webgpu_handover_v3 ??
@@ -1820,7 +1848,10 @@ export async function handleChatContinue(
           }
         : undefined,
       ctx,
-      clientCapabilities: { webgpu_handover_v3: true }
+      clientCapabilities: {
+        webgpu_handover_v3: true,
+        browser_model_revision: supportsBrowserRevision
+      }
     });
 
     return new Response(stream, {

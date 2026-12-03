@@ -32,6 +32,10 @@ Open Source License & Third-Party AI Model Attribution Notice
      Copyright (c) Meta Platforms, Inc. All Rights Reserved.
      https://llama.meta.com/llama3/license/
 
+   PDF.js 6.5.438 is distributed for browser-side PDF parsing.
+   Its Apache License 2.0 and bundled resource notices are available in
+   public/vendor/pdfjs/6.5.438/.
+
 3. Cryptographic Implementation & Standard Compliance
    The WebAuthn / Passkey authentication subsystem (ECDSA P-256 over Web Crypto)
    and the CBOR payload decoding engine (RFC 8949) are original implementations

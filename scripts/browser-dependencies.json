@@ -1,17 +1,52 @@
 [
   {
     "package": "pdfjs-dist",
-    "version": "3.11.174",
-    "source": "https://registry.npmjs.org/pdfjs-dist/-/pdfjs-dist-3.11.174.tgz",
-    "path": "public/vendor/pdfjs/pdf.min.js",
-    "sha256": "5b5799e6f8c680663207ac5b42ee14eed2a406fa7af48f50c154f0c0b1566946"
+    "version": "6.5.438",
+    "source": "https://registry.npmjs.org/pdfjs-dist/-/pdfjs-dist-6.5.438.tgz",
+    "path": "public/vendor/pdfjs/6.5.438/pdf.min.mjs",
+    "sha256": "522ad2c83bc8a0010e7f0cc60d0892b77c8d2bf2c9702dc12288311d94270f42"
   },
   {
     "package": "pdfjs-dist",
-    "version": "3.11.174",
-    "source": "https://registry.npmjs.org/pdfjs-dist/-/pdfjs-dist-3.11.174.tgz",
-    "path": "public/vendor/pdfjs/pdf.worker.min.js",
-    "sha256": "feabdf309770ed24bba31a5467836cdc8cf639c705af27d52b585b041bb8527b"
+    "version": "6.5.438",
+    "source": "https://registry.npmjs.org/pdfjs-dist/-/pdfjs-dist-6.5.438.tgz",
+    "path": "public/vendor/pdfjs/6.5.438/pdf.worker.min.mjs",
+    "sha256": "b4c8353ded0d88d2e2009574a29eb4e0c3ff7e942ecdf51ef5f71566a9667f31"
+  },
+  {
+    "package": "pdfjs-dist",
+    "version": "6.5.438",
+    "source": "https://registry.npmjs.org/pdfjs-dist/-/pdfjs-dist-6.5.438.tgz",
+    "path": "public/vendor/pdfjs/6.5.438/LICENSE",
+    "sha256": "0d542e0c8804e39aa7f37eb00da5a762149dc682d7829451287e11b938e94594"
+  },
+  {
+    "package": "pdfjs-dist",
+    "version": "6.5.438",
+    "source": "https://registry.npmjs.org/pdfjs-dist/-/pdfjs-dist-6.5.438.tgz",
+    "directory": "public/vendor/pdfjs/6.5.438/cmaps",
+    "sha256": "ae4bef88bbcb3a95df3346971650dbcde37a9939725d8f9997a50ff2bd148a56"
+  },
+  {
+    "package": "pdfjs-dist",
+    "version": "6.5.438",
+    "source": "https://registry.npmjs.org/pdfjs-dist/-/pdfjs-dist-6.5.438.tgz",
+    "directory": "public/vendor/pdfjs/6.5.438/standard_fonts",
+    "sha256": "f47ad944158218603c36f16611e1d7abd3632720dfa58318194427612058156a"
+  },
+  {
+    "package": "pdfjs-dist",
+    "version": "6.5.438",
+    "source": "https://registry.npmjs.org/pdfjs-dist/-/pdfjs-dist-6.5.438.tgz",
+    "directory": "public/vendor/pdfjs/6.5.438/wasm",
+    "sha256": "e501b8ebcfa7e196a89df1e20239872fafd8ef0d7de39d8c70e9efacb0d19461"
+  },
+  {
+    "package": "pdfjs-dist",
+    "version": "6.5.438",
+    "source": "https://registry.npmjs.org/pdfjs-dist/-/pdfjs-dist-6.5.438.tgz",
+    "directory": "public/vendor/pdfjs/6.5.438/iccs",
+    "sha256": "a73da9c865c2beeb8d7c97c2a8d549bcee0f3651f30bc89074d6748383af6441"
   },
   {
     "url": "https://cdn.jsdelivr.net/npm/marked@12.0.2/marked.min.js",

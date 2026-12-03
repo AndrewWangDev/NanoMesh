@@ -15,6 +15,9 @@ export async function generateTextImage(endpoint, prompt, onDownload, onProgress
   const { AutoProcessor, BaseStreamer, MultiModalityCausalLM, env } =
     await import('/vendor/transformers/transformers.min.js');
   env.allowLocalModels = false;
+  env.useCustomCache = false;
+  env.customCache = null;
+  env.useBrowserCache = true;
   if (env.backends?.onnx?.wasm) {
     env.backends.onnx.wasm.wasmPaths = '/vendor/transformers/';
   }

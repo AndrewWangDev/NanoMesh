@@ -1312,6 +1312,7 @@ function createMockD1(store: TableStore) {
               modelObj.auth_secret = boundArgs[15];
               modelObj.api_format = boundArgs[16];
               modelObj.inference_target = boundArgs[17];
+              modelObj.browser_revision = boundArgs[18];
             } else if (cleanSql.includes("user_rating")) {
               modelObj.context_window = boundArgs[6];
               modelObj.max_concurrency = boundArgs[7];
@@ -1380,6 +1381,7 @@ function createMockD1(store: TableStore) {
                 model.auth_secret = boundArgs[14];
                 model.api_format = boundArgs[15];
                 model.inference_target = boundArgs[16];
+                model.browser_revision = boundArgs[17];
               } else {
                 model.context_window = boundArgs[5];
                 model.max_concurrency = boundArgs[6];
@@ -10041,6 +10043,9 @@ async function runIntegrationTests() {
   try {
     // Exercise each pair through the real chat and continuation handlers.
     const matrixModels = ["browser-matrix", "edge-matrix", "heavy-matrix"];
+    const originalMatrixEndpoint = "onnx-community/fixture";
+    const originalMatrixRevision = "a".repeat(40);
+    const updatedMatrixRevision = "b".repeat(40);
     for (const [idx, id] of matrixModels.entries()) {
       store.models.push({
         model_id: id,
@@ -10048,10 +10053,11 @@ async function runIntegrationTests() {
         status: "active",
         inference_target: ["browser", "edge", "heavy"][idx],
         endpoint: [
-          "onnx-community/fixture",
+          originalMatrixEndpoint,
           "@cf/fixture/matrix",
           "https://api.mock-s25-matrix.com/v1/chat/completions"
         ][idx],
+        browser_revision: idx === 0 ? originalMatrixRevision : undefined,
         api_format: idx === 2 ? "openai_compat" : "workers_ai",
         modalities: '["text"]',
         in_modalities: '["text"]',
@@ -10108,6 +10114,9 @@ async function runIntegrationTests() {
             headers,
             body: JSON.stringify(body)
           });
+        const browserModel = store.models.find((model) => model.model_id === "browser-matrix")!;
+        const expectedEndpoint = browserModel.endpoint;
+        const expectedRevision = browserModel.browser_revision;
         const response = await handleChat(
           call("/api/chat", {
             clientOpId: userId,
@@ -10115,7 +10124,7 @@ async function runIntegrationTests() {
             reRouteMode: "switch_model",
             chosenTemplateId: "tpl-matrix",
             chosenRoleModels: { "matrix-head": head, "matrix-tail": tail },
-            capabilities: { webgpu_handover_v3: true }
+            capabilities: { webgpu_handover_v3: true, browser_model_revision: true }
           }),
           env
         );
@@ -10129,12 +10138,34 @@ async function runIntegrationTests() {
         if (head === "browser-matrix") {
           const [handover] = events(output, "dag_handover");
           assert.equal(handover?.model_id, head, userId);
+          assert.equal(handover.endpoint, expectedEndpoint, userId);
+          assert.equal(handover.browser_revision, expectedRevision, userId);
+          if (tail === "browser-matrix") {
+            // This run's tail must still use the revision saved before this edit.
+            browserModel.endpoint = "onnx-community/fixture-updated";
+            browserModel.browser_revision = updatedMatrixRevision;
+            const oldClient = await handleContinueS25(
+              call("/api/chat/continue", {
+                envelope,
+                status: "success",
+                continuation_token: handover.continuation_token,
+                client_step_output: "Browser head text"
+              }),
+              env
+            );
+            assert.equal(oldClient.status, 409);
+            assert.equal(
+              ((await oldClient.json()) as { error: string }).error,
+              "browser_model_revision_required"
+            );
+          }
           const resumed = await handleContinueS25(
             call("/api/chat/continue", {
               envelope,
               status: "success",
               continuation_token: handover.continuation_token,
-              client_step_output: "Browser head text"
+              client_step_output: "Browser head text",
+              capabilities: { browser_model_revision: true }
             }),
             env
           );
@@ -10149,6 +10180,8 @@ async function runIntegrationTests() {
         if (tail === "browser-matrix") {
           const [browserTail] = events(output, "client_exec_request");
           assert.equal(browserTail?.model_id, tail, userId);
+          assert.equal(browserTail.endpoint, expectedEndpoint, userId);
+          assert.equal(browserTail.browser_revision, expectedRevision, userId);
           const commit = await handleCommitS25(
             call("/api/session/" + envelope.session_id + "/commit", {
               run_id: browserTail.run_id,
@@ -10165,6 +10198,7 @@ async function runIntegrationTests() {
             userId
           );
         assert.equal(events(output, "dag_complete").length, 1, userId);
+        console.log(`  [PASS] Scheduling ${head} -> ${tail}`);
       }
     console.log("  [PASS] ORCH-06 browser/Edge/VPS 3 x 3 scheduling and browser continuation");
     const sess25a = "sess_s25_flux_mid_heavy";
@@ -11467,8 +11501,8 @@ async function runIntegrationTests() {
   assert.ok(
     adminHtmlSrc.includes("in-modality-text") &&
       adminHtmlSrc.includes("out-modality-text") &&
-      adminHtmlSrc.includes("clear_auth_secret") &&
-      adminHtmlSrc.includes("DEPENDENT_TEMPLATES_AFFECTED"),
+      fs.readFileSync("public/admin.js", "utf8").includes("clear_auth_secret") &&
+      fs.readFileSync("public/admin.js", "utf8").includes("DEPENDENT_TEMPLATES_AFFECTED"),
     "ADM-04/05/06: admin.html must expose split in/out modalities, clear_auth_secret, and cascade template confirmation"
   );
 

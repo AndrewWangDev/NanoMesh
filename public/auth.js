@@ -1,5 +1,5 @@
 /* public/auth.js */
-import { t, setLocale, getLocale } from './i18n.js?v=20261202-release1';
+import { t, setLocale, getLocale } from './i18n.js?v=20261203-browser3';
 
 export function checkTermsAgreed() {
   const termsCheckbox = document.getElementById('terms-checkbox');
@@ -398,10 +398,11 @@ document.addEventListener('DOMContentLoaded', () => {
         </h3>
         <p style="color:var(--text-secondary); font-size:0.95rem; line-height:1.5;">${t('error.accountCooldown')}</p>
         <div style="display:flex; justify-content:center; margin-top: 2rem;">
-          <button class="btn btn-primary" onclick="this.closest('.modal-overlay').remove()">${t('common.gotIt') || 'Got it'}</button>
+          <button class="btn btn-primary" data-close-auth-modal>${t('common.gotIt') || 'Got it'}</button>
         </div>
       </div>
     `;
+    overlay.querySelector('[data-close-auth-modal]').addEventListener('click', () => overlay.remove());
     document.body.appendChild(overlay);
   } else if (errorParam) {
     const oauthFallbackMap = {
@@ -676,11 +677,13 @@ document.addEventListener('DOMContentLoaded', () => {
                 <h3 style="margin-bottom:1rem; color:var(--text-primary); font-size:1.1rem;">Info</h3>
                 <div style="margin-bottom:1.5rem; color:var(--text-secondary); font-size:0.9rem;">${t('auth.emailExists')}</div>
                 <div style="display:flex; gap:1rem; justify-content:center;">
-                  <button class="btn btn-primary" onclick="window.location.href='/login.html'">${t('auth.goToLogin')}</button>
-                  <button class="btn btn-outline" onclick="this.closest('.modal-overlay').remove()">Close</button>
+                  <button class="btn btn-primary" data-auth-login>${t('auth.goToLogin')}</button>
+                  <button class="btn btn-outline" data-close-auth-modal>Close</button>
                 </div>
               </div>
             `;
+            overlay.querySelector('[data-auth-login]').addEventListener('click', () => { window.location.href = '/login.html'; });
+            overlay.querySelector('[data-close-auth-modal]').addEventListener('click', () => overlay.remove());
             document.body.appendChild(overlay);
           } else {
             handleAuthError(resData, 'error.registerFailed');

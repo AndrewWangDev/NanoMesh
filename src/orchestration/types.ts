@@ -185,6 +185,7 @@ export interface ModelMetadata {
   anchor_embeddings?: number[][] | null;
   inference_target?: "cloud" | "browser" | "heavy" | "edge";
   browser_runtime?: "webgpu" | "wasm";
+  browser_revision?: string;
   download_size_bytes?: number;
   auth_mode?: "none" | "jwt_ephemeral" | "bearer_static";
   auth_secret?: string | null;

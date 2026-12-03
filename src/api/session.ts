@@ -8,6 +8,7 @@ import {
   CommitNode,
   InstantiatedDAG,
   MediaArtifact,
+  Modality,
   PerceptualCacheEntry,
   SessionAssetLedgerItem,
   SourceRefEntry,
@@ -141,6 +142,16 @@ export async function computePlanHash(
       depends_on: n.depends_on || [],
       selected_model_id: n.selected_model?.model_id || "",
       standby_model_ids: (n.standby_models || []).map((m) => m.model_id),
+      ...(n.selected_model?.browser_revision
+        ? { selected_browser_model: [n.selected_model.endpoint, n.selected_model.browser_revision] }
+        : {}),
+      ...((n.standby_models || []).some((m) => m.browser_revision)
+        ? {
+            standby_browser_models: n.standby_models
+              .filter((m) => m.browser_revision)
+              .map((m) => [m.model_id, m.endpoint, m.browser_revision])
+          }
+        : {}),
       custom_prompt: n.custom_prompt || "",
       focus_hint: n.focus_hint || "",
       compensation_prompt: n.compensation_prompt || "",
@@ -187,6 +198,14 @@ export async function computeTailResultHash(params: {
   );
 }
 
+export function normalizeUploadModality(value: unknown): Modality | null {
+  if (value == null || value === "") return "image";
+  if (value === "pdf") return "text_doc";
+  if (value === "image" || value === "audio" || value === "text_doc" || value === "text")
+    return value;
+  return null;
+}
+
 export async function registerPresignedAssetTicket(
   env: Env,
   params: {
@@ -203,6 +222,8 @@ export async function registerPresignedAssetTicket(
   if (!env?.DB) {
     throw new StorageUnavailableError("数据库不可用，无法登记上传凭据。");
   }
+  const modality = normalizeUploadModality(params.modality);
+  if (!modality) throw new TypeError("invalid_modality");
   await env.DB.prepare(
     `INSERT INTO session_assets
      (asset_id, session_id, user_id, branch_id, commit_id, filename, modality, mime_type, file_size, r2_key, source_digest, origin, introduced_round, status, summary_snippet)
@@ -213,7 +234,7 @@ export async function registerPresignedAssetTicket(
       params.assetId,
       params.userId,
       params.filename || params.assetId,
-      params.modality || "image",
+      modality,
       params.mimeType || "application/octet-stream",
       Math.max(0, Math.floor(params.fileSize || 0)),
       params.r2Key,

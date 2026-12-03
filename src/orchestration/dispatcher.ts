@@ -84,6 +84,7 @@ export interface ExecutionOptions {
   ctx?: ExecutionContext;
   clientCapabilities?: {
     webgpu_handover_v3?: boolean;
+    browser_model_revision?: boolean;
   };
 }
 
@@ -2061,6 +2062,7 @@ export async function executeDAGStream(
                 model_id: browserModel.model_id,
                 model_name: browserModel.display_name,
                 endpoint: browserModel.endpoint,
+                browser_revision: browserModel.browser_revision,
                 input_modalities: node.role.in_modalities,
                 output_modalities: node.role.out_modalities,
                 system_prompt: guardedBrowserSysPrompt,
@@ -2094,6 +2096,7 @@ export async function executeDAGStream(
               model_id: browserModel.model_id,
               model_name: browserModel.display_name,
               endpoint: browserModel.endpoint,
+              browser_revision: browserModel.browser_revision,
               input_modalities: node.role.in_modalities,
               output_modalities: node.role.out_modalities,
               system_prompt: guardedBrowserSysPrompt,
@@ -2349,9 +2352,15 @@ export async function executeDAGStream(
               // If candidate is a client-side WebGPU model, dispatch via client delegation protocol
               if (currentCandidate.inference_target === "browser") {
                 const supportsWebGPU = options.clientCapabilities?.webgpu_handover_v3 !== false;
-                if (!supportsWebGPU) {
+                const revisionUnsupported =
+                  currentCandidate.browser_revision &&
+                  !options.clientCapabilities?.browser_model_revision;
+                if (!supportsWebGPU || revisionUnsupported) {
+                  const reason = revisionUnsupported
+                    ? "请刷新页面以支持固定版本的浏览器模型"
+                    : "客户端未声明支持 WebGPU 端侧推理";
                   candidateErrors.push(
-                    `[${currentCandidate.display_name}]: 客户端未声明支持 WebGPU 端侧推理，跳过该备用模型`
+                    `[${currentCandidate.display_name}]: ${reason}，跳过该备用模型`
                   );
                   continue;
                 }

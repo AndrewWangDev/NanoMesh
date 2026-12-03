@@ -340,12 +340,12 @@ async function verifyAdminRegressions(db: DatabaseSync, env: Env, userId: string
   }
   console.log("  ✓ ADM-09 explicit notification targets: PASSED");
 
-  const html = fs.readFileSync(path.resolve("public/admin.html"), "utf8");
+  const adminScript = fs.readFileSync(path.resolve("public/admin.js"), "utf8");
   const script = (start: string, end: string) => {
-    const from = html.indexOf(start);
-    const to = html.indexOf(end, from);
+    const from = adminScript.indexOf(start);
+    const to = adminScript.indexOf(end, from);
     assert.ok(from >= 0 && to > from);
-    return html.slice(from, to);
+    return adminScript.slice(from, to);
   };
   const listeners = new Map<string, () => Promise<void> | void>();
   const elements = new Map<string, any>();
@@ -369,7 +369,7 @@ async function verifyAdminRegressions(db: DatabaseSync, env: Env, userId: string
   };
   const pages: number[] = [];
   getElement("filter-batch-select").value = giftBatch.batch_id;
-  runInNewContext(script("async function loadGiftCodes()", "    // Filter pills for codes"), {
+  runInNewContext(script("async function loadGiftCodes()", "// Filter pills for codes"), {
     ...context,
     currentCodePage: 1,
     currentCodeFilter: "all",
@@ -589,6 +589,54 @@ async function verifyAdminRegressions(db: DatabaseSync, env: Env, userId: string
     "  ✓ ADM-15 new chat bypasses old endpoint cache and populates a distinct cache: PASSED"
   );
 
+  const browserId = "browser-smollm2-135m";
+  const seeded = db
+    .prepare("SELECT endpoint, browser_revision FROM models WHERE model_id = ?")
+    .get(browserId);
+  assert.match(String(seeded?.browser_revision), /^[a-f0-9]{40}$/);
+  const firstRevision = "a".repeat(40);
+  const secondRevision = "b".repeat(40);
+  assert.equal(
+    (await call(`nodes/${browserId}`, { browser_revision: "main" }, "PATCH")).status,
+    400
+  );
+  assert.equal(
+    (await call(`nodes/${browserId}`, { browser_revision: firstRevision }, "PATCH")).status,
+    200
+  );
+  assert.equal(
+    (await call(`nodes/${browserId}`, { display_name: "Browser revision fixture" }, "PATCH"))
+      .status,
+    200
+  );
+  assert.equal(
+    db.prepare("SELECT browser_revision FROM models WHERE model_id = ?").get(browserId)
+      ?.browser_revision,
+    firstRevision
+  );
+  const original = legacyDag.nodes[0].selected_model;
+  const revisionKey = (revision: string) =>
+    computeDeterministicSignature("role", browserId, "input", "prompt", userId, "session", {
+      ...original,
+      model_id: browserId,
+      inference_target: "browser",
+      endpoint: String(seeded?.endpoint),
+      browser_revision: revision
+    });
+  const key = await revisionKey(firstRevision);
+  assert.equal(await revisionKey(firstRevision), key);
+  assert.notEqual(await revisionKey(secondRevision), key);
+  assert.equal(
+    (await call(`nodes/${browserId}`, { endpoint: "onnx-community/fixture" }, "PATCH")).status,
+    200
+  );
+  assert.equal(
+    db.prepare("SELECT browser_revision FROM models WHERE model_id = ?").get(browserId)
+      ?.browser_revision,
+    null
+  );
+  console.log("  [PASS] NM-F04b browser revision migration, admin update and cache identity");
+
   const browserNode = {
     model_id: "adm16-browser",
     display_name: "验收浏览器节点",
@@ -705,6 +753,162 @@ async function verifyAdminRegressions(db: DatabaseSync, env: Env, userId: string
   assert.equal(getElement("admin-section").style.display, "none");
   assert.equal((await handleAdminListGiftCodes(request("gift-codes"), env)).status, 401);
   console.log("  ✓ ADM-12 failed logout preserves UI; successful retry revokes session: PASSED");
+}
+
+async function verifyUploadModalities(db: DatabaseSync, env: Env) {
+  const userId = "upload_type_user";
+  db.prepare("INSERT INTO users (user_id,email,username) VALUES (?,?,?)").run(
+    userId,
+    "upload@example.test",
+    userId
+  );
+  const token = await signJWT({ userId, tokenVersion: 1 }, env.JWT_SECRET, 3600);
+  const bucket = createSqliteR2();
+  let signingKeyReads = 0;
+  const uploadEnv: Env = {
+    ...env,
+    R2: bucket as unknown as R2Bucket,
+    Cloudflare_Account_ID: "local-test",
+    get R2_ACCESS_KEY_ID() {
+      signingKeyReads++;
+      return "local-test";
+    }
+  };
+  async function upload(mode: "presign" | "file", modality: unknown) {
+    let body: string | FormData;
+    const headers = new Headers({ Cookie: "session=" + token });
+    if (mode === "presign") {
+      headers.set("Content-Type", "application/json");
+      body = JSON.stringify({ file_name: "sample.bin", file_size: 4, modality });
+    } else {
+      body = new FormData();
+      body.append("file", new Blob(["test"]), "sample.bin");
+      if (modality instanceof Blob) body.append("modality", modality, "type.txt");
+      else if (modality != null) body.append("modality", String(modality));
+    }
+    return worker.fetch(
+      new Request(env.FRONTEND_URL + "/api/upload/" + mode, {
+        method: "POST",
+        headers,
+        body
+      }),
+      uploadEnv,
+      {} as ExecutionContext
+    );
+  }
+  for (const mode of ["presign", "file"] as const) {
+    const invalid =
+      mode === "presign" ? ["document", 0, false, {}, []] : ["document", new Blob(["image"])];
+    for (const input of invalid) {
+      const response = await upload(mode, input);
+      assert.equal(response.status, 400);
+      assert.deepEqual(await response.json(), { error: "invalid_modality" });
+    }
+  }
+  const quota = () =>
+    db
+      .prepare(
+        "SELECT COALESCE(SUM(value),0) AS n FROM system_counters WHERE key = 'presign_daily_' || date('now') || '_' || ?"
+      )
+      .get(userId)?.n;
+  assert.equal(quota(), 0);
+  assert.equal(signingKeyReads, 0);
+  assert.equal(bucket.objects.size, 0);
+  assert.equal(
+    db.prepare("SELECT COUNT(*) AS n FROM session_assets WHERE user_id=?").get(userId)?.n,
+    0
+  );
+  let successes = 0;
+  for (const mode of ["presign", "file"] as const) {
+    for (const input of [undefined, null, "", "image", "audio", "text", "text_doc", "pdf"]) {
+      const response = await upload(mode, input);
+      assert.equal(response.status, 200);
+      const result = (await response.json()) as {
+        modality: string;
+        assetId: string;
+        r2Key: string;
+        uploadUrl?: string;
+      };
+      const expected = input === "pdf" ? "text_doc" : input || "image";
+      assert.equal(result.modality, expected);
+      assert.equal(
+        db
+          .prepare("SELECT modality FROM session_assets WHERE user_id=? AND asset_id=?")
+          .get(userId, result.assetId)?.modality,
+        expected
+      );
+      if (mode === "presign")
+        assert.ok(new URL(result.uploadUrl!).searchParams.get("X-Amz-Signature"));
+      else assert.ok(bucket.objects.has(result.r2Key));
+      successes++;
+    }
+  }
+  assert.equal(quota(), successes);
+  console.log(
+    "  [PASS] NM-F02 upload modalities, normalized tickets and zero invalid-upload side effects"
+  );
+}
+
+async function verifyConcurrentProfileRename(db: DatabaseSync, env: Env) {
+  const users = ["rename_first", "rename_second"];
+  const tokens: string[] = [];
+  for (const userId of users) {
+    db.prepare("INSERT INTO users (user_id,email,username) VALUES (?,?,?)").run(
+      userId,
+      userId + "@example.test",
+      userId
+    );
+    tokens.push(await signJWT({ userId, tokenVersion: 1 }, env.JWT_SECRET, 3600));
+  }
+  const rename = (token: string, username: string, DB = env.DB) =>
+    worker.fetch(
+      new Request(env.FRONTEND_URL + "/api/user/profile", {
+        method: "PUT",
+        headers: { Cookie: "session=" + token, "Content-Type": "application/json" },
+        body: JSON.stringify({ username })
+      }),
+      { ...env, DB },
+      {} as ExecutionContext
+    );
+
+  // Hold both UPDATEs after the independent availability checks.
+  const bothReady = Promise.withResolvers<void>();
+  let updates = 0;
+  const raceDb = createRealSqliteD1(db, async (sql) => {
+    if (sql.startsWith("UPDATE users SET username")) {
+      if (++updates === 2) bothReady.resolve();
+      await bothReady.promise;
+    }
+  });
+  const names = ["SameName", "samename"];
+  const timeout = setTimeout(
+    () => bothReady.reject(new Error("Both profile writes must reach UPDATE")),
+    5000
+  );
+  const responses = await Promise.all(
+    tokens.map((token, i) => rename(token, names[i], raceDb))
+  ).finally(() => clearTimeout(timeout));
+  assert.deepEqual(responses.map((r) => r.status).sort(), [200, 400]);
+  const loser = responses.findIndex((r) => r.status === 400);
+  assert.deepEqual(await responses[loser].json(), { error: "error.usernameExists" });
+  assert.equal(
+    db.prepare("SELECT count(*) AS n FROM users WHERE username=? COLLATE NOCASE").get(names[0])?.n,
+    1
+  );
+  assert.equal((await rename(tokens[loser], names[0])).status, 400);
+  assert.equal((await rename(tokens[1 - loser], "SAMENAME")).status, 200);
+  assert.equal((await rename(tokens[loser], "AvailableName")).status, 200);
+  for (const [cause, expected] of [
+    ["UNIQUE constraint failed: users.username", 400],
+    ["UNIQUE constraint failed: users.email", 500],
+    ["database unavailable", 500]
+  ] as const) {
+    const broken = createRealSqliteD1(db, async () => {
+      throw new Error("D1_ERROR", { cause: new Error(cause) });
+    });
+    assert.equal((await rename(tokens[loser], "AnotherName", broken)).status, expected);
+  }
+  console.log("  [PASS] NM-F06 concurrent rename, existing-name response and D1 error isolation");
 }
 
 async function runRealSqliteClosureSuite() {
@@ -1244,6 +1448,7 @@ async function runRealSqliteClosureSuite() {
       body: JSON.stringify({
         clientOpId: "op_freeze_err",
         chosenTemplateId: "tpl-sql-chat",
+        capabilities: { browser_model_revision: true },
         envelope: {
           envelope_id: "e4",
           session_id: idempSess,
@@ -3115,7 +3320,7 @@ async function runRealSqliteClosureSuite() {
         reRouteMode: "switch_model",
         chosenTemplateId: "tpl-text-to-image",
         chosenRoleModels: { role_flux_draw: "browser-janus-pro-1b" },
-        capabilities: { webgpu_handover_v3: true }
+        capabilities: { webgpu_handover_v3: true, browser_model_revision: true }
       })
     }),
     env
@@ -4154,6 +4359,8 @@ async function runRealSqliteClosureSuite() {
   console.log(
     "  ✓ Follow-up SQLite Closure Regressions (#7, #9, #12, #14, #15, #17, L-06, N-03, N-05): PASSED"
   );
+  await verifyUploadModalities(db, env);
+  await verifyConcurrentProfileRename(db, env);
   console.log("\n==================================================");
   console.log("   🎉 REAL SQLITE STATE CLOSURE SUITE PASSED!     ");
   console.log("==================================================");

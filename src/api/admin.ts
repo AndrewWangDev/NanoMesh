@@ -353,6 +353,21 @@ function resolveModalitiesForUpdate(
   return { ok: true, modalities, inModalities, outModalities };
 }
 
+const JANUS_BROWSER_ENDPOINT = "onnx-community/Janus-Pro-1B-ONNX";
+
+function parseBrowserRevision(value: unknown, target: string, endpoint: string): string | null {
+  if (value === undefined || value === null || value === "") return null;
+  if (
+    target !== "browser" ||
+    endpoint === JANUS_BROWSER_ENDPOINT ||
+    typeof value !== "string" ||
+    !/^[a-f0-9]{40}$/i.test(value)
+  ) {
+    throw new Error("仅通用浏览器节点可配置模型版本，必须是完整的 40 位提交 SHA");
+  }
+  return value.toLowerCase();
+}
+
 function validateNodeEndpoint(
   endpoint: string,
   inferenceTarget: string,
@@ -599,6 +614,7 @@ export async function handleAdminListNodes(request: Request, env: Env): Promise<
       status: r.status,
       is_retired: isRetiredEndpoint(r.endpoint),
       inference_target: r.inference_target || "edge",
+      browser_revision: r.browser_revision ?? null,
       auth_mode: r.auth_mode || "none",
       // Mask secret credentials before response serialization
       auth_secret: r.auth_secret ? "••••••••" : "",
@@ -716,15 +732,22 @@ export async function handleAdminCreateNode(request: Request, env: Env): Promise
     ? Math.max(0, Number(body.cost_per_1k_tokens))
     : 0.0;
 
+  let browserRevision: string | null;
+  try {
+    browserRevision = parseBrowserRevision(body.browser_revision, inferenceTarget, endpoint);
+  } catch (err) {
+    return Response.json({ error: (err as Error).message }, { status: 400 });
+  }
+
   await env.DB.prepare(
     `
     INSERT INTO models (
       model_id, display_name, provider, endpoint, modalities, tags,
       in_modalities, out_modalities, cost_per_invocation,
       context_window, max_concurrency, precision, cost_per_1k_tokens,
-      status, auth_mode, auth_secret, api_format, inference_target,
+      status, auth_mode, auth_secret, api_format, inference_target, browser_revision,
       created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))
   `
   )
     .bind(
@@ -745,7 +768,8 @@ export async function handleAdminCreateNode(request: Request, env: Env): Promise
       authMode,
       authSecret,
       apiFormat,
-      inferenceTarget
+      inferenceTarget,
+      browserRevision
     )
     .run();
 
@@ -924,6 +948,19 @@ export async function handleAdminUpdateNode(
     }
   }
 
+  let browserRevision: string | null;
+  try {
+    const revision =
+      body.browser_revision === undefined &&
+      endpoint === existing.endpoint &&
+      inferenceTarget === existing.inference_target
+        ? existing.browser_revision
+        : body.browser_revision;
+    browserRevision = parseBrowserRevision(revision, inferenceTarget, endpoint);
+  } catch (err) {
+    return Response.json({ error: (err as Error).message }, { status: 400 });
+  }
+
   const updateModelStmt = env.DB.prepare(
     `
     UPDATE models SET
@@ -944,6 +981,7 @@ export async function handleAdminUpdateNode(
       auth_secret = ?,
       api_format = ?,
       inference_target = ?,
+      browser_revision = ?,
       updated_at = datetime('now')
     WHERE model_id = ?
   `
@@ -965,6 +1003,7 @@ export async function handleAdminUpdateNode(
     authSecret,
     apiFormat,
     inferenceTarget,
+    browserRevision,
     nodeId
   );
 

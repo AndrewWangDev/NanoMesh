@@ -28,7 +28,6 @@
   <link rel="stylesheet" href="/settings.css?v=1791660000000">
   <script src="https://cdn.jsdelivr.net/npm/marked@12.0.2/marked.min.js" integrity="sha384-/TQbtLCAerC3jgaim+N78RZSDYV7ryeoBCVqTuzRrFec2akfBkHS7ACQ3PQhvMVi" crossorigin="anonymous"></script>
   <script src="https://cdn.jsdelivr.net/npm/dompurify@3.1.6/dist/purify.min.js" integrity="sha384-+VfUPEb0PdtChMwmBcBmykRMDd+v6D/oFmB3rZM/puCMDYcIvF968OimRh4KQY9a" crossorigin="anonymous"></script>
-  <script src="/vendor/pdfjs/pdf.min.js"></script>
   <link rel="icon" href="/favicon.ico" sizes="any">
   <link rel="shortcut icon" href="/favicon.ico">
   <link rel="icon" type="image/png" sizes="96x96" href="/favicon-96x96.png">
@@ -354,17 +353,17 @@
               </button>
               <div id="attach-menu" class="upload-popover" style="display:none;">
                 <input type="file" id="upload-image" accept="image/jpeg,image/png,image/gif,image/webp" style="display:none" multiple>
-                <button class="upload-btn" onclick="document.getElementById('upload-image').click()">
+                <button class="upload-btn" data-upload-input="upload-image">
                   <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect><circle cx="8.5" cy="8.5" r="1.5"></circle><polyline points="21 15 16 10 5 21"></polyline></svg>
                   <span data-i18n="chat.upload.image">Image</span>
                 </button>
                 <input type="file" id="upload-audio" accept="audio/mpeg,audio/wav,audio/ogg,audio/webm,audio/mp4" style="display:none" multiple>
-                <button class="upload-btn" onclick="document.getElementById('upload-audio').click()">
+                <button class="upload-btn" data-upload-input="upload-audio">
                   <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"></path><path d="M19 10v2a7 7 0 0 1-14 0v-2"></path><line x1="12" y1="19" x2="12" y2="23"></line><line x1="8" y1="23" x2="16" y2="23"></line></svg>
                   <span data-i18n="chat.upload.audio">Audio</span>
                 </button>
                 <input type="file" id="upload-text" accept=".pdf,.docx,.pptx,.xlsx,.csv,.txt,.json,.md" style="display:none" multiple>
-                <button class="upload-btn" onclick="document.getElementById('upload-text').click()">
+                <button class="upload-btn" data-upload-input="upload-text">
                   <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline><line x1="16" y1="13" x2="8" y2="13"></line><line x1="16" y1="17" x2="8" y2="17"></line><polyline points="10 9 9 9 8 9"></polyline></svg>
                   <span data-i18n="chat.upload.text">Text</span>
                 </button>
@@ -476,7 +475,7 @@
         <div class="settings-tab-pane active" id="settings-tab-account">
           <h2 class="settings-pane-title" style="display: flex; justify-content: space-between; align-items: center;">
             <span data-i18n="settings.account.title">Account Information</span>
-            <button class="invite-capsule" onclick="window.showInviteBubble(this, event)">
+            <button class="invite-capsule">
               <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 12 20 22 4 22 4 12"></polyline><rect x="2" y="7" width="20" height="5"></rect><line x1="12" y1="22" x2="12" y2="7"></line><path d="M12 7H7.5a2.5 2.5 0 0 1 0-5C11 2 12 7 12 7z"></path><path d="M12 7h4.5a2.5 2.5 0 0 0 0-5C13 2 12 7 12 7z"></path></svg>
               <span data-i18n="settings.inviteNew">✦ Invite Friends · Get 50 ⚡</span>
             </button>
@@ -630,7 +629,7 @@
         <div class="settings-tab-pane" id="settings-tab-billing">
           <h2 class="settings-pane-title" style="display: flex; justify-content: space-between; align-items: center;">
             <span data-i18n="settings.nav.billing">Billing & Quota</span>
-            <button class="invite-capsule" onclick="window.showInviteBubble(this, event)">
+            <button class="invite-capsule">
               <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 12 20 22 4 22 4 12"></polyline><rect x="2" y="7" width="20" height="5"></rect><line x1="12" y1="22" x2="12" y2="7"></line><path d="M12 7H7.5a2.5 2.5 0 0 1 0-5C11 2 12 7 12 7z"></path><path d="M12 7h4.5a2.5 2.5 0 0 0 0-5C13 2 12 7 12 7z"></path></svg>
               <span data-i18n="settings.inviteNew">✦ Invite Friends · Get 50 ⚡</span>
             </button>
@@ -670,7 +669,7 @@
                 </div>
               </div>
               <div class="billing-hero-actions">
-                <button class="btn btn-primary btn-sm" id="billing-topup-btn" data-i18n="settings.billing.topup" onclick="if (window.openRechargeModal) window.openRechargeModal();">Top Up Now</button>
+                <button class="btn btn-primary btn-sm" id="billing-topup-btn" data-i18n="settings.billing.topup">Top Up Now</button>
               </div>
             </div>
 
@@ -707,7 +706,7 @@
         <div class="settings-tab-pane" id="settings-tab-apikeys">
           <h2 class="settings-pane-title" style="display: flex; justify-content: space-between; align-items: center;">
             <span data-i18n="settings.nav.apikeys">API Keys</span>
-            <button class="invite-capsule" onclick="window.showInviteBubble(this, event)">
+            <button class="invite-capsule">
               <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 12 20 22 4 22 4 12"></polyline><rect x="2" y="7" width="20" height="5"></rect><line x1="12" y1="22" x2="12" y2="7"></line><path d="M12 7H7.5a2.5 2.5 0 0 1 0-5C11 2 12 7 12 7z"></path><path d="M12 7h4.5a2.5 2.5 0 0 0 0-5C13 2 12 7 12 7z"></path></svg>
               <span data-i18n="settings.inviteNew">✦ Invite Friends · Get 50 ⚡</span>
             </button>
@@ -752,8 +751,8 @@
       <h3 class="modal-title" id="modal-title">Title</h3>
       <div class="modal-body" id="modal-body">Body text</div>
       <div class="modal-footer" id="modal-footer">
-        <button class="btn btn-outline" onclick="hideModal()" data-i18n="common.cancel" style="border-radius: 8px; padding: 0.5rem 1rem;">Cancel</button>
-        <button class="btn btn-primary" id="modal-primary-btn" onclick="hideModal()" data-i18n="common.gotIt" style="border-radius: 8px; padding: 0.5rem 1rem;">Got it</button>
+        <button class="btn btn-outline" data-hide-modal data-i18n="common.cancel" style="border-radius: 8px; padding: 0.5rem 1rem;">Cancel</button>
+        <button class="btn btn-primary" id="modal-primary-btn" data-hide-modal data-i18n="common.gotIt" style="border-radius: 8px; padding: 0.5rem 1rem;">Got it</button>
       </div>
     </div>
   </div>
@@ -871,10 +870,7 @@
 
   <div id="toast-container" class="toast-container"></div>
 
-  <script type="module">
-    import { init } from './i18n.js?v=20261202-release1';
-    init();
-  </script>
-  <script type="module" src="/app.js?v=20261202-release1"></script>
+  <script type="module" src="/i18n-init.js?v=20261203-browser3"></script>
+  <script type="module" src="/app.js?v=20261203-browser3"></script>
 </body>
 </html>

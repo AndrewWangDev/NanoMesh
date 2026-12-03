@@ -35,7 +35,8 @@ function applySecurityHeaders(res: Response, isAdmin: boolean = false): Response
   res.headers.set("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
   const csp = isAdmin
     ? "default-src 'self'; " +
-      "script-src 'self' 'unsafe-inline'; " +
+      "script-src 'self'; " +
+      "script-src-attr 'none'; " +
       "worker-src 'none'; " +
       "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; " +
       "font-src 'self' https://fonts.gstatic.com; " +
@@ -45,7 +46,8 @@ function applySecurityHeaders(res: Response, isAdmin: boolean = false): Response
       "frame-ancestors 'none'; " +
       "object-src 'none'; base-uri 'self';"
     : "default-src 'self'; " +
-      "script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' https://challenges.cloudflare.com https://cdn.jsdelivr.net; " +
+      "script-src 'self' 'wasm-unsafe-eval' https://challenges.cloudflare.com https://cdn.jsdelivr.net; " +
+      "script-src-attr 'none'; " +
       "worker-src 'self' blob: https://cdn.jsdelivr.net; " +
       "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; " +
       "font-src 'self' https://fonts.gstatic.com; " +

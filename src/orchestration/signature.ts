@@ -43,7 +43,8 @@ export async function computeDeterministicSignature(
         executionModel.out_modalities,
         constraintContext?.systemPrompt || "",
         constraintContext?.targetLanguage || "",
-        constraintContext?.outputStyle || ""
+        constraintContext?.outputStyle || "",
+        ...(executionModel.browser_revision ? [executionModel.browser_revision] : [])
       ])
     : constraintContext
       ? JSON.stringify([

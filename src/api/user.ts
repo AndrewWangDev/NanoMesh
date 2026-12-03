@@ -28,9 +28,21 @@ export async function handleUpdateProfile(req: Request, env: Env) {
     return Response.json({ error: "error.usernameExists" }, { status: 400 });
   }
 
-  await env.DB.prepare("UPDATE users SET username = ? WHERE user_id = ?")
-    .bind(username, session.userId)
-    .run();
+  try {
+    await env.DB.prepare("UPDATE users SET username = ? WHERE user_id = ?")
+      .bind(username, session.userId)
+      .run();
+  } catch (err) {
+    // D1 may wrap the SQLite error as the cause. Match only the single username constraint.
+    const usernameConflict = /\bUNIQUE constraint failed: users\.username\s*(?=:|$)/i;
+    if (
+      [err, err instanceof Error ? err.cause : undefined].some((e) =>
+        usernameConflict.test(String(e))
+      )
+    )
+      return Response.json({ error: "error.usernameExists" }, { status: 400 });
+    throw err;
+  }
 
   return Response.json({ success: true });
 }

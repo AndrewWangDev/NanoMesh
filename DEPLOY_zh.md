@@ -113,6 +113,15 @@ RESEND_FROM_EMAIL = "noreply@yourdomain.com"              # 验证码发信邮�
 FRONTEND_URL = "https://nano.yourdomain.com"              # 你的前端访问完整域名
 ```
 
+### 可选的定时维护
+
+示例默认注释掉 `[triggers]`。按示例新建 Worker，只有部署者另行配置后才会触发定时任务。可选表达式 `0 3 * * *` 表示每天 03:00 UTC。每次触发会执行以下维护：
+
+- 同时绑定 D1 和 R2 时，`scheduled()` 检查 `tmp/` 中超过 24 小时的对象。已提交资产引用的对象，以及有有效会话锁的上传或暂存资产引用的对象会保留。其余过期对象可能被删除，包括上传后一直未绑定到会话的文件。
+- 绑定 D1 时，处理滞留的积分预占，每次重试最多 50 条待结算记录，并清理过期验证码、交接记录及运行计数器。
+
+两类维护共用同一个 Trigger。同时绑定 D1 和 R2 时，启用它可能删除附件。没有定时调用时，即时结算多次失败的记录可能留在 `pending_billing_settlements`。当前版本没有独立的计费补偿 Trigger。核实部署状态时，在对应 Worker 的 **Settings → Trigger Events → View events** 查看最近触发记录，再对照 Worker 日志和最老待结算记录的时间。[Cloudflare 定时任务文档](https://developers.cloudflare.com/workers/configuration/cron-triggers/#view-past-events)
+
 ---
 
 ### Step 4: 执行全量数据库迁移
@@ -247,7 +256,7 @@ NanoMesh 统一抽象了标准化协议接口，支持自建算力与第三方�
 在本地开发调试或提交 PR 之前，可运行本地全量自动化测试：
 
 ```bash
-# 执行全量 19 大单元测试套件 + 18 大 Mock 集成测试场景
+# 运行单元、Worker 集成及内存 SQLite 测试
 npm test
 
 # 运行 TypeScript 严格类型检查（源码与测试套件）
@@ -262,50 +271,13 @@ npm run lint
 npm run dev
 ```
 
-> [!NOTE]
-> **Mock 集成测试边界说明**：
-> 集成测试套件（`tests/integration_test.ts`）运行于基于内存的 Cloudflare Worker 运行沙箱（内置高保真 Mock D1 SQLite 数据库、Mock R2 对象存储与模拟 fetch 传输层）。该测试彻底覆盖了数据库迁移模型完整性、多控制器状态机流转、SSE 事件流推送、令牌桶限流与异常容灾，无需产生真实云端账单或依赖外部物理网络。
+### 各套件验证什么
 
-### 测试用例覆盖范畴
-- **单元测试 (`tests/unit_test.ts` - 19 大测试套件)**：
-  - [Suite 1] 身份认证与 Token 密码学校验（JWT 签名、验签、防篡改、过期拦截）；
-  - [Suite 2] 礼品卡 Crockford Base32 规范化与 SHA-256 哈希校验；
-  - [Suite 3] SSRF 网络防护（回环地址、RFC1918 私网段、云厂商元数据接口拦截）与 4K 滑窗保护；
-  - [Suite 4] 广义温饱定律（$\Omega_i$ 累加供给与无孤儿资产公理）硬过滤与模态闭环；
-  - [Suite 5] 解耦胜任定律矩阵计算与标签降级提示词补偿；
-  - [Suite 6] Serverless-Native 无状态算分体系（上下文贴合度 + 能级偏好 + 会话哈希抖动）；
-  - [Suite 7] 信任边界隔离与衍生管理员专用签名密钥；
-  - [Suite 8] 持久化盐值解耦与高性能二进制数据流转；
-  - [Suite 9] 任意 WebGPU 拓扑、注意力汇聚（Attention-Sink）线形压缩与防越界提示词拼装；
-  - [Suite 10] 规范化时间比对、续接令牌锁步 Phase 2 执行与下游重节点附件穿透；
-  - [Suite 11] 多模态编排、定向认领法则（P0 上游介质优先认领与 P1 用户附件穿透）；
-  - [Suite 12] 认知文档向下继承、SSRF 严格拦截与文档模态统一规范化；
-  - [Suite 13] Passkeys (WebAuthn) RS256/ES256 签名校验、Origin 精准防欺骗与 OAuth 墓碑哈希隔离；
-  - [Suite 14] UTF-16 代理对保护、Session ID 防路径穿越与输入类型边界安全守卫；
-  - [Suite 15] OAuth CSRF 防御、提供商鉴权请求头注入与 CSV 公式注入防护；
-  - [Suite 16] Turnstile 人机验证 IP 透传、资产键防路径遍历与岗位模态校验；
-  - [Suite 17] 多模态角色校验、信封资产清单规范化与会话安全边界；
-  - [Suite 18] 安全 JSON 解析、请求体体积上限守卫与生产环境专用持久化盐强制校验；
-  - [Suite 19] 调度缺陷修复与纵深防御加固（连字符模板重路由修剪、可选元数据判空保护、资产清单数组安全映射、/api/health 配置就绪检测探针及邮箱大小写不敏感索引）。
-- **集成测试 (`tests/integration_test.ts` - 17 大集成场景)**：
-  - [Scenario 1] 用户注册、推荐码奖励、双向积分账本原子事务与输入类型畸形拦截；
-  - [Scenario 2] R2 资产下载隔离（轻节点公开免鉴权 vs 私有临时素材多租户隔离）；
-  - [Scenario 3] 管理员节点注册、SSRF 守卫与敏感凭据脱敏防泄露；
-  - [Scenario 4] 线性流水线拼接器三大语法与模态门禁校验；
-  - [Scenario 5] 端到端 SSE 流式执行、心跳保活与最终扣费原子结算；
-  - [Scenario 6] 客户端提前断流主动取消与预扣积分安全退还；
-  - [Scenario 7] 用户注销物理擦除隐私会话、R2 资产与幂等墓碑插入；
-  - [Scenario 8] 分布式拓扑调度与流式协议校验（密码更新凭证失效、Passkey 安全解绑）；
-  - [Scenario 9] 任意 WebGPU 拓扑调度、D1 CAS 原子防重放与端云透明容灾转移；
-  - [Scenario 10] 多模态 ASR 音频识别、商业绘图生成与 0 字节容灾兜底；
-  - [Scenario 11] 零额度 WebGPU 降级越权拦截与二阶段 2PC 握手状态维护；
-  - [Scenario 12] 动态节点容灾切换、用户余额保护与外部 Fetch 302 重定向拦截；
-  - [Scenario 13] 节点模态持久化、指令字符串守卫与 IP 频控限流；
-  - [Scenario 14] 会话安全治理、数据去重与 Passkey 原子挑战生命周期；
-  - [Scenario 15] CORS 强制头注入、只读端点 HTTP Method 校验与资产路径隔离；
-  - [Scenario 16] 推荐码完整性校验、管理员防 DoS 锁定与登出 CSRF 防御；
-  - [Scenario 17] 请求体边界限制、用户自救找回密码免死锁与存储生命周期清理；
-  - [Scenario 18] 模板重路由多模态修剪、缺失字段流式请求安全承接、/api/health 探针及 users.email 声明式唯一约束。
+- `tests/unit_test.ts` 使用可控输入验证模型筛选、模板温饱规则、岗位选模、评分和缓存签名。
+- `tests/integration_test.ts` 通过 Worker 路由发起请求，模拟 D1、R2、AI 和上游响应，覆盖浏览器、Edge、VPS 作为首尾节点的九种组合，以及浏览器交接、云端续接和 SSE 完成。
+- `tests/sqlite_state_closure_test.ts` 将仓库迁移应用到内存 SQLite，验证真实唯一约束、事务、并发更新、结算重试、会话占用和冻结计划续接。该套件使用模拟 R2 和推理。
+
+发布媒体处理或推理相关改动前，分别记录浏览器和真实节点的检查结果。调度矩阵验证指派和续接；WebGPU 模型加载、PDF 渲染、Workers AI 推理和 VPS 网关各自需要对应环境的实测。
 
 ---
 
