@@ -1,394 +1,143 @@
-# NanoMesh
+<div align="center">
+  <img src="docs/readme/hero.svg" alt="NanoMesh — 一套工作流，三层算力" width="100%" />
+  <p><strong>面向端侧、边缘与云端的多模态 AI 编排引擎。</strong></p>
+  <p>
+    <a href="https://nano.andrewwangdev.com"><strong>在线工作台</strong></a> ·
+    <a href="#产品界面">产品界面</a> ·
+    <a href="#系统架构">系统架构</a> ·
+    <a href="DEPLOY_zh.md">私有部署</a> ·
+    <a href="README.md">English</a>
+  </p>
+  <a href="https://github.com/AndrewWangDev/NanoMesh/actions/workflows/ci.yml"><img alt="CI Quality Gate" src="https://github.com/AndrewWangDev/NanoMesh/actions/workflows/ci.yml/badge.svg?branch=master" /></a>
+  <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-64748b?style=flat-square" /></a>
+  <img alt="Cloudflare Workers" src="https://img.shields.io/badge/edge-Cloudflare_Workers-F38020?style=flat-square&amp;logo=cloudflare&amp;logoColor=white" />
+  <img alt="WebGPU and Wasm" src="https://img.shields.io/badge/runtime-WebGPU_%2F_Wasm-7774d8?style=flat-square" />
+</div>
 
-> 分布式 AI 调度系统与异构微模型基础设施网络。  
-> Distributed AI Orchestration System and Heterogeneous Micro-Model Infrastructure.
+NanoMesh 是一套支持自主部署的 AI 工作台与编排引擎。用户提供自然语言任务及图像、文档或音频，系统选择满足输入约束的工作流，将各个功能岗位映射到合适的模型，并在可视化画布中流式展示执行过程。岗位、模板与模型端点独立注册，使兼容模型可以替换，而无须重新设计整条管线。
 
-[![Platform](https://img.shields.io/badge/Platform-Cloudflare%20Workers-orange.svg)](https://workers.cloudflare.com/)
-[![Runtime](https://img.shields.io/badge/Runtime-WebGPU%20%7C%20Wasm-blue.svg)](https://developer.mozilla.org/en-US/docs/Web/API/WebGPU_API)
-[![TypeScript](https://img.shields.io/badge/Language-TypeScript%205.x-3178C6.svg)](https://www.typescriptlang.org/)
-[![License](https://img.shields.io/badge/License-MIT-green.svg)](./LICENSE)
+系统统一协调**浏览器本地推理、Cloudflare Workers AI 与远程模型 API**，结合持久化的多轮任务状态。目标不是让所有任务都经过同一个模型，而是让适当的算力承担适当的工作。
 
-[English](./README.md) | [简体中文](./README_zh.md) | [部署指南 (DEPLOY_zh.md)](./DEPLOY_zh.md)
+## 产品界面
 
----
+[![NanoMesh 对话与实时执行画布](docs/images/CN_Picture_Chat.png)](https://nano.andrewwangdev.com)
 
-### 1. 项目概述
+*仓库中已有的真实产品截图：对话、工作流、节点执行状态与模型选择。访问在线工作台查看当前部署版本。*
 
-NanoMesh 是一套针对异构微模型与多模态任务调度的自适应分布式编排系统。系统将用户的多模态指令编译为可编辑的有向无环图（DAG），并在多轮交互中自适应维护有记忆的任务演化树。
+<details>
+<summary>查看工作台首页</summary>
 
-系统构建了三层算力拓扑网络：
-- **端侧轻节点**：运行于浏览器内的 WebGPU / WebAssembly 微模型推理；
-- **边缘中节点**：部署于 Cloudflare Workers 的无服务器分布式网关与状态机；
-- **云端重节点**：接入上游大语言模型 API 执行高复杂度生成任务。
+![NanoMesh 工作台首页](docs/images/CN_Picture_MainPage.png)
 
-```
-                                  [ 用户交互指令 ]
-                                         │
-                                  [ 统一协议信封 ]
-                                         │
-           ┌─────────────────────────────┼─────────────────────────────┐
-           ▼                             ▼                             ▼
-     [ 端侧轻节点 ]                [ 边缘中节点 ]                [ 云端重节点 ]
- 浏览器 WebGPU/Wasm 本地推理     Cloudflare Workers 网关调度     上游大模型 API 直答
-   (SmolLM2-135M-ONNX)           (安全审计与状态机流转)         (重度逻辑综合交付)
-```
+</details>
 
-#### 1.1 系统界面与实时 DAG 编排画布
+## 核心能力
 
-<p align="center">
-  <img src="docs/images/CN_Picture_MainPage.png" alt="NanoMesh 交互控制台" width="100%" />
-  <br />
-  <em>图 1.1: NanoMesh 交互控制台与多模态工作区</em>
-</p>
-
-<p align="center">
-  <img src="docs/images/CN_Picture_Chat.png" alt="NanoMesh 实时 DAG 编排画布" width="100%" />
-  <br />
-  <em>图 1.2: 实时 DAG 编排画布与多轮意图溯源状态机</em>
-</p>
-
----
-
-### 2. 架构设计与核心机制
-
-#### 2.1 三层算力拓扑
-
-1. **轻节点（浏览器侧端推理）**：基于 `@huggingface/transformers`，直接调用客户端 GPU（WebGPU）或 CPU（WASM SIMD）运行，不消耗云端算力，保障基础处理时延与隐私隔离。
-2. **中节点（边缘分布式计算）**：基于 Cloudflare Workers 执行安全审计、向量嵌入匹配、模板评分及 DAG 状态机调度。
-3. **重节点（云端模型直答）**：处理需要大参数量支撑的复杂代码生成、多模态综合推理等重任务。
-
-#### 2.2 计算左移处理管线
-
-为降低传输等待时间与网关计算压力，预处理全面左移至客户端执行：
-- **文档就地解析**：浏览器端使用 WebAssembly / `pdf.js` 直接解析 PDF、DOCX、TXT、CSV、Markdown 等文档，提取为 `in_memory_text` 纯文本或表格流。
-- **图像自适应降采样**：客户端通过 HTML5 Canvas API 按比例缩减分辨率（最大 2048px，JPEG 0.85 质量压缩），在人眼无损前提下缩减 80%~90% 上传体积。
-- **文本软限制截断**：文档提取出的文本超过 30,000 字符时，就地自动截断并给予提示。
-- **直连对象存储**：对于需要持久化的多模态介质，通过网关签发 AWS SigV4 预签名临时 PUT URL，文件由浏览器直传 Cloudflare R2 存储桶。
-
----
-
-### 3. 通信协议规范
-
-#### 3.1 统一协议信封 (UnifiedProtocolEnvelope)
-
-客户端在发起调度前，将非结构化输入封装为强类型只读信封：
-
-```typescript
-interface UnifiedProtocolEnvelope {
-  envelope_id: string;             // 全局唯一信封 UUID
-  session_id: string;              // 当前会话 Session ID
-  round_index: number;             // 当前会话轮次序号 (从 1 递增)
-  instruction_payload: string;     // 清洗后的自然语言文本提示词
-  assets_manifest: AssetDescriptor[]; // 关联多模态资产清单
-  constraint_context: {            // 客户端请求的环境约束上下文
-    target_language: string;       // 偏好输出语言 ('zh' | 'en' | 'auto')
-    output_style: string;          // 输出风格 ('concise' | 'detailed' | 'structured')
-  };
-  metadata: {                      // 运行时元数据
-    client_timestamp: number;      // 客户端发起的毫秒时间戳
-    char_count_total: number;      // 提示词字符数
-    estimated_input_tokens: number;// 预估消耗 Token 量
-    has_new_upload: boolean;       // 本轮是否包含新引入资产
-    new_upload_modalities: string[];// 本轮新引入资产的模态列表
-  };
-}
-```
-
-#### 3.2 资产描述符 (AssetDescriptor)
-
-```typescript
-interface AssetDescriptor {
-  asset_id: string;                // 资产唯一指纹 ID
-  modality: 'image' | 'audio' | 'text_doc' | 'tabular' | 'code' | 'pdf';
-  mime_type: string;               // 原始 MIME 类型
-  file_size: number;               // 字节大小
-  r2_key: string | null;           // R2 寻址指针（若需云端存储）
-  in_memory_text: string | null;   // 就地解构提取出的纯文本 / Markdown
-  in_memory_data: string | null;   // Base64 短内联数据（可选）
-  consumed: boolean;               // 状态游标：是否已被 DAG 某个上游节点独占消费
-  source_digest: string;           // 资产完整性哈希指纹
-  is_new: boolean;                 // 是否为本轮对话新上传的资产
-  filename: string;                // 文件名
-}
-```
-
-*说明：若用户提交时未挂载任何附件，网关自动将提示词虚拟为文本资产挂载入资产清单，保证 DAG 模态匹配规则的一致性。*
-
----
-
-### 4. 模型仲裁与路由算法
-
-系统采用三步仲裁法确定执行拓扑：
-
-```
-[ 用户输入请求 ]
-       │
-       ▼
-┌────────────────────────────────────────────────────────┐
-│ 第一步：安全审计与硬筛选                               │
-│ - 影子字符串标准化 (Unicode NFKC 压平)                 │
-│ - 启发式风险模式嗅探                                   │
-│ - JEV Safety 旁路二元决策 (@cf/cloudflare/clef-flash) │
-│ - 基于“温饱规则”的候选模板筛选                        │
-└────────────────────────────────────────────────────────┘
-       │
-       ▼
-┌────────────────────────────────────────────────────────┐
-│ 第二步：JEV 评分与胜任力解析                           │
-│ - Workers AI 候选模板胜任度打分                        │
-│ - Fast-Failed 边界探针判定                             │
-│ - 胜任定律：输入/输出模态与岗位标签交集运算            │
-│ - 岗位标签降级策略与补偿 Prompt 注入                   │
-└────────────────────────────────────────────────────────┘
-       │
-       ▼
-┌────────────────────────────────────────────────────────┐
-│ 第三步：锚点向量匹配与流量整形                         │
-│ - @cf/baai/bge-m3 提取多语言密集语义向量               │
-│ - 与模型高频场景锚点计算余弦相似度                     │
-│ - 模型评分（含上下文余量与节点偏好）                   │
-│ - 实例化主执行模型 (Top 1) 与备选模型池 (Top 2 & 3)    │
-└────────────────────────────────────────────────────────┘
-```
-
-#### 4.1 第一步：安全审计与硬筛选
-
-1. **影子字符串预处理**：剥离零宽字符与不可见格式控制符，执行 Unicode NFKC 标准化，压平空白与标点符号，统一转小写。
-2. **启发式嗅探打标**：对恶意代码、未授权渗透、网络拒绝服务工具及凭据窃取等风险特征进行模式扫描。常规良性请求 0ms 直接放行；高危红线（如违禁暴力）直接熔断阻断。
-3. **JEV Safety 旁路拦截**：仅对命中可疑特征的输入，调用 `@cf/cloudflare/clef-flash` 执行 `is_malicious: noul` 二元分类，区分实际恶意利用与良性安全防护配置。
-4. **模型硬筛选。** 模型须已启用、有效评分至少为 1，且上下文窗口能容纳预估输入。用户关闭浏览器推理时，排除浏览器模型。硬筛选不读取实时连接数。
-5. **模板输入。** 对已启用的单岗位模板，本次仍需读取的原图、原音频的种类集合，须与岗位要求的物理媒体种类相等。岗位要求文本时，用户指令、文本资产或本轮以文本方式复用的媒体结果均可提供文本。给图片附加文字指令仍可选中只要求图片的岗位。
-
-   - 多岗位模板按执行顺序检查。每个岗位需要的输入种类须来自用户或前序岗位的输出。用户提供的每种物理媒体都要有岗位消费。纯文本输入也要有岗位消费文本。
-   - 选择新计划时，声明 `original_media` 的岗位需要恰好一份该类型的原图或原音频。若前序岗位已经认领了唯一原件，又没有前序岗位产出同类媒体，后续岗位必须声明 `original_media` 才能重读。冻结计划沿用已保存的分配。
-
-#### 4.2 第二步：JEV 评分与岗位胜任力
-
-1. **候选模板评估**：调用 `@cf/cloudflare/clef-flash` 对满足温饱定律的候选模板进行打分评估。
-2. **Fast-Failed 机制**：若最高模板匹配得分低于置信阈值（$\tau < 0.35$ 或标准分 $< 25$），直接装配 `role_unreachable` 单节点，以 0 算力消耗返回能力边界建议面板。
-3. **胜任定律交集运算**：从模板提取各个岗位，对候选模型库执行交集筛选：
-   - 岗位输入模态 $\subseteq$ 模型输入模态；
-   - 岗位输出模态 $\subseteq$ 模型输出模态；
-   - 岗位征调标签 $\subseteq$ 模型标签。
-4. **标签平滑降级**：若交集为空，按“岗位-标签”预置表向下检索备选标签重新匹配，并在该节点挂载补偿 Prompt 稳定输出。
-
-#### 4.3 第三步：锚点向量匹配与流量整形
-
-在精选模型池内执行最终量化选拔：
-1. **语义向量匹配**：调用 `@cf/baai/bge-m3` 提取提示词向量，与模型预设的高频场景锚点做批量余弦相似度计算：
-   $$\text{sim} = \max_{a \in \text{Anchors}} \cos(\vec{v}_{\text{prompt}}, \vec{v}_a)$$
-2. **理论评分公式。** 运行时累加通才先验、语义匹配、评分、上下文余量、节点偏好和会话哈希扰动，`concurrency_penalty` 为 0。
-   $$S = \mu_0 + \alpha \cdot \max(0, \text{sim} - \tau) + \beta \cdot \frac{R_m}{5.0} - \gamma \cdot \left(\frac{C_{\text{active}}}{C_{\text{max}}}\right)^2$$
-   - $\mu_0 = 0.25$（通才先验分；专才模型为 0.0）
-   - $\alpha = 0.50$（专才权重系数）
-   - $\tau = 0.65$（专才门控激活阈值）
-   - $\beta = 0.25$（综合评分权重，其中 $R_m \in [1, 5]$）
-   - $\gamma = 0.40$（二次方并发惩罚系数，负载接近满载时抑制分配）
-3. **拓扑实例化**：评分第 1 名作为主执行模型（Primary Model）；第 2、3 名写入备选模型池（Standby Models），供前端随时热切换或网关故障转移。
-
----
-
-### 5. 执行状态机与流式协议
-
-#### 5.1 信封切片规则（不贪吃原则与提示词遮蔽）
-
-- **首节点（$\text{in} = 0, \text{out} > 0$）**：认领模态匹配且 `consumed === false` 的资产，置位 `consumed = true`。严格遮蔽用户主提示词（`is_head_masked = true`），避免下游语义污染。
-- **中间节点（$\text{in} > 0, \text{out} > 0$）**：严格仅接收所有父节点的汇总输出产物（$\sum \text{Out}_{\text{parent}}$），不触碰主信封原始介质。
-- **尾节点（$\text{out} = 0$）**：接收上游汇总产物、剩余未被消费资产、用户原始提示词与环境约束，生成最终交付物。
-- **单节点 DAG（$\text{in} = 0, \text{out} = 0$）**：同时接收原始资产与提示词。
-
-#### 5.2 确定性节点指纹与缓存
-
-各节点依据输入要素计算 SHA-256 哈希签名：
-$$\text{Signature} = \text{SHA256}(\text{Role} + \text{ModelID} + \text{InputSourceDigest} + \text{InjectedPrompt})$$
-在低采样温度（$T \le 0.2$）下，通过 D1 表 `dag_execution_cache` 命中产物直接返回。
-
-#### 5.3 SSE 实时流式事件协议
-
-| 事件名称 | 描述 |
+| 能力 | 带来的价值 |
 | :--- | :--- |
-| `dag_plan` | 广播征调模板元信息与 DAG 拓扑节点结构数组。 |
-| `node_start` | 广播开始执行的节点序号、岗位名称、选中模型及设备目标。 |
-| `client_exec_request` | 当节点调度至浏览器本地时，向前端派发本地推理指令 payload。 |
-| `text_chunk` | 尾节点流式输出文本增量 Token（附带 `cache_hit` 标识）。 |
-| `node_complete` | 单个节点执行完成，回传耗时、Token 统计与产物。 |
-| `dag_complete` | 整个 DAG 编排图执行完毕，推送最终综合交付物。 |
-| `security_blocked` | 触发安全策略拦截时推送。 |
-| `capability_unreachable` | 触发能力边界不可达（Fast-Failed）时推送。 |
-| `dag_error` | 发生不可恢复的执行异常时推送。 |
+| **岗位与模型解耦** | 以输入输出模态和有序能力标签定义岗位，运行时解析可用模型，不在模板中写死端点。 |
+| **异构算力调度** | 在兼容条件下使用 WebGPU/Wasm、Workers AI 或远程推理端点。 |
+| **可视化执行计划** | 查看实际模板、模型、节点进度与结果，可改选模板、切换兼容模型或微调岗位提示词，以冻结的本轮输入重新执行。 |
+| **多模态编排** | 注册感知、分析、综合输出及生图岗位；在浏览器预处理支持的文档。 |
+| **多轮任务树** | 续接上一轮结果、回溯原始媒体、融合新证据或切换任务分支，不盲目透传整个对话。 |
+| **可恢复的交付流程** | 断流按运行 ID 确认正式结果、幂等保存历史、限制图片候选时限并支持待结算恢复。 |
 
----
+## 系统架构
 
-### 6. 多轮交互与动态任务树
+![NanoMesh 单编排引擎与三层异构算力](docs/readme/architecture.svg)
 
-网关不盲目透传整段历史，而是维护一份结构化的“会话事实账本”：
+| 算力层 | 运行时 | 典型用途 |
+| :--- | :--- | :--- |
+| **端侧 Browser** | WebGPU / Wasm、Transformers.js | 兼容的轻量文本或多模态模型，通过浏览器交接协议返回执行结果。 |
+| **边缘 Edge** | Cloudflare Workers AI | 原生模型推理、感知、向量嵌入与路由分类。 |
+| **云端 Cloud / VPS** | OpenAI 兼容协议或 Google AI 适配器 | 远程综合生成及其他已注册的专用任务。 |
 
-```markdown
-【会话事实账本】
-1. 资产原件介质表:
-   - [资产 1]: 模态: image | 文件名: spec.png | 引入轮次: 第 1 轮
-   - [资产 2]: 模态: text_doc | 文件名: api.md | 引入轮次: 第 2 轮
-2. 任务树分支目录:
-   - 【分支 main: 初始系统分析】 状态: 活跃分支
-3. 当前活跃焦点:
-   - 当前正在进行的分支: 【分支 main】
-   - 当前分支最新产物基底: "系统架构定义已完成..."
-[用户最新指令]: {currentPrompt}
-```
+Worker 负责统一编排。D1 保存模板、运行状态、修订、历史、缓存与计费记录；R2 保存上传及生成资产。浏览器推理由交接与续接协议协调，不作为独立公开推理服务暴露。
 
-JEV 依据上下文进行五状态收敛判定：
+### 模型仲裁流程
 
-```
-                            用户在聊天框发送指令
-                                     │
-               ┌─────────────────────┴─────────────────────┐
-               ▼                                           ▼
-      本轮包含新上传附件                           本轮无新上传附件
-               │                                           │
-         JEV 二选一判定                              JEV 四选一判定
-       ┌───────┴───────┐                 ┌────────┬────────┴────────┬────────┐
-       ▼               ▼                 ▼        ▼                 ▼        ▼
- CROSS_FUSION    DETACH_RESET       ANCHOR_TAIL REBIND_ROOT   DETACH_RESET SWITCH_BRANCH
- (新旧融合对比)  (独立全新任务)       (轻量修饰)  (回溯重探)    (新独立任务) (历史分支切换)
-```
+1. **筛选：**校验启用状态、上下文容量和输入模态，选择兼容模板。
+2. **岗位解析：**输入输出模态匹配、有序能力标签及既定降级策略。
+3. **评分：**语义锚点、评分、上下文余量、算力层偏好和确定性会话扰动。
+4. **执行：**冻结主候选及兼容备用模型，流式反馈执行过程，提交权威结果。
 
-- **状态 A (`ANCHOR_TAIL`)**：指令属于当前活跃分支脉络，且所需事实信息完全由当前最新产物基底即可自洽满足。逻辑剥离原始大型媒体资产，以文本基底在活跃分支末端生长单步执行节点。
-- **状态 B (`REBIND_ROOT`)**：指令属于当前活跃分支脉络，但所需信息未在最新产物基底中包含或在下游抽象中已丢失，仅凭文字基底无法充分解答，必须穿透回溯底层原始多模态物理介质本身。全量复位该分支原始物理资产（`consumed = false`）并装配多模态感知工作流。
-- **状态 C (`CROSS_FUSION`)**：联合分析新上传资产与历史既有资产。全量重置资产消费游标（`consumed = false`）并在当前分支创建融合节点。
-- **状态 D (`DETACH_RESET`)**：指令开启完全独立的新任务，与当前活跃分支及所有历史分支无信息依赖。彻底清空历史挂载，构造独立的“零历史净信封”。
-- **状态 E (`SWITCH_BRANCH`)**：指令脱离当前活跃分支领域，转而依赖某一非活跃的历史分支。目标分支集合在图结构上严格排除当前分支自环（目标分支 $B \neq B_{\text{active}}$）；切换焦点指针至目标分支，若目标分支关联多模态物理介质且需要溯源，连带复位该分支原始资产。
+具体使用哪一层由岗位能力和实际配置决定，不要求任意一项任务都依次经过三层算力。
 
----
+[阅读工程设计说明 →](docs/engineering.zh-CN.md)
 
-### 7. 端侧 WebGPU 微模型引擎
+## 快速体验
 
-NanoMesh 内置基于 `@huggingface/transformers` (v3.8.1) 的浏览器端微模型推理引擎：
+打开[在线工作台](https://nano.andrewwangdev.com)登录，使用自制、不含敏感信息的素材。以下是工作流示例，实际计划取决于部署中已启用的岗位、模板和模型。
 
-- **选型端点**：`onnx-community/SmolLM2-135M-Instruct-ONNX-GQA`
-- **模型规格**：约 1.35 亿参数；Q4 量化下载体积约 82MB。
-- **硬件适配**：优先探测 WebGPU 与 `shader-f16` / `q4f16` 精度；若不支持则自动降级为 Wasm SIMD CPU 执行。
-- **环境垫片**：针对部分移动端 Chromium 内核缺少原生 `Float16Array` 的问题，引入 `@petamoriken/float16` 垫片。
-- **运行采样参数**：
-  - `do_sample`: `true`
-  - `temperature`: `0.6`
-  - `top_p`: `0.9`
-  - `repetition_penalty`: `1.25`
-  - `max_new_tokens`: `384`
-- **输出过滤**：实时过滤 `<|im_start|>`、`System:` 等模板泄露标记。
+| 场景 | 示例任务 | 观察重点 |
+| :--- | :--- | :--- |
+| 文档分析 | 上传短 PDF：提取关键事实并列出三条行动项。 | 浏览器解析、实际岗位序列、结果。 |
+| 图像理解 | 上传示意图：描述组成部件及其关系。 | 原始媒体消费与视觉模型。 |
+| 图片生成 | 生成一张简洁的模块化 AI 系统插图。 | 生图岗位、正式图片、刷新回读。 |
+| 输入框追问 | 保留事实，将上一轮结果改成三列表格。 | 新对话轮次继承最新成功摘要。 |
 
----
+在画布中查看实际模型及算力层；刷新会话验证保存的正文与媒体。自部署用户可通过 `/admin` 管理算力节点、岗位胜任力矩阵和有序工作流模板。
 
-### 8. 安全机制、频控与配额
+## 可恢复的执行状态机
 
-#### 8.1 渲染安全与响应头
+![断流、结果查询、恢复与待确认状态](docs/readme/result-recovery.svg)
 
-- **DOMPurify 净化管道**：所有 Markdown 及模型流式输出均在 `safeRenderMarkdown()` 内通过 `DOMPurify 3.1.6` 净化。移除 `<script>`、`<iframe>`、`<object>`、`<form>` 及 `onerror`、`onload`、`onclick` 等内联属性。
-- **安全响应头**：所有 API 响应强制注入 `X-Content-Type-Options: nosniff`。
+- **运行标识：**历史按运行追加，重传幂等；内容冲突保留云端与本地副本。
+- **结果确认：**无成功终止事件的 SSE 不直接视为完成，按运行 ID 查询正式结果；待确认保持恢复入口，不自动重推理。
+- **媒体交付：**生图绕过纯文本结果缓存；验证、暂存、发布受同一候选生命周期约束，迟到结果不会进入正式产物。
+- **结算恢复：**独立结算定时任务或同源管理员操作处理积压，不触发附件清理。
 
-#### 8.2 边缘滑动窗口令牌桶限流
+## 自主部署
 
-基于 Cloudflare Worker Isolate 内存 Map 实现的自适应令牌桶：
-- **桶容量**：3（支持短时快速重试）。
-- **补充速率**：每 5 秒补充 1 个令牌（稳态等效持续约 12 请求/分钟）。
-- **超频响应**：返回 HTTP 429 与 `Retry-After: N` 响应。
-- **交互保护**：前端弹出自定义倒计时模态弹窗（`#rate-limit-modal`），自动保留并回填用户输入文本，倒计时结束后解除锁定。
-
-#### 8.3 附件上传配额
-
-- **文件个数限制**：单次最多上传 5 个文件（`MAX_FILES = 5`）。
-- **总文件大小限制**：多附件总大小上限 20MB（`MAX_TOTAL_SIZE = 20MB`）。
-- **单文件上传硬限制**：单文件云端上传硬限制 25MB（`MAX_CHAT_FILE_SIZE = 25MB`）。
-- **算力余额保护**：用户可用余额 `credits <= 0` 时，禁止附件预签名与任务提交（HTTP 403 / 弹出充值提示）。
-
----
-
-### 9. 财务与运营闭环
-
-- **注册体验包**：新用户注册获得 100 ⚡ 初始算力包。
-- **双向邀请机制**：老用户成功邀请新用户，老用户获赠 50 ⚡，新用户获得初始 100 ⚡ + 邀请奖励 50 ⚡（共 150 ⚡）。
-- **账目审计体系**：D1 表 `credit_ledger` 全量记录任务扣费、注册赠予、卡密充值与网格收益流水。
-- **管理控制台 (`/admin.html`)**：
-  - 在线修改模型状态、并发上限与权重；
-  - 批量生成、查询与作废充值卡密；
-  - 向客户端派发全员或定向系统通知。
-
----
-
-### 10. 快速部署
-
-#### 10.1 环境要求
-
-- [Node.js](https://nodejs.org/) >= 22.12.0 (推荐 Node.js 22 LTS)
-- [Cloudflare Wrangler CLI](https://developers.cloudflare.com/workers/wrangler/)
-- Cloudflare D1 数据库与 R2 存储桶
-
-#### 10.2 环境变量配置
-
-在项目根目录下配置 `.dev.vars`：
-
-```env
-JWT_SECRET=your-secure-jwt-secret
-GITHUB_CLIENT_ID=your-github-oauth-client-id
-GITHUB_CLIENT_SECRET=your-github-oauth-client-secret
-GOOGLE_CLIENT_ID=your-google-oauth-client-id
-GOOGLE_CLIENT_SECRET=your-google-oauth-client-secret
-FRONTEND_URL=https://your-domain.com
-```
-
-配置 `wrangler.toml` 绑定信息：
-
-```toml
-name = "nanomesh"
-main = "src/index.ts"
-compatibility_date = "2024-09-23"
-
-[[d1_databases]]
-binding = "DB"
-database_name = "nanomesh-db"
-database_id = "your-database-id"
-
-[[r2_buckets]]
-binding = "R2"
-bucket_name = "nanomesh-assets"
-
-[ai]
-binding = "AI"
-```
-
-#### 10.3 构建与部署
+**环境：**Node.js 22.12+，Cloudflare Workers、D1、R2、Workers AI，以及部署指南中列出的认证、邮件和存储配置。
 
 ```bash
-# 安装依赖
-npm install
+git clone https://github.com/AndrewWangDev/NanoMesh.git
+cd NanoMesh
+npm ci
+cp wrangler.toml.example wrangler.toml
+```
 
-# 部署至 Cloudflare Workers
+按照[部署指南](DEPLOY_zh.md)创建资源、更新绑定、配置密钥并应用完整的 D1 迁移。在仓库根目录执行：
+
+```bash
+npm run dev
 npm run deploy
 ```
 
----
+示例配置每 15 分钟恢复待结算任务。每日附件清理是独立的维护任务，开启前请核对保留策略；全部 Cron 关闭时，可通过管理员积分结算恢复面板处理积压。
 
+## 工程验证
 
-### 11. 开源协议、模型归属与合规声明
+```bash
+npm test
+npm run typecheck:all
+npm run lint
+npm run format:check
+```
 
-#### 11.1 开源许可证
-NanoMesh 核心代码基于 **MIT 许可证** 开放源代码。完整授权条款请参见 [LICENSE](./LICENSE)。
+| 最近一次已验证的代码基线 | 结果 |
+| :--- | :--- |
+| 单元测试套件 | 27 / 27 |
+| Worker 集成场景 | 28 / 28 |
+| SQLite 真实 D1 迁移 | 39 份成功应用 |
+| 浏览器依赖清单 | 15 项验证通过 |
+| 类型、Lint、格式与依赖安全门禁 | 通过 |
 
-#### 11.2 第三方模型许可与无权重分发声明
-NanoMesh 定位为自适应推理调度引擎与协议网关，**本项目不打包、不分发、不倒卖任何商业或专有模型权重文件（Weights）**。运行时各算力节点与公开开放权重的模型进行动态交互，严格遵循各上游模型开源许可协议，例如：
-- **SmolLM2-135M / 360M**：Apache License 2.0（Hugging Face）
-- **Llama 3.1-8B-Instruct**：Llama 3.1 Community License Agreement（Meta Platforms, Inc.）
+[2026-12-04 · `ea6936c4` 的 CI 记录](https://github.com/AndrewWangDev/NanoMesh/actions/runs/47271788746)。集成测试使用外部算力和存储替身；数量是工程回归证据，不是生产吞吐量或延迟基准。
 
-完整模型知识产权与归属列表请参阅 [NOTICE](./NOTICE) 文档。
+| 源码入口 | 文件 |
+| :--- | :--- |
+| 模型仲裁与岗位能力 | [`src/orchestration/`](src/orchestration/) |
+| 权威状态与运行恢复 | [`src/api/session.ts`](src/api/session.ts) |
+| 按运行保存历史 | [`src/api/history.ts`](src/api/history.ts) |
+| 浏览器执行与画布 | [`public/app.js`](public/app.js) · [`public/local-runner.js`](public/local-runner.js) |
+| 测试 | [`tests/`](tests/) |
 
-#### 11.3 密码学实现与标准遵循
-系统内置的 WebAuthn / Passkey 身份认证（基于 Web Crypto 的 ECDSA P-256 校验）与 CBOR 二进制解码器（RFC 8949）均为依据 W3C WebAuthn Level 3 与 IETF RFC 8949 国际公开标准自主编写实现。
+**能力边界：**当前是有序多阶段工作流和受支持的并行执行模式，而非任意拓扑的通用 DAG 构造器。本地推理也不意味着整套系统离线；模型下载、编排、持久化与远程任务仍可能使用网络。实际可用模型、能力和费用由部署配置决定。
 
-#### 11.4 隐私安全与合规保障
-- **端侧数据隐私（GDPR / CCPA）**：端侧 WebGPU 节点执行完全驻留于客户端本地浏览器内存沙箱，原始输入与张量不经过服务端，天然符合数据最小化（Data Minimization）隐私保护原则。
-- **出口合规**：本项目公开源代码符合美国出口管制条例 EAR99 / EAR 740.13(e)（License Exception TSU 公开可用加密软件豁免）。
+## 开源协议
 
----
+[MIT](LICENSE) · [第三方模型及依赖声明](NOTICE)。模型和供应商服务遵循各自的许可证及服务条款；NanoMesh 提供编排能力，并不授予第三方模型权重或服务的使用许可。
 
-### License
-
-Distributed under the MIT License. See [LICENSE](./LICENSE) for more information.
+Built by [Andrew Wang Dev](https://andrewwangdev.com).

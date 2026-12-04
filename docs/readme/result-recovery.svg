@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="294" viewBox="0 0 1200 294" role="img" aria-labelledby="title desc">
+<title id="title">NanoMesh interrupted-result recovery</title><desc id="desc">An interrupted stream triggers a read-only result lookup. Committed runs restore results and save history by run ID; pending runs retain the lock and retry the check; failed runs restore the prior success.</desc>
+<defs><linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#0C1120"/><stop offset="1" stop-color="#111C30"/></linearGradient><pattern id="grid" width="36" height="36" patternUnits="userSpaceOnUse"><path d="M36 0H0V36" fill="none" stroke="#344762" stroke-width="1" opacity=".22"/></pattern><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10Z" fill="#A7B6CF"/></marker><marker id="accentArrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10Z" fill="#A8A4FF"/></marker></defs>
+<rect x="1" y="1" width="1198" height="292" rx="20" fill="url(#bg)" stroke="#344762" stroke-width="2" opacity="1"/>
+<text x="34" y="39" fill="#A8A4FF" font-family="'SFMono-Regular',Consolas,'Liberation Mono',monospace" font-size="17" font-weight="550" text-anchor="start" letter-spacing=".7">EXECUTION CONTRACT  /  RECOVERY</text>
+<text x="34" y="75" fill="#F3F6FF" font-family="Inter,system-ui,-apple-system,'Segoe UI',Arial,sans-serif" font-size="30" font-weight="700" text-anchor="start">An interrupted stream is not a successful run.</text>
+<rect x="34" y="113" width="220" height="102" rx="13" fill="#111C30" stroke="#344762" stroke-width="1.5" opacity="1"/>
+<rect x="34" y="113" width="4" height="102" rx="2" fill="#A8A4FF" stroke="none" stroke-width="1" opacity="1"/>
+<text x="52" y="144" fill="#A8A4FF" font-family="Inter,system-ui,-apple-system,'Segoe UI',Arial,sans-serif" font-size="23" font-weight="650" text-anchor="start">Stream EOF</text>
+<text x="52" y="173" fill="#A7B6CF" font-family="Inter,system-ui,-apple-system,'Segoe UI',Arial,sans-serif" font-size="19" font-weight="400" text-anchor="start">No terminal event</text>
+<path d="M254 164H290" fill="none" stroke="#A7B6CF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="297" y="113" width="275" height="102" rx="13" fill="#111C30" stroke="#344762" stroke-width="1.5" opacity="1"/>
+<rect x="297" y="113" width="4" height="102" rx="2" fill="#6FE1CB" stroke="none" stroke-width="1" opacity="1"/>
+<text x="315" y="144" fill="#6FE1CB" font-family="Inter,system-ui,-apple-system,'Segoe UI',Arial,sans-serif" font-size="23" font-weight="650" text-anchor="start">Read-only lookup</text>
+<text x="315" y="173" fill="#A7B6CF" font-family="Inter,system-ui,-apple-system,'Segoe UI',Arial,sans-serif" font-size="19" font-weight="400" text-anchor="start">session / run ID</text>
+<path d="M572 164H597V115H630" fill="none" stroke="#A7B6CF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M597 164H630" fill="none" stroke="#A7B6CF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M597 164V213H630" fill="none" stroke="#A7B6CF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="637" y="96" width="529" height="42" rx="8" fill="#17243A" stroke="#344762" stroke-width="1" opacity="1"/>
+<text x="650" y="123" fill="#6FE1CB" font-family="Inter,system-ui,-apple-system,'Segoe UI',Arial,sans-serif" font-size="19" font-weight="650" text-anchor="start">Committed</text>
+<text x="835" y="123" fill="#A7B6CF" font-family="Inter,system-ui,-apple-system,'Segoe UI',Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start">Restore output + save once</text>
+<rect x="637" y="145" width="529" height="42" rx="8" fill="#17243A" stroke="#344762" stroke-width="1" opacity="1"/>
+<text x="650" y="172" fill="#A8A4FF" font-family="Inter,system-ui,-apple-system,'Segoe UI',Arial,sans-serif" font-size="19" font-weight="650" text-anchor="start">Pending</text>
+<text x="835" y="172" fill="#A7B6CF" font-family="Inter,system-ui,-apple-system,'Segoe UI',Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start">Keep lock; check / retry save</text>
+<rect x="637" y="194" width="529" height="42" rx="8" fill="#17243A" stroke="#344762" stroke-width="1" opacity="1"/>
+<text x="650" y="221" fill="#65B8F9" font-family="Inter,system-ui,-apple-system,'Segoe UI',Arial,sans-serif" font-size="19" font-weight="650" text-anchor="start">Failed / not found</text>
+<text x="835" y="221" fill="#A7B6CF" font-family="Inter,system-ui,-apple-system,'Segoe UI',Arial,sans-serif" font-size="17" font-weight="400" text-anchor="start">Restore previous success</text>
+<text x="34" y="263" fill="#A7B6CF" font-family="Inter,system-ui,-apple-system,'Segoe UI',Arial,sans-serif" font-size="19" font-weight="400" text-anchor="start">No automatic re-inference. Run-keyed history and idempotent settlement.</text>
+</svg>

@@ -1,0 +1,65 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="724" viewBox="0 0 1200 724" role="img" aria-labelledby="title desc">
+<title id="title">NanoMesh runtime architecture</title><desc id="desc">A browser sends an envelope to one Worker orchestration engine. It filters templates and models, resolves roles and ranks candidates. The engine dispatches browser, Workers AI or remote model execution and uses D1 and R2 for state and media.</desc>
+<defs><linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#0C1120"/><stop offset="1" stop-color="#111C30"/></linearGradient><pattern id="grid" width="36" height="36" patternUnits="userSpaceOnUse"><path d="M36 0H0V36" fill="none" stroke="#344762" stroke-width="1" opacity=".22"/></pattern><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10Z" fill="#A7B6CF"/></marker><marker id="accentArrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10Z" fill="#A8A4FF"/></marker></defs>
+<rect x="1" y="1" width="1198" height="722" rx="20" fill="url(#bg)" stroke="#344762" stroke-width="2" opacity="1"/>
+<text x="34" y="42" fill="#A8A4FF" font-family="'SFMono-Regular',Consolas,'Liberation Mono',monospace" font-size="17" font-weight="550" text-anchor="start" letter-spacing=".7">SYSTEM DESIGN  /  RUNTIME</text>
+<text x="34" y="79" fill="#F3F6FF" font-family="Inter,system-ui,-apple-system,'Segoe UI',Arial,sans-serif" font-size="32" font-weight="700" text-anchor="start">One orchestrator. Three execution tiers.</text>
+<rect x="34" y="158" width="246" height="228" rx="13" fill="#111C30" stroke="#344762" stroke-width="1.5" opacity="1"/>
+<rect x="34" y="158" width="4" height="228" rx="2" fill="#A8A4FF" stroke="none" stroke-width="1" opacity="1"/>
+<text x="52" y="189" fill="#A8A4FF" font-family="Inter,system-ui,-apple-system,'Segoe UI',Arial,sans-serif" font-size="23" font-weight="650" text-anchor="start">Browser client</text>
+<text x="52" y="218" fill="#A7B6CF" font-family="Inter,system-ui,-apple-system,'Segoe UI',Arial,sans-serif" font-size="19" font-weight="400" text-anchor="start">Prompt + assets</text>
+<text x="52" y="243" fill="#A7B6CF" font-family="Inter,system-ui,-apple-system,'Segoe UI',Arial,sans-serif" font-size="19" font-weight="400" text-anchor="start">Document parsing</text>
+<text x="52" y="268" fill="#A7B6CF" font-family="Inter,system-ui,-apple-system,'Segoe UI',Arial,sans-serif" font-size="19" font-weight="400" text-anchor="start">Execution canvas</text>
+<text x="52" y="293" fill="#A7B6CF" font-family="Inter,system-ui,-apple-system,'Segoe UI',Arial,sans-serif" font-size="19" font-weight="400" text-anchor="start">SSE / continuation</text>
+<text x="52" y="352" fill="#F3F6FF" font-family="Inter,system-ui,-apple-system,'Segoe UI',Arial,sans-serif" font-size="19" font-weight="600" text-anchor="start">Request envelope</text>
+<rect x="320" y="111" width="522" height="440" rx="16" fill="#111C30" stroke="#344762" stroke-width="1.6" opacity="1"/>
+<text x="340" y="144" fill="#6FE1CB" font-family="'SFMono-Regular',Consolas,'Liberation Mono',monospace" font-size="17" font-weight="550" text-anchor="start" letter-spacing=".7">CLOUDFLARE WORKER</text>
+<text x="340" y="180" fill="#F3F6FF" font-family="Inter,system-ui,-apple-system,'Segoe UI',Arial,sans-serif" font-size="29" font-weight="700" text-anchor="start">Orchestration engine</text>
+<rect x="340" y="203" width="482" height="83" rx="10" fill="#17243A" stroke="#344762" stroke-width="1" opacity="1"/>
+<text x="356" y="231" fill="#A8A4FF" font-family="'SFMono-Regular',Consolas,'Liberation Mono',monospace" font-size="17" font-weight="550" text-anchor="start" letter-spacing=".7">01</text>
+<text x="402" y="235" fill="#F3F6FF" font-family="Inter,system-ui,-apple-system,'Segoe UI',Arial,sans-serif" font-size="23" font-weight="650" text-anchor="start">Filter &amp; select template</text>
+<text x="402" y="264" fill="#A7B6CF" font-family="Inter,system-ui,-apple-system,'Segoe UI',Arial,sans-serif" font-size="18" font-weight="400" text-anchor="start">Modalities, active models, context</text>
+<rect x="340" y="306" width="482" height="83" rx="10" fill="#17243A" stroke="#344762" stroke-width="1" opacity="1"/>
+<text x="356" y="334" fill="#A8A4FF" font-family="'SFMono-Regular',Consolas,'Liberation Mono',monospace" font-size="17" font-weight="550" text-anchor="start" letter-spacing=".7">02</text>
+<text x="402" y="338" fill="#F3F6FF" font-family="Inter,system-ui,-apple-system,'Segoe UI',Arial,sans-serif" font-size="23" font-weight="650" text-anchor="start">Resolve role competence</text>
+<text x="402" y="367" fill="#A7B6CF" font-family="Inter,system-ui,-apple-system,'Segoe UI',Arial,sans-serif" font-size="18" font-weight="400" text-anchor="start">Input/output types, tags, fallback</text>
+<rect x="340" y="409" width="482" height="83" rx="10" fill="#17243A" stroke="#344762" stroke-width="1" opacity="1"/>
+<text x="356" y="437" fill="#A8A4FF" font-family="'SFMono-Regular',Consolas,'Liberation Mono',monospace" font-size="17" font-weight="550" text-anchor="start" letter-spacing=".7">03</text>
+<text x="402" y="441" fill="#F3F6FF" font-family="Inter,system-ui,-apple-system,'Segoe UI',Arial,sans-serif" font-size="23" font-weight="650" text-anchor="start">Rank &amp; freeze plan</text>
+<text x="402" y="470" fill="#A7B6CF" font-family="Inter,system-ui,-apple-system,'Segoe UI',Arial,sans-serif" font-size="18" font-weight="400" text-anchor="start">Semantic match, tier, primary + standby</text>
+<path d="M581 288 V303" fill="none" stroke="#A7B6CF" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M581 391 V406" fill="none" stroke="#A7B6CF" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<text x="340" y="530" fill="#6FE1CB" font-family="Inter,system-ui,-apple-system,'Segoe UI',Arial,sans-serif" font-size="18" font-weight="600" text-anchor="start">SSE dispatch / commit / recovery</text>
+<path d="M280 242H315" fill="none" stroke="#A7B6CF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M320 326H285" fill="none" stroke="#A7B6CF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<text x="34" y="419" fill="#A8A4FF" font-family="'SFMono-Regular',Consolas,'Liberation Mono',monospace" font-size="17" font-weight="550" text-anchor="start" letter-spacing=".7">STREAM EVENTS</text>
+<text x="34" y="448" fill="#A7B6CF" font-family="Inter,system-ui,-apple-system,'Segoe UI',Arial,sans-serif" font-size="19" font-weight="400" text-anchor="start">Return to the canvas.</text>
+<rect x="895" y="135" width="271" height="112" rx="13" fill="#111C30" stroke="#344762" stroke-width="1.5" opacity="1"/>
+<rect x="895" y="135" width="4" height="112" rx="2" fill="#A8A4FF" stroke="none" stroke-width="1" opacity="1"/>
+<text x="913" y="166" fill="#A8A4FF" font-family="Inter,system-ui,-apple-system,'Segoe UI',Arial,sans-serif" font-size="23" font-weight="650" text-anchor="start">Browser</text>
+<text x="913" y="195" fill="#A7B6CF" font-family="Inter,system-ui,-apple-system,'Segoe UI',Arial,sans-serif" font-size="19" font-weight="400" text-anchor="start">WebGPU / Wasm</text>
+<text x="913" y="220" fill="#A7B6CF" font-family="Inter,system-ui,-apple-system,'Segoe UI',Arial,sans-serif" font-size="19" font-weight="400" text-anchor="start">Same client, handover</text>
+<path d="M842 191 H890" fill="none" stroke="#A7B6CF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)" marker-start="url(#arrow)"/>
+<rect x="895" y="289" width="271" height="112" rx="13" fill="#111C30" stroke="#344762" stroke-width="1.5" opacity="1"/>
+<rect x="895" y="289" width="4" height="112" rx="2" fill="#6FE1CB" stroke="none" stroke-width="1" opacity="1"/>
+<text x="913" y="320" fill="#6FE1CB" font-family="Inter,system-ui,-apple-system,'Segoe UI',Arial,sans-serif" font-size="23" font-weight="650" text-anchor="start">Edge</text>
+<text x="913" y="349" fill="#A7B6CF" font-family="Inter,system-ui,-apple-system,'Segoe UI',Arial,sans-serif" font-size="19" font-weight="400" text-anchor="start">Workers AI</text>
+<text x="913" y="374" fill="#A7B6CF" font-family="Inter,system-ui,-apple-system,'Segoe UI',Arial,sans-serif" font-size="19" font-weight="400" text-anchor="start">Native inference</text>
+<path d="M842 345 H890" fill="none" stroke="#A7B6CF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)" marker-start="url(#arrow)"/>
+<rect x="895" y="443" width="271" height="112" rx="13" fill="#111C30" stroke="#344762" stroke-width="1.5" opacity="1"/>
+<rect x="895" y="443" width="4" height="112" rx="2" fill="#65B8F9" stroke="none" stroke-width="1" opacity="1"/>
+<text x="913" y="474" fill="#65B8F9" font-family="Inter,system-ui,-apple-system,'Segoe UI',Arial,sans-serif" font-size="23" font-weight="650" text-anchor="start">Cloud / VPS</text>
+<text x="913" y="503" fill="#A7B6CF" font-family="Inter,system-ui,-apple-system,'Segoe UI',Arial,sans-serif" font-size="19" font-weight="400" text-anchor="start">External model APIs</text>
+<text x="913" y="528" fill="#A7B6CF" font-family="Inter,system-ui,-apple-system,'Segoe UI',Arial,sans-serif" font-size="19" font-weight="400" text-anchor="start">Compatible adapters</text>
+<path d="M842 499 H890" fill="none" stroke="#A7B6CF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)" marker-start="url(#arrow)"/>
+<path d="M581 551 V575 H426 V591" fill="none" stroke="#A7B6CF" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M581 575H889V591" fill="none" stroke="#A7B6CF" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="320" y="598" width="302" height="91" rx="13" fill="#111C30" stroke="#344762" stroke-width="1.5" opacity="1"/>
+<rect x="320" y="598" width="4" height="91" rx="2" fill="#6FE1CB" stroke="none" stroke-width="1" opacity="1"/>
+<text x="338" y="629" fill="#6FE1CB" font-family="Inter,system-ui,-apple-system,'Segoe UI',Arial,sans-serif" font-size="23" font-weight="650" text-anchor="start">D1 / SQLite</text>
+<text x="338" y="658" fill="#A7B6CF" font-family="Inter,system-ui,-apple-system,'Segoe UI',Arial,sans-serif" font-size="19" font-weight="400" text-anchor="start">Runs, revisions, ledger, cache</text>
+<rect x="640" y="598" width="526" height="91" rx="13" fill="#111C30" stroke="#344762" stroke-width="1.5" opacity="1"/>
+<rect x="640" y="598" width="4" height="91" rx="2" fill="#65B8F9" stroke="none" stroke-width="1" opacity="1"/>
+<text x="658" y="629" fill="#65B8F9" font-family="Inter,system-ui,-apple-system,'Segoe UI',Arial,sans-serif" font-size="23" font-weight="650" text-anchor="start">R2 object storage</text>
+<text x="658" y="658" fill="#A7B6CF" font-family="Inter,system-ui,-apple-system,'Segoe UI',Arial,sans-serif" font-size="19" font-weight="400" text-anchor="start">Uploaded and generated media; staged → committed</text>
+</svg>
