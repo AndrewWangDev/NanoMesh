@@ -673,6 +673,9 @@ document.addEventListener('DOMContentLoaded', async () => {
   });
 
   // Theme & Lang
+  const chatInput = document.getElementById('chat-input');
+  const initialLocale = getLocale();
+  let refreshWorkflowLocale;
   const savedTheme = localStorage.getItem('nanomesh-theme') || 'dark';
   document.documentElement.setAttribute('data-theme', savedTheme);
   
@@ -701,17 +704,8 @@ document.addEventListener('DOMContentLoaded', async () => {
     if (typeof window.refreshPasskeys === 'function') {
       window.refreshPasskeys();
     }
-    const isEn = (typeof getLocale === 'function' ? getLocale() : 'zh') === 'en';
-    if (typeof updateEstimation === 'function') {
-      updateEstimation();
-    }
-    if (typeof updateRerouteButtonState === 'function') {
-      updateRerouteButtonState();
-    }
-    renderMacroRoute();
-    if (typeof renderDagNodesWithAnchors === 'function' && window.lastDagNodesToRender) {
-      renderDagNodesWithAnchors(window.lastDagNodesToRender, window.lastDagOptions || {});
-    }
+    updateEstimation();
+    refreshWorkflowLocale?.();
   });
 
   // Fetch Me
@@ -7798,7 +7792,6 @@ document.addEventListener('DOMContentLoaded', async () => {
   }
 
   // Auto-resize textarea & Cost Estimation
-  const chatInput = document.getElementById('chat-input');
   function updateEstimation() {
     if (!chatInput) return;
     const textLen = chatInput.value.length;
@@ -7817,6 +7810,16 @@ document.addEventListener('DOMContentLoaded', async () => {
       updateEstimation();
     });
   }
+
+  // The language button is usable while the login check is still pending.
+  refreshWorkflowLocale = () => {
+    updateRerouteButtonState();
+    renderMacroRoute();
+    if (window.lastDagNodesToRender) {
+      renderDagNodesWithAnchors(window.lastDagNodesToRender, window.lastDagOptions || {});
+    }
+  };
+  if (getLocale() !== initialLocale) refreshWorkflowLocale();
 
   // --- Settings Modal Logic ---
   const personalSettingsBtn = document.getElementById('settings-menu-btn');

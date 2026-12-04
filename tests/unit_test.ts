@@ -3746,6 +3746,10 @@ async function runUnitTests() {
 
   const windowListeners = new Map<string, () => void>();
   let testLocale = "zh";
+  const changeTestLocale = (locale: string) => {
+    testLocale = locale;
+    windowListeners.get("nanomesh-locale-changed")!();
+  };
   const baseWindow: any = {
     innerWidth: 1280,
     location: { href: "/", search: "", pathname: "/", replace: () => {} },
@@ -3813,8 +3817,11 @@ async function runUnitTests() {
     requestAnimationFrame: (cb: () => void) => cb(),
     cancelAnimationFrame: () => {},
     escapeHtml: (s: string) => String(s || ""),
-    t: (k: string) =>
-      k === "dag.route_label" ? (testLocale === "en" ? "Route:" : "当前路由:") : k,
+    t: (k: string, args?: { n: number }) => {
+      if (k === "dag.route_label") return testLocale === "en" ? "Route:" : "当前路由:";
+      if (k === "chat.estCost") return `${testLocale === "en" ? "Est" : "预估"}: ~${args?.n} ⚡`;
+      return k;
+    },
     getLocale: () => testLocale,
     setLocale: () => {},
     getCompactRoleName: (_id: string, name: string) => name,
@@ -3839,7 +3846,27 @@ async function runUnitTests() {
   });
   vmSandbox.globalThis = vmSandbox;
   vm.runInContext(appJsMain, vmSandbox);
-  await vmSandbox.window.__bootApp();
+  let resolveAuthCheck!: (response: Response) => void;
+  const pendingAuthCheck = new Promise<Response>((resolve) => {
+    resolveAuthCheck = resolve;
+  });
+  customFetchHandler = () => pendingAuthCheck;
+  const appBoot = vmSandbox.window.__bootApp();
+  customFetchHandler = null;
+  assert.equal(capturedFetches.at(-1)?.url, "/api/auth/me");
+  const startupInput = mockElements.get("chat-input");
+  startupInput.value = "x".repeat(101);
+  changeTestLocale("en");
+  assert.equal(mockElements.get("est-cost").textContent, "Est: ~3 ⚡");
+  changeTestLocale("zh");
+  assert.equal(mockElements.get("est-cost").textContent, "预估: ~3 ⚡");
+  changeTestLocale("en");
+  resolveAuthCheck(Response.json({ user_id: "u_vm", username: "VMUser", credits: 100 }));
+  await appBoot;
+  assert.equal(mockElements.get("macro-reroute-label").textContent, "Reroute");
+  startupInput.value = "";
+  changeTestLocale("zh");
+  assert.equal(mockElements.get("macro-reroute-label").textContent, "重新路由");
   const vmApi = vmSandbox.window._testApi;
 
   // 24.1 hydrateGitStateFromServer updates lastRoundSummary, currentDagBaseSummary, chatRoundIndex & frozenInput
@@ -4424,15 +4451,11 @@ async function runUnitTests() {
   assert.deepEqual(activeRouteIds(), [drawTemplate.template_id]);
   assert.doesNotMatch(routeMenu.innerHTML, /视觉概念与图像生成/);
 
-  const setRouteTestLocale = (locale: string) => {
-    testLocale = locale;
-    windowListeners.get("nanomesh-locale-changed")!();
-  };
-  setRouteTestLocale("en");
+  changeTestLocale("en");
   assert.equal(routeTitle.textContent, "Text-to-Image Pipeline");
   assert.match(routeMenu.innerHTML, /Route 2: Text-to-Image Pipeline/);
   assert.deepEqual(activeRouteIds(), [drawTemplate.template_id]);
-  setRouteTestLocale("zh");
+  changeTestLocale("zh");
 
   vmSandbox.window._stagedCanvasDraft = vmApi.captureCanvasSnapshotDraft("switch_template");
   renderPlan(chatTemplate, [chatTemplate, extraTemplate]);
@@ -4477,7 +4500,7 @@ async function runUnitTests() {
   assert.equal(routeLabel.textContent, "快照:");
   assert.equal(routeTitle.textContent, "全能直答");
   assert.deepEqual(activeRouteIds(), [chatTemplate.template_id]);
-  setRouteTestLocale("en");
+  changeTestLocale("en");
   assert.equal(routeLabel.textContent, "Snapshot:");
   assert.equal(routeTitle.textContent, "Direct Chat");
   assert.deepEqual(activeRouteIds(), [chatTemplate.template_id]);
@@ -4489,7 +4512,7 @@ async function runUnitTests() {
   assert.equal(routeTitle.textContent, "Direct Chat");
   assert.equal(routeMenu.innerHTML, "");
   assert.equal(sandboxDocument.getElementById("macro-capsule-btn").onclick, null);
-  setRouteTestLocale("zh");
+  changeTestLocale("zh");
   console.log("  [PASS] Actual template route label, rollback, snapshots and locale");
 
   vmSandbox.window.historyAccountId = "u_vm";
@@ -5241,6 +5264,7 @@ async function runUnitTests() {
   );
 
   // P1-1: Cache-busting ?v= version synchronization across HTML & Worker entries
+  const appAssetVersion = "20261205-locale";
   const policyAssetVersion = "20261205-copy";
   const browserAssetVersion = "20261203-browser3";
   const indexHtmlSrc = fs.readFileSync(path.join(process.cwd(), "public/index.html"), "utf8");
@@ -5248,7 +5272,7 @@ async function runUnitTests() {
   const registerHtmlSrc = fs.readFileSync(path.join(process.cwd(), "public/register.html"), "utf8");
   const authJsSrc = fs.readFileSync(path.join(process.cwd(), "public/auth.js"), "utf8");
   assert.ok(
-    indexHtmlSrc.includes(`/app.js?v=${policyAssetVersion}`) &&
+    indexHtmlSrc.includes(`/app.js?v=${appAssetVersion}`) &&
       indexHtmlSrc.includes(`/i18n-init.js?v=${policyAssetVersion}`) &&
       loginHtmlSrc.includes(`/auth.js?v=${policyAssetVersion}`) &&
       loginHtmlSrc.includes(`/i18n-init.js?v=${policyAssetVersion}`) &&
