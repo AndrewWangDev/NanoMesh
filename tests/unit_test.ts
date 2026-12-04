@@ -5241,7 +5241,7 @@ async function runUnitTests() {
   );
 
   // P1-1: Cache-busting ?v= version synchronization across HTML & Worker entries
-  const policyAssetVersion = "20261204-policy";
+  const policyAssetVersion = "20261205-copy";
   const browserAssetVersion = "20261203-browser3";
   const indexHtmlSrc = fs.readFileSync(path.join(process.cwd(), "public/index.html"), "utf8");
   const loginHtmlSrc = fs.readFileSync(path.join(process.cwd(), "public/login.html"), "utf8");
@@ -5264,6 +5264,16 @@ async function runUnitTests() {
   // P1-2: Every OAuth redirect error code emitted in auth.ts has a localized message
   const authTsSrc = fs.readFileSync(path.join(process.cwd(), "src/api/auth.ts"), "utf8");
   const i18nJsSrc = fs.readFileSync(path.join(process.cwd(), "public/i18n.js"), "utf8");
+  const arbitrationCopy = vm.runInNewContext(
+    i18nJsSrc.replace(/^export /gm, "") + "\ngetCompactArbitrationText;",
+    { window: {} }
+  );
+  assert.equal(arbitrationCopy(false, false, undefined, true), "✓ Route selected");
+  assert.equal(arbitrationCopy(false, false, 0, true), "✓ Route selected (0ms)");
+  assert.equal(arbitrationCopy(false, false, 187, false), "✓ 已选定路由 (187ms)");
+  for (const unmeasured of [null, NaN, Infinity, -1, "2.8s"]) {
+    assert.equal(arbitrationCopy(false, false, unmeasured, false), "✓ 已选定路由");
+  }
   const oauthErrorCodes = new Set(
     [...authTsSrc.matchAll(/login\.html\?error=([a-z0-9_]+)|\/\?error=([a-z0-9_]+)#settings/g)]
       .map((m) => m[1] || m[2])

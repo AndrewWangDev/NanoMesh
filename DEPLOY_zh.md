@@ -149,7 +149,7 @@ Worker 对部分 API 操作实施限流。需要额外的流量控制时，可�
 
 ### 1. 轻节点 (Light Node - Browser WebGPU)
 
-1. 在 `/admin` 新增算力节点，选择「端侧浏览器（WebGPU/WASM）」。
+1. 在 `/admin` 点击「声明算力节点」，在「部署层级 (Target Layer)」选择「轻节点 (Browser / WebGPU)」。
 2. 填写唯一的 NanoMesh 模型 ID。在端点栏填写 Hugging Face 模型仓库 ID，例如 `onnx-community/SmolLM2-135M-Instruct-ONNX-GQA`。
 3. 选择包含任务所需 Transformers.js 配置、分词器或处理器及 ONNX 文件的仓库。按实际能力填写输入、输出模态和能力标签。
 4. 通用浏览器模型可填写完整的 40 位 Hugging Face 提交 SHA。内置 Janus 文生图使用 [`local-image-generation.js`](public/local-image-generation.js) 固定的版本。
@@ -161,16 +161,14 @@ Worker 对部分 API 操作实施限流。需要额外的流量控制时，可�
 
 ### 2. 中节点 (Medium Node - Workers AI Edge)
 Worker 通过 Workers AI 绑定调用模型。当前可用模型请查阅 [Workers AI 模型目录](https://developers.cloudflare.com/workers-ai/models/)。
-- **配置步骤**：
-  1. 点击 **“部署新算力节点”**；
-  2. **能级目标**：选择 `Cloudflare 边缘就近 (Workers AI)`；
-  3. **接口协议格式**：选择 `Workers AI 原生 (@cf/...)`；
-  4. **终端调用地址**：直接填入 Cloudflare 模型全称，常用推荐：
-     - 文本对话：`@cf/meta/llama-3.2-3b-instruct`
-     - 视觉理解：`@cf/meta/llama-3.2-11b-vision-instruct`
-     - 密集检索嵌入：`@cf/baai/bge-m3`
-  5. **鉴权方式**：选择 `无鉴权 (直接调用绑定)`；
-  6. 保存后即刻完成边缘就近调度配置。
+1. 点击「声明算力节点」。
+2. 在「部署层级 (Target Layer)」选择「中节点 (Edge / Cloudflare)」。
+3. 在「协议格式 (api_format)」选择「Cloudflare Workers AI」。
+4. 在「调用端点 (endpoint)」填入完整的 Cloudflare 模型 ID。
+   - 文本生成可用 `@cf/meta/llama-3.2-3b-instruct`。
+   - 视觉理解可用 `@cf/meta/llama-3.2-11b-vision-instruct`。使用前请查阅模型许可和可接受使用政策，并按 Cloudflare 的说明完成首次调用确认。[Cloudflare 模型说明](https://developers.cloudflare.com/workers-ai/models/llama-3.2-11b-vision-instruct/)
+5. 在「鉴权模式 (auth_mode)」选择「无鉴权 / 内部调用 (none)」。
+6. 填写模型的输入、输出模态和能力标签，保存为启用状态，再检查模型是否出现在目标岗位的胜任模型列表。
 
 ---
 

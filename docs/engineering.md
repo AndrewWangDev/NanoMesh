@@ -20,7 +20,7 @@ Source: [`types.ts`](../src/orchestration/types.ts), [`public/app.js`](../public
 
 **Competence resolution.** Role input and output sets must fit the model's declared capabilities. Requisition tags are evaluated in priority order, not as one intersection of every fallback tag. If no tag-based candidate exists, the implementation can fall back to modality-only compatibility and apply a compensation prompt. Template relevance is scored through Workers AI; the fast-fail sentinel handles requests that do not meet the capability/confidence criteria.
 
-**Ranking.** The runtime combines generalist prior, gated semantic similarity, rating, context headroom, tier affinity and session hash jitter:
+**Ranking.** The runtime uses `@cf/baai/bge-m3` through the Workers AI binding for semantic scoring. When no embedding is available, the semantic bonus contributes zero. It combines generalist prior, gated semantic similarity, rating, context headroom, tier affinity and session hash jitter:
 
 $$
 S = \mu_0 + 0.5\max(0,s-0.65) + 0.25\frac{R_m}{5} + 0.15F + A_{tier} + J_{session}

@@ -2,8 +2,8 @@
 import { 
   t, setLocale, getLocale, 
   getCompactRoleName, getCompactModelName, 
-  getCompactIntentName, getCompactArbitrationText
-} from './i18n.js?v=20261204-policy';
+  getCompactIntentName, getCompactArbitrationText, formatMeasuredDuration
+} from './i18n.js?v=20261205-copy';
 
 function localToast(message, type = 'error') {
   const container = document.getElementById('toast-container');
@@ -934,12 +934,12 @@ document.addEventListener('DOMContentLoaded', async () => {
         <div class="zero-balance-title">${isEn ? 'Insufficient Quota' : '算力余额不足'}</div>
         <div class="zero-balance-desc">
           ${isEn 
-            ? 'Your current balance is 0 ⚡. You cannot upload files or submit new tasks. Please top up or redeem a gift code.' 
-            : '当前可用积分余额为 0 ⚡，无法上传附件或提交模型任务。请先充值额度或兑换卡密后再试。'}
+            ? 'Your current balance is 0 ⚡. You cannot upload files or submit new tasks. Redeem a gift code to continue.'
+            : '当前可用积分余额为 0 ⚡，无法上传附件或提交模型任务。请使用兑换码获取积分后再试。'}
         </div>
         <div class="zero-balance-actions">
           <button class="btn btn-outline" id="btn-zero-close">${isEn ? 'Cancel' : '取消'}</button>
-          <button class="btn btn-primary glow" id="btn-zero-recharge" style="background:linear-gradient(135deg, #f59e0b, #d97706); border-color:#d97706;">${isEn ? 'Top Up Now ⚡' : '立即充值 ⚡'}</button>
+          <button class="btn btn-primary glow" id="btn-zero-recharge" style="background:linear-gradient(135deg, #f59e0b, #d97706); border-color:#d97706;">${isEn ? 'Redeem credits ⚡' : '兑换积分 ⚡'}</button>
         </div>
       </div>
     `;
@@ -2989,7 +2989,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       const safeCompactArb = escapeHtml(getCompactArbitrationText(
         baseRound.nodes && baseRound.nodes.some(n => n.role_id === 'role_edge_firewall'),
         baseRound.nodes && baseRound.nodes.some(n => n.role_id === 'role_unreachable'),
-        baseRound.duration || baseRound.latency_ms,
+        undefined,
         isEn
       ));
 
@@ -5732,7 +5732,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       const currentArbPill = (currentActiveRunId && document.getElementById('arb-pill-' + currentActiveRunId)) || arbPill;
       const currentArbText = (currentActiveRunId && document.getElementById('arb-text-' + currentActiveRunId)) || arbText;
       if (currentArbPill) currentArbPill.classList.add('locked');
-      const latency = data.reasoning_trace?.duration_ms || Math.floor(Math.random() * 80 + 130);
+      const latency = data.reasoning_trace?.duration_ms;
       if (currentArbText) {
         currentArbText.textContent = getCompactArbitrationText(isFirewall, isUnreachable, latency, isEn);
       }
@@ -6944,7 +6944,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       streamingTextBuffers.delete(assistantId);
 
       const isEn = getLocale() === 'en';
-      const duration = data.duration_ms || 24;
+      const measuredDuration = formatMeasuredDuration(data.duration_ms);
 
       const currentArbPill = (currentActiveRunId && document.getElementById('arb-pill-' + currentActiveRunId)) || arbPill;
       const currentArbText = (currentActiveRunId && document.getElementById('arb-text-' + currentActiveRunId)) || arbText;
@@ -6954,9 +6954,8 @@ document.addEventListener('DOMContentLoaded', async () => {
         currentArbPill.style.color = '#f59e0b';
       }
       if (currentArbText) {
-        currentArbText.textContent = isEn
-          ? `🛑 Edge Firewall: Policy Violation Intercepted (${duration}ms · Terminated)`
-          : `🛑 安全审计: 违规指令已拦截 (${duration}ms · 拦截执行)`;
+        const status = isEn ? '🛑 Request blocked' : '🛑 请求已拦截';
+        currentArbText.textContent = measuredDuration ? `${status} (${measuredDuration})` : status;
       }
 
       const stepsContainer = document.getElementById('assistant-steps-' + currentActiveAssistantId);
@@ -6970,7 +6969,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         stepBadge.className = 'assistant-step-badge completed';
         stepBadge.style.borderColor = 'rgba(245, 158, 11, 0.4)';
         stepBadge.style.color = '#f59e0b';
-        stepBadge.innerHTML = `<span style="color:#ef4444;">🛑</span> <span>${isEn ? 'Edge Firewall Policy Intercepted' : '安全合规网关介入拦截'}</span> <span class="step-time">${duration}ms</span>`;
+        stepBadge.innerHTML = `<span style="color:#ef4444;">🛑</span> <span>${isEn ? 'Edge Firewall Policy Intercepted' : '安全合规网关介入拦截'}</span> ${measuredDuration ? `<span class="step-time">${measuredDuration}</span>` : ''}`;
       }
 
       if (respEl) {
@@ -7014,7 +7013,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       streamingTextBuffers.delete(assistantId);
 
       const isEn = getLocale() === 'en';
-      const duration = data.duration_ms || 32;
+      const measuredDuration = formatMeasuredDuration(data.duration_ms);
 
       const currentArbPill = (currentActiveRunId && document.getElementById('arb-pill-' + currentActiveRunId)) || arbPill;
       const currentArbText = (currentActiveRunId && document.getElementById('arb-text-' + currentActiveRunId)) || arbText;
@@ -7024,9 +7023,8 @@ document.addEventListener('DOMContentLoaded', async () => {
         currentArbPill.style.color = '#a1a1aa';
       }
       if (currentArbText) {
-        currentArbText.textContent = isEn
-          ? `🛡️ Compute Guard: Fast-Failed (${duration}ms · 100% Saved)`
-          : `🛡️ 算力防护: 触发快速熔断 (${duration}ms · 节省算力 100%)`;
+        const status = isEn ? '∅ No eligible route' : '∅ 无可用路由';
+        currentArbText.textContent = measuredDuration ? `${status} (${measuredDuration})` : status;
       }
 
       const stepsContainer = document.getElementById('assistant-steps-' + currentActiveAssistantId);
@@ -7040,7 +7038,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         stepBadge.className = 'assistant-step-badge completed';
         stepBadge.style.borderColor = 'rgba(161, 161, 170, 0.3)';
         stepBadge.style.color = '#a1a1aa';
-        stepBadge.innerHTML = `<span style="color:#71717a;">∅</span> <span>${isEn ? 'Catalog Capability Out of Bounds (Fast-Failed)' : '候选模板胜任度未达标 (Fast-Failed)'}</span> <span class="step-time">${duration}ms</span>`;
+        stepBadge.innerHTML = `<span style="color:#71717a;">∅</span> <span>${isEn ? 'Catalog Capability Out of Bounds (Fast-Failed)' : '候选模板胜任度未达标 (Fast-Failed)'}</span> ${measuredDuration ? `<span class="step-time">${measuredDuration}</span>` : ''}`;
       }
 
       if (respEl) {

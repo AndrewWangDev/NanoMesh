@@ -93,7 +93,7 @@ const translations = {
     'dag.waiting': '等待中',
     'dag.failed': '失败',
     'dag.retrying': '重试中...',
-    'arb.locked': '✓ 锁定最优拓扑 ({latency}ms)',
+    'arb.locked': '✓ 已选定路由',
     'arb.optimizing': '⌛ 正在寻优拓扑...',
     'arb.cache_hit': '⚡ 缓存命中：秒级直出',
     'arb.gateway_block': '🛑 边界防御网关拦截',
@@ -190,7 +190,7 @@ const translations = {
     'chat.status.connected': '边缘节点已连接，微模型就绪',
     'chat.estCost': '预估: ~{n} ⚡',
     'chat.credits.history': '最近消耗流水',
-    'chat.credits.topup': '充值',
+    'chat.credits.topup': '兑换积分',
     'chat.credits.empty': '暂无流水',
     'chat.welcome': '欢迎使用 NanoMesh',
     'chat.subtitle': '具备自主认知的分布式AI调度系统',
@@ -286,7 +286,7 @@ const translations = {
     'settings.billing.redeemPlaceholder': '输入卡密',
 
     'settings.billing.currentQuota': '可用额度',
-    'settings.billing.topup': '立即充值',
+    'settings.billing.topup': '兑换积分',
     'settings.billing.tabTopup': '充值记录',
     'settings.billing.tabConsume': '消费记录',
     'settings.billing.emptyTable': '暂无相关记录',
@@ -367,16 +367,16 @@ const translations = {
     'errorTooLarge3GB': '单文件不可超过 3GB',
     'statusRejected': '已驳回',
     'deleteConfirm': '确定要删除该模型吗？此操作不可逆。',
-    'recharge.title': '充值与兑换',
+    'recharge.title': '兑换积分',
     'recharge.method.gift': '兑换码',
     'recharge.method.crypto': 'Crypto',
     'recharge.method.paypal': 'PayPal',
     'recharge.method.card': 'VISA/Master',
-    'recharge.tooltip.comingSoon': '✨ 即将上线',
+    'recharge.tooltip.unavailable': '暂未开放',
     'recharge.package.lockHint': '🔒 使用兑换码时由卡密自动分配额度',
     'recharge.package.custom': '自定义',
-    'recharge.input.giftPlaceholder': '请输入 16 位兑换码 (XXXX-XXXX-XXXX-XXXX)',
-    'recharge.input.promoDisabled': '选择在线支付以使用优惠码',
+    'recharge.input.giftPlaceholder': '输入 16 个字符的兑换码（XXXX-XXXX-XXXX-XXXX）',
+    'recharge.input.promoDisabled': '在线支付暂未开放',
     'recharge.btn.redeem': '立即兑换',
     'recharge.btn.redeeming': '兑换中...',
     'recharge.success': '🎉 兑换成功，获得 {amount} ⚡！',
@@ -388,7 +388,7 @@ const translations = {
     'billing.category.gift_redeem': '充值',
     'billing.title.gift_redeem': '卡密充值',
     'auth.termsAgreement': '我同意<a href="/terms" class="terms-link">服务条款</a>，并已阅读<a href="/privacy" class="terms-link">隐私政策</a>。',
-    'auth.termsRequired': '请先阅读并同意服务条款与隐私政策',
+    'auth.termsRequired': '请先阅读隐私政策，并勾选确认同意服务条款。',
     'legal.backHome': '返回首页',
     'legal.back': '返回',
     'legal.viewTerms': '服务条款',
@@ -413,7 +413,7 @@ const translations = {
     'terms.sec4.title': '四、 联系我们',
     'terms.sec4.desc': '如对服务条款有任何疑问，或需要报告滥用行为，请联系：',
     'privacy.title': 'NanoMesh 隐私政策',
-    'privacy.updated': '文案修订日期：2026-12-04',
+    'privacy.updated': '文案修订日期：2026-12-05',
     'privacy.sec1.title': '一、适用范围',
     'privacy.sec1.desc': '本政策说明 nano.andrewwangdev.com 托管服务如何处理账号、工作流和会话数据。自托管实例的数据处理安排由其运营者说明。',
     'privacy.sec2.title': '二、处理的数据及用途',
@@ -435,7 +435,7 @@ const translations = {
     'privacy.sec3.item2.title': '授权管理',
     'privacy.sec3.item2.desc': '如果账号还有其他可用的登录方式，可在设置中解除 GitHub 或 Google 等第三方账号绑定。',
     'privacy.sec3.item3.title': '账号注销',
-    'privacy.sec3.item3.desc': '可在「设置 → 账号信息」申请注销。如有尚待结算的积分预占，需等待结算。注销会停用账号、清空剩余积分、移除服务端会话历史，并启动附件和头像清理。云端文件清理失败时会留待重试。',
+    'privacy.sec3.item3.desc': '可在「设置 → 账号信息」申请注销。如有尚待结算的积分预占，需等待结算。注销会停用账号、清空剩余积分、移除服务端会话历史，并启动附件和头像清理。注销后，部分云端文件可能仍待清理。可通过下方邮箱查询处理状态。',
     'privacy.sec3.retained.title': '注销后的记录',
     'privacy.sec3.retained.desc': '服务保留部分记账记录，以及用于限制原邮箱或第三方账号短期重新注册的哈希记录。浏览器中的本地副本由你通过本站数据设置清除。关于某类数据的处理状态或保留情况，可使用下方邮箱联系。',
     'privacy.sec4.title': '四、 联系我们',
@@ -534,7 +534,7 @@ const translations = {
     'dag.waiting': 'Waiting',
     'dag.failed': 'Failed',
     'dag.retrying': 'Retrying...',
-    'arb.locked': '✓ Optimal DAG ({latency}ms)',
+    'arb.locked': '✓ Route selected',
     'arb.optimizing': '⌛ Optimizing DAG...',
     'arb.cache_hit': '⚡ Cache Hit (0ms)',
     'arb.gateway_block': '🛑 Gateway Block',
@@ -631,7 +631,7 @@ const translations = {
     'chat.status.connected': 'Edge node connected | Micro-models ready',
     'chat.estCost': 'Est: ~{n} ⚡',
     'chat.credits.history': 'Recent Transactions',
-    'chat.credits.topup': 'Top Up',
+    'chat.credits.topup': 'Redeem credits',
     'chat.credits.empty': 'No transactions yet',
     'chat.welcome': 'Welcome to NanoMesh',
     'chat.subtitle': 'Distributed AI orchestration system with autonomous cognition',
@@ -728,7 +728,7 @@ const translations = {
     'settings.billing.redeemPlaceholder': 'Enter redeem code',
 
     'settings.billing.currentQuota': 'Available Quota',
-    'settings.billing.topup': 'Top Up Now',
+    'settings.billing.topup': 'Redeem credits',
     'settings.billing.tabTopup': 'Top-up History',
     'settings.billing.tabConsume': 'Consumption History',
     'settings.billing.emptyTable': 'No records available',
@@ -809,16 +809,16 @@ const translations = {
     'errorTooLarge3GB': 'File cannot exceed 3GB',
     'statusRejected': 'Rejected',
     'deleteConfirm': 'Are you sure you want to delete this model? This action cannot be undone.',
-    'recharge.title': 'Recharge & Redeem',
+    'recharge.title': 'Redeem credits',
     'recharge.method.gift': 'Gift Code',
     'recharge.method.crypto': 'Crypto',
     'recharge.method.paypal': 'PayPal',
     'recharge.method.card': 'VISA/Master',
-    'recharge.tooltip.comingSoon': '✨ Coming Soon',
+    'recharge.tooltip.unavailable': 'Unavailable',
     'recharge.package.lockHint': '🔒 Quota is automatically assigned by the gift code',
     'recharge.package.custom': 'Custom',
-    'recharge.input.giftPlaceholder': 'Enter 16-digit gift code (XXXX-XXXX-XXXX-XXXX)',
-    'recharge.input.promoDisabled': 'Select online payment to use promo code',
+    'recharge.input.giftPlaceholder': 'Enter a 16-character gift code (XXXX-XXXX-XXXX-XXXX)',
+    'recharge.input.promoDisabled': 'Online payment is unavailable',
     'recharge.btn.redeem': 'Redeem Now',
     'recharge.btn.redeeming': 'Redeeming...',
     'recharge.success': '🎉 Successfully redeemed {amount} ⚡!',
@@ -830,7 +830,7 @@ const translations = {
     'billing.category.gift_redeem': 'Top-up',
     'billing.title.gift_redeem': 'Gift Code',
     'auth.termsAgreement': 'I agree to the <a href="/terms" class="terms-link">Terms of Service</a> and have read the <a href="/privacy" class="terms-link">Privacy Policy</a>.',
-    'auth.termsRequired': 'Please read and agree to the Terms of Service and Privacy Policy',
+    'auth.termsRequired': 'Read the Privacy Policy and check the box to confirm you agree to the Terms of Service.',
     'legal.backHome': 'Back to Home',
     'legal.back': 'Back',
     'legal.viewTerms': 'Terms of Service',
@@ -855,7 +855,7 @@ const translations = {
     'terms.sec4.title': '4. Contact Us',
     'terms.sec4.desc': 'If you have any questions regarding these Terms of Service or wish to report abuse, please contact:',
     'privacy.title': 'NanoMesh Privacy Policy',
-    'privacy.updated': 'Text revised December 4, 2026',
+    'privacy.updated': 'Text revised December 5, 2026',
     'privacy.sec1.title': '1. Scope',
     'privacy.sec1.desc': 'This policy describes how the hosted service at nano.andrewwangdev.com handles account, workflow, and conversation data. The operator of each self-hosted instance describes its own data practices.',
     'privacy.sec2.title': '2. Data and purposes',
@@ -877,7 +877,7 @@ const translations = {
     'privacy.sec3.item2.title': 'Authorization Management',
     'privacy.sec3.item2.desc': 'You can unlink accounts such as GitHub or Google in Settings while another sign-in method remains available.',
     'privacy.sec3.item3.title': 'Account Deletion',
-    'privacy.sec3.item3.desc': 'You can request deletion under Settings → Account. Outstanding credit reservations must settle first. Deletion deactivates the account, clears remaining credits, removes server-side conversation history, and starts cleanup of attachments and avatars. Cloud files that could not be removed are queued for retry.',
+    'privacy.sec3.item3.desc': 'You can request deletion under Settings → Account. Outstanding credit reservations must settle first. Deletion deactivates the account, clears remaining credits, removes server-side conversation history, and starts cleanup of attachments and avatars. Some cloud files may still be pending cleanup after deletion. Use the email below to ask about their status.',
     'privacy.sec3.retained.title': 'Records after account deletion',
     'privacy.sec3.retained.desc': 'The service retains some accounting records and hashed identifiers used to restrict immediate re-registration with the same email or third-party account. Clear this site\'s data in your browser to remove local copies. Use the email below to ask about the status or retention of specific data.',
     'privacy.sec4.title': '4. Contact Us',
@@ -1020,6 +1020,10 @@ export function getCompactIntentName(intentState, isEn = getLocale() === 'en') {
          intentState === 'SWITCH_BRANCH' ? '🌿 分支回弹 / 恢复任务' : intentState;
 }
 
+export function formatMeasuredDuration(durationMs) {
+  return Number.isFinite(durationMs) && durationMs >= 0 ? `${durationMs}ms` : '';
+}
+
 export function getCompactArbitrationText(isFirewall, isUnreachable, latency, isEn = getLocale() === 'en') {
   if (isFirewall) {
     return isEn ? '🛑 Gateway Block' : '🛑 边界防御网关拦截';
@@ -1027,8 +1031,9 @@ export function getCompactArbitrationText(isFirewall, isUnreachable, latency, is
   if (isUnreachable) {
     return isEn ? '∅ Unreachable (0 ⚡)' : '∅ 意图不可达 (0 ⚡ 零消耗)';
   }
-  const latStr = (latency !== undefined && latency !== null) ? ` (${latency}ms)` : '';
-  return isEn ? `✓ Optimal DAG${latStr}` : `✓ 锁定最优拓扑${latStr}`;
+  const label = translations[isEn ? 'en' : 'zh']['arb.locked'];
+  const measuredDuration = formatMeasuredDuration(latency);
+  return measuredDuration ? `${label} (${measuredDuration})` : label;
 }
 
 export function init() {

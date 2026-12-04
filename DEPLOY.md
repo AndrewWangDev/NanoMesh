@@ -149,7 +149,7 @@ Enable the models and templates your deployment will use, and verify that each r
 
 ### 3.1 Light Node (Browser WebGPU)
 
-1. In `/admin`, create a compute node and select **Browser WebGPU / WASM**.
+1. In `/admin`, click **声明算力节点** (register a compute node). Under **部署层级 (Target Layer)**, select **轻节点 (Browser / WebGPU)**.
 2. Set a unique NanoMesh model ID. For the endpoint, enter a Hugging Face model repository ID such as `onnx-community/SmolLM2-135M-Instruct-ONNX-GQA`.
 3. Use a repository with the Transformers.js configuration, tokenizer or processor, and ONNX files required for the task. Set the model's actual input and output modalities and capability tags.
 4. General browser models can specify a full 40-character Hugging Face commit SHA. The built-in Janus image-generation path uses the revision in [`local-image-generation.js`](public/local-image-generation.js).
@@ -161,16 +161,14 @@ The browser downloads uncached model files and runs inference locally. The Worke
 
 ### 3.2 Medium Node (Workers AI Edge)
 The Worker calls models through its Workers AI binding. Check availability in the [Workers AI model catalog](https://developers.cloudflare.com/workers-ai/models/).
-- **Configuration Steps**:
-  1. Click **Deploy New Compute Node**.
-  2. **Tier Target**: Select `Cloudflare Edge (Workers AI)`.
-  3. **Protocol Adapter**: Select `Workers AI Native (@cf/...)`.
-  4. **Endpoint Identifier**: Enter the full Cloudflare model name:
-     - Text generation: `@cf/meta/llama-3.2-3b-instruct`
-     - Vision understanding: `@cf/meta/llama-3.2-11b-vision-instruct`
-     - Dense text embeddings: `@cf/baai/bge-m3`
-  5. **Authentication**: Select `None (Binding Invocation)`.
-  6. Click **Save** to activate edge routing.
+1. Click **声明算力节点** (register a compute node).
+2. Under **部署层级 (Target Layer)**, select **中节点 (Edge / Cloudflare)**.
+3. Under **协议格式 (api_format)**, select **Cloudflare Workers AI**.
+4. In **调用端点 (endpoint)**, enter the full Cloudflare model ID.
+   - Text generation uses `@cf/meta/llama-3.2-3b-instruct`.
+   - Vision understanding uses `@cf/meta/llama-3.2-11b-vision-instruct`. Before using this model, review its license and acceptable use policy, then follow Cloudflare’s first-request acceptance procedure. [Cloudflare model instructions](https://developers.cloudflare.com/workers-ai/models/llama-3.2-11b-vision-instruct/)
+5. Under **鉴权模式 (auth_mode)**, select **无鉴权 / 内部调用 (none)**.
+6. Set the model’s input and output modalities and capability tags, save it as active, and verify its eligibility for the intended role.
 
 ---
 
