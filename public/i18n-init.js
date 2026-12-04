@@ -1,2 +1,2 @@
-import { init } from './i18n.js?v=20261203-browser3';
+import { init } from './i18n.js?v=20261204-policy';
 init();

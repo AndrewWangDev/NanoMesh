@@ -2,7 +2,7 @@
 
 [Product overview](../README.md) · [中文工程说明](engineering.zh-CN.md) · [Deployment](../DEPLOY.md)
 
-This document describes the implementation at the [verified baseline `726a13bd`](https://github.com/AndrewWangDev/NanoMesh/tree/726a13bd39b6da3624454bcb0752994ca89ad845). The runtime source and deployment configuration are authoritative. The public workspace's active registry and actual upstream availability can change independently.
+These notes describe the repository implementation. The regression evidence below is tied to [`726a13bd`](https://github.com/AndrewWangDev/NanoMesh/tree/726a13bd39b6da3624454bcb0752994ca89ad845). Active models and endpoint availability depend on each deployment.
 
 ## 1. Request and asset model
 
@@ -41,7 +41,7 @@ Source: [`subsistence.ts`](../src/orchestration/subsistence.ts), [`competence.ts
 
 ## 3. Execution and streaming contract
 
-An instantiated workflow has ordered stages; the runtime supports specific evidence-preparation, reducer and synthesis patterns, including supported parallel groups. The current UI is not an arbitrary graph authoring environment. Browser execution is a handover/continuation segment, not a final completion event.
+Administrators define ordered stages in templates. At runtime, NanoMesh can run supported parallel evidence-preparation stages, combine their results and pass them to subsequent stages. Browser inference hands the result back through the continuation or commit API.
 
 | SSE event | Role in the protocol |
 | :--- | :--- |
@@ -49,7 +49,7 @@ An instantiated workflow has ordered stages; the runtime supports specific evide
 | `node_start` / `node_complete` | Node progress, selected model/tier and completion |
 | `client_exec_request` | Handover for browser inference |
 | `text_chunk` / `asset_chunk` | Text and media delivery |
-| `dag_complete` | Successful terminal result |
+| `dag_complete` | End of the server stream for this segment. Check flags for a safety block, unreachable route, or clarification. `tail_requires_client_commit` indicates a pending browser commit. `state_committed: false` means the authoritative result still needs confirmation or commit recovery. |
 | `dag_error` | Error/rollback path |
 | `security_blocked` / `capability_unreachable` | Safety or capability boundary |
 
@@ -67,7 +67,7 @@ The session ledger retains asset identity, branch lineage, commits, revisions an
 | `DETACH_RESET` | Start an independent task context |
 | `SWITCH_BRANCH` | Select a different historical branch |
 
-These operations determine the state and media to carry forward, rather than automatically sending the entire raw conversation to every node. A rerun preserves its frozen input; a new follow-up uses the latest successful state. Opening an older history page or revision does not intentionally replace that authoritative state.
+The resolver selects the branch summaries and assets that carry forward. A canvas rerun reuses its frozen input and context. A new follow-up uses the latest successful session state. Browsing older history leaves that state in place.
 
 ## 5. Failure recovery and durability
 

@@ -1,14 +1,12 @@
-# 🚀 NanoMesh Open-Source Self-Hosting Deployment Guide
+# NanoMesh self-hosting guide
 
-> **NanoMesh** is a lightweight, tri-tier distributed model arbitration and streaming orchestration engine built on Cloudflare edge computing (Workers + D1 + R2 + Workers AI) and client-side browser computing (WebGPU).
->
-> This project is designed as an **independent dispatch and execution orchestrator** rather than a centralized cloud monolith. Developers and teams can fork this repository to deploy their own private AI orchestration hub with near-zero infrastructure overhead.
+Deploy NanoMesh in your own Cloudflare account and configure models, templates and inference endpoints in `/admin`.
 
 ---
 
 ## Table of Contents
 - [1. Architecture & Ecosystem Positioning](#1-architecture--ecosystem-positioning)
-- [2. 15-Minute Rapid Edge Deployment](#2-15-minute-rapid-edge-deployment)
+- [2. Deploy on Cloudflare](#2-deploy-on-cloudflare)
 - [3. Tri-Tier Compute Node Self-Hosting Manual](#3-tri-tier-compute-node-self-hosting-manual)
   - [3.1 Light Node (Browser WebGPU)](#31-light-node-browser-webgpu)
   - [3.2 Medium Node (Workers AI Edge)](#32-medium-node-workers-ai-edge)
@@ -20,40 +18,32 @@
 
 ## 1. Architecture & Ecosystem Positioning
 
-### 1.1 Why a Dispatch Hub Instead of a Centralized Monolith?
-Traditional centralized LLM aggregation platforms face three major engineering challenges:
-1. **Heavy Infrastructure Costs**: High GPU server rental fees and continuous egress bandwidth consumption.
-2. **Edge Stateless Write Lock Contention**: Centralized relational databases maintaining real-time concurrent sessions suffer cross-region network round-trip time (RTT) penalties and row-level lock contention.
-3. **Deep Coupling of Regulatory and Compliance Liability**: Hosting multi-tenant uploaded models and user content introduces severe abuse handling and compliance overhead.
+- **Browser** runs compatible models with WebGPU or Wasm on the user's device.
+- **Workers AI** runs supported models through the Worker binding.
+- **Remote endpoints** connect your own HTTPS inference gateway or a commercial provider using a supported adapter.
 
-### 1.2 NanoMesh's Decentralized Solution (Tailscale-Style Distributed Topology)
-NanoMesh uses a **tri-tier compute topology** combined with a **stateless traffic shaping system**:
-- **Light Node (Client-Side)**: Small-parameter models (e.g., SmolLM2-135M, Qwen2.5-0.5B) are dispatched directly to the user's browser. Inference runs locally using WebGPU hardware acceleration with **zero server compute cost and zero API bills**.
-- **Medium Node (Edge)**: Connects directly to native Workers AI serverless compute across Cloudflare's global edge network (300+ PoPs) for ultra-low latency text analysis, dense semantic embedding (`bge-m3`), and lightweight vision parsing.
-- **Heavy Node (External)**: Decouples compute-heavy reasoning (e.g., DeepSeek-R1, Llama-3.3-70B, Gemini-1.5-Pro) behind standardized protocol adapters. You can attach private GPU workstations or connect commercial API keys.
-- **Fully Autonomous Self-Hosting**: When you fork this repository, you operate as the root administrator (`/admin`) of your own cluster without dependency on third-party backend relays.
+The Worker coordinates workflows. D1 stores workflow state and accounting records, and R2 stores uploaded and generated media. Costs depend on the configured services and usage.
 
 ---
 
-## 2. 15-Minute Rapid Edge Deployment
+## 2. Deploy on Cloudflare
 
 ### Prerequisites
-- [Node.js 22.12.0 or higher (Node.js 22 LTS recommended)](https://nodejs.org/)
-- [Cloudflare Account (Free Tier supported)](https://dash.cloudflare.com/)
-- Cloudflare Wrangler CLI installed locally:
-  ```bash
-  npm install -g wrangler
-  wrangler login
-  ```
 
----
+- [Node.js 22.12.0 or later](https://nodejs.org/) and npm.
+- A [Cloudflare account](https://dash.cloudflare.com/) with Workers, D1, R2 and Workers AI.
+- A Turnstile widget for your site and a verified Resend sender for email verification.
 
-### Step 1: Clone Repository and Install Dependencies
+### Step 1: Clone, install and sign in
+
 ```bash
 git clone https://github.com/AndrewWangDev/NanoMesh.git
-cd NanoMesh/NanoMesh-Frontend
-npm install
+cd NanoMesh
+npm ci
+npx wrangler login
 ```
+
+Use the Wrangler version installed from the lockfile.
 
 ---
 
@@ -62,7 +52,7 @@ Run the following commands to provision a D1 SQLite database and an R2 object st
 
 ```bash
 # 1. Create the D1 database (recommended name: nanomesh-db)
-wrangler d1 create nanomesh-db
+npx wrangler d1 create nanomesh-db
 
 # Record the output database_id from your terminal:
 # [[d1_databases]]
@@ -71,47 +61,17 @@ wrangler d1 create nanomesh-db
 # database_id = "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
 
 # 2. Create the R2 asset bucket (recommended name: nanomesh-assets)
-wrangler r2 bucket create nanomesh-assets
+npx wrangler r2 bucket create nanomesh-assets
 ```
 
 ---
 
 ### Step 3: Configure `wrangler.toml`
-Copy the sample configuration file and populate your actual IDs:
+Use [`wrangler.toml.example`](wrangler.toml.example) as the starting configuration. Copy it to `wrangler.toml` with `cp wrangler.toml.example wrangler.toml` in Bash or `Copy-Item wrangler.toml.example wrangler.toml` in PowerShell. For an existing installation, merge the relevant settings into your configuration.
 
-```bash
-cp wrangler.toml.example wrangler.toml
-```
-
-Edit `wrangler.toml`:
-```toml
-name = "nanomesh-frontend"
-main = "src/index.ts"
-compatibility_date = "2024-09-23"
-compatibility_flags = ["nodejs_compat"]
-
-[assets]
-directory = "./public"
-binding = "ASSETS"
-
-[ai]
-binding = "AI"
-
-[[d1_databases]]
-binding = "DB"
-database_name = "nanomesh-db"
-database_id = "YOUR_DATABASE_ID_HERE"  # <-- Replace with your actual database_id
-
-[[r2_buckets]]
-binding = "R2"
-bucket_name = "nanomesh-assets"
-
-[vars]
-ENVIRONMENT = "production"                                # Deployment environment flag (strictly enforces dedicated salt)
-TURNSTILE_SITE_KEY = "YOUR_CLOUDFLARE_TURNSTILE_SITE_KEY"  # Bot protection site key
-RESEND_FROM_EMAIL = "noreply@yourdomain.com"              # Verification email sender address
-FRONTEND_URL = "https://nano.yourdomain.com"              # Fully qualified domain name of your frontend
-```
+- Set the Worker name, D1 database name and ID, and R2 bucket name to match your resources. Keep the `DB`, `R2`, `AI` and `ASSETS` bindings and `run_worker_first = true`.
+- Configure `TURNSTILE_SITE_KEY`, `RESEND_FROM_EMAIL` and `FRONTEND_URL` for your site.
+- For a custom-domain-only deployment, set `workers_dev = false` after binding the domain and review preview URLs separately.
 
 ### Billing recovery and optional attachment cleanup
 
@@ -126,10 +86,11 @@ Check recent invocations in the Worker’s **Settings → Trigger Events → Vie
 ### Step 4: Apply Database Migrations
 Synchronize the schema and built-in roles and templates to the remote D1 database:
 
+Review the pending migrations with `npx wrangler d1 migrations list nanomesh-db --remote`. Use the database name from your configuration.
+
 ```bash
 npx wrangler d1 migrations apply nanomesh-db --remote
 ```
-*(Press `y` when prompted. The system will apply all migration scripts sequentially from `0001` through `0023`.)*
 
 ---
 
@@ -138,29 +99,29 @@ Inject sensitive keys securely via the Wrangler CLI (never commit plaintext secr
 
 ```bash
 # Strong password for the /admin dashboard (Required)
-wrangler secret put ADMIN_PASSWORD
+npx wrangler secret put ADMIN_PASSWORD
 
 # JWT signing secret for user authentication and sessions (>= 32 random characters, Required)
-wrangler secret put JWT_SECRET
+npx wrangler secret put JWT_SECRET
 
-# Dedicated signing key for external Heavy node (VPS) communications (Required for private VPS nodes; never reuse JWT_SECRET)
-wrangler secret put HEAVY_JWT_SECRET
+# Dedicated signing key for external Heavy node (VPS) communications (default for jwt_ephemeral nodes without a node-specific secret)
+npx wrangler secret put HEAVY_JWT_SECRET
 
 # Cloudflare Turnstile secret key (Required)
-wrangler secret put TURNSTILE_SECRET_KEY
+npx wrangler secret put TURNSTILE_SECRET_KEY
 
 # Resend API key for outbound verification emails (Required)
-wrangler secret put RESEND_API_KEY
+npx wrangler secret put RESEND_API_KEY
 
 # Cloudflare Account ID and R2 S3 API credentials for asset uploads (Required)
 # (Note: Supports both Cloudflare_Account_ID and uppercase CLOUDFLARE_ACCOUNT_ID)
-wrangler secret put Cloudflare_Account_ID
-wrangler secret put R2_ACCESS_KEY_ID
-wrangler secret put R2_SECRET_ACCESS_KEY
+npx wrangler secret put Cloudflare_Account_ID
+npx wrangler secret put R2_ACCESS_KEY_ID
+npx wrangler secret put R2_SECRET_ACCESS_KEY
 
 # Dedicated persistent data salt for gift card and tombstone hashes (>= 32 random characters, Required in production)
 # (Important: Never reuse JWT_SECRET. An independent salt ensures that routine JWT key rotations do not invalidate stored gift cards or account deletion cooldowns)
-wrangler secret put PERSISTENT_DATA_SALT
+npx wrangler secret put PERSISTENT_DATA_SALT
 ```
 
 ---
@@ -169,12 +130,12 @@ wrangler secret put PERSISTENT_DATA_SALT
 ```bash
 npm run deploy
 ```
-Upon successful deployment, Wrangler will output your live Worker URL (e.g., `https://nanomesh-frontend.your-username.workers.dev`).
+After deployment, open the configured Worker URL or custom domain.
 
 ---
 
 ### Step 7: (Recommended) Configure Cloudflare WAF Rate Limiting
-NanoMesh implements a layered defense model: inside the Worker, L1 zero-latency sliding-window limiters debounce bursts while atomic D1 ledger transactions prevent economic overdrafts. For cross-region DDoS mitigation, configure WAF rules in the Cloudflare Dashboard:
+The Worker rate-limits supported API operations. The following Cloudflare WAF settings are examples to adjust for your deployment.
 - **Target Paths**: `/api/chat*` and `/api/auth/*`
 - **Rate Limit**: Maximum 20 requests per 10 seconds per IP, triggering a Managed Challenge or block when exceeded.
 
@@ -187,18 +148,19 @@ Navigate to `/admin` on your deployed site and sign in with the `ADMIN_PASSWORD`
 Enable the models and templates your deployment will use, and verify that each required role has an eligible model. Configure each model's credit rate in the registry and account for any provider charges separately.
 
 ### 3.1 Light Node (Browser WebGPU)
-- **Mechanism**: The browser downloads uncached weights from the configured source, such as R2, and runs inference on the user's device. The browser still connects to the Worker for workflow orchestration, continuation and saving results.
-- **Configuration Steps**:
-  1. Open the Admin Console and click **Deploy New Compute Node**.
-  2. **Tier Target**: Select `Browser WebGPU / WASM`.
-  3. **Model Identifier**: Enter an identifier such as `browser-qwen-0.5b`.
-  4. **Weight Distribution**: Upload your ONNX model files to R2 (stored under `models/light/` with immutable public cache headers).
-  5. Click **Save** to activate the node in the client-side execution pool.
+
+1. In `/admin`, create a compute node and select **Browser WebGPU / WASM**.
+2. Set a unique NanoMesh model ID. For the endpoint, enter a Hugging Face model repository ID such as `onnx-community/SmolLM2-135M-Instruct-ONNX-GQA`.
+3. Use a repository with the Transformers.js configuration, tokenizer or processor, and ONNX files required for the task. Set the model's actual input and output modalities and capability tags.
+4. General browser models can specify a full 40-character Hugging Face commit SHA. The built-in Janus image-generation path uses the revision in [`local-image-generation.js`](public/local-image-generation.js).
+5. Save and enable the model, then check its eligibility for the intended role.
+
+The browser downloads uncached model files and runs inference locally. The Worker coordinates execution, continuation and result persistence. The separate model upload API serves files under `models/light/` via a public download URL. Browser node registration uses a Hugging Face repository ID. Before hosting weights, verify their redistribution terms in [NOTICE](NOTICE) and the upstream license.
 
 ---
 
 ### 3.2 Medium Node (Workers AI Edge)
-- **Mechanism**: Zero-maintenance serverless inference hosted across Cloudflare's global edge network.
+The Worker calls models through its Workers AI binding. Check availability in the [Workers AI model catalog](https://developers.cloudflare.com/workers-ai/models/).
 - **Configuration Steps**:
   1. Click **Deploy New Compute Node**.
   2. **Tier Target**: Select `Cloudflare Edge (Workers AI)`.
@@ -217,10 +179,10 @@ NanoMesh abstracts heavy compute behind standardized protocol adapters, supporti
 
 #### Pattern A: Commercial Model APIs (e.g., Google AI Studio, DeepSeek)
 1. **Protocol Adapter**:
-   - For Google Gemini: Select `Google AI Studio (Gemini REST)` with endpoint `https://generativelanguage.googleapis.com/v1beta`.
+   - For Google Gemini, select `Google AI Studio (Gemini REST)` and use `https://generativelanguage.googleapis.com/v1beta/models/<model-id>` with an available model. NanoMesh appends the generation method.
    - For DeepSeek / OpenAI-compatible APIs: Select `OpenAI Compatible Protocol (/v1/chat/completions)` with your provider's endpoint URL.
 2. **Authentication Type**: Select `Static Bearer Token (API Key)`.
-3. **Credentials**: Enter your API key (the UI automatically masks this as `••••••••` to prevent accidental credential leakage).
+3. Enter your API key. The admin view masks the stored value.
 4. Save the configuration to register the node as an execution target.
 
 #### Pattern B: Private VPS / Dedicated GPU Server
@@ -230,7 +192,7 @@ If you operate an on-premises GPU workstation or cloud instance (running vLLM, O
    *(Note: The built-in SSRF firewall strictly rejects loopback, RFC1918 private IPs, and cloud metadata endpoints).*
 3. **Authentication Type**: Select `Dynamic Ephemeral JWT (jwt_ephemeral)`.
 4. **Credentials**: Enter the node-specific communication secret (or use the global `HEAVY_JWT_SECRET`).
-5. **Security Protocol**: When dispatching requests to your VPS, NanoMesh computes a SHA-256 digest of the request payload and signs a short-lived (60-second validity) tamper-proof JWT passed in the `Authorization: Bearer <token>` header. Your VPS verifies this token against the shared secret to guarantee request authenticity (internal `JWT_SECRET` keys are strictly prohibited from external dispatch).
+5. NanoMesh sends a signed JWT in `Authorization: Bearer <token>`. The token expires after 60 seconds and contains a SHA-256 request-body digest and a unique `jti`. Configure your gateway to verify the signature, expiry and body digest, and to reject reused `jti` values within the token lifetime.
 
 ---
 
@@ -239,20 +201,27 @@ If you operate an on-premises GPU workstation or cloud instance (running vLLM, O
 Access the `/admin` console to manage the **Competence Matrix and Pipeline Splicer**:
 
 ### 4.1 Competence Matrix Diagnostics
-The system computes the Cartesian intersection between registered DAG roles (e.g., Intent Extraction, Multimodal Vision Parsing, Polish) and the active compute pool:
-- **🟢 Healthy**: 2 or more competent models available for the role (supports zero-latency automatic failover).
-- **🟡 Warning**: Exactly 1 competent model available (single point of failure).
-- **🔴 Critical Orphaned**: No active models satisfy the role's input/output modalities or operational tags.
+
+The matrix counts enabled models that match each role's modalities and capability tags. Two or more eligible models can provide standby candidates, one gives a single candidate, and zero requires a configuration change to enable templates that use the role. Use a test request to check endpoint availability. During execution, eligible standbys can run after a candidate fails or times out.
 
 ### 4.2 Linear Pipeline Splicer
-Administrators can compose custom multi-stage DAG pipelines with three built-in validation gates:
-- **Gate 1 (Modality Continuity Check)**: Verifies that adjacent stages have matching modality intersections (e.g., prevents an `audio` output from being fed directly to an `image` input without transcoding).
-- **Gate 2 (Active Model Availability Check)**: Verifies that every role in the pipeline has at least one active, healthy model registered.
-- **Gate 3 (Closed-Loop Topology & Priority Assignment)**: Calculates pipeline head/tail modalities and registers the verified template for dynamic user routing.
+
+Order distinct registered roles to create a template. The editor checks for a shared output and input modality between adjacent roles. Enabling a template also requires an eligible enabled model for each role. The template stores its inferred head and tail modalities. Arbitration checks the actual inputs and registry for each request.
 
 ---
 
 ## 5. Local Development & Automated Test Suites
+
+### Local Worker setup
+
+From the repository root, copy the sample to `wrangler.toml` if you do not already have a local configuration. Use `ENVIRONMENT = "development"` and set `FRONTEND_URL` to the local origin you intend to open, for example `http://localhost:8787`. Put local-only credentials such as `ADMIN_PASSWORD` and `JWT_SECRET` in `.dev.vars`. For account flows, use Turnstile test keys and configure an email sender if the flow requires it.
+
+```bash
+npx wrangler d1 migrations apply nanomesh-db --local
+npm run dev
+```
+
+Use your configured database name. For the automated suites below, inference is simulated.
 
 Run the local automated test suite before opening pull requests or deploying changes:
 
@@ -279,7 +248,3 @@ npm run dev
 - `tests/sqlite_state_closure_test.ts` applies the repository migrations to an in-memory SQLite database. It exercises actual unique constraints, transactions, concurrent updates, billing retries, session ownership and frozen-plan continuation. R2 and inference are simulated.
 
 Before shipping changes to media handling or inference, record browser and live-node checks separately. The scheduling matrix tests dispatch and continuation; WebGPU model loading, PDF rendering, Workers AI inference and the VPS gateway each require their corresponding runtime.
-
----
-
-> **Epilogue**: The architectural goal of NanoMesh is to **put operational control back into the hands of developers**. Whether for individual study, academic showcases, technical portfolio demonstrations, or internal multi-model dispatching in small teams, NanoMesh delivers enterprise-grade reliability and extensibility with minimal operational overhead.

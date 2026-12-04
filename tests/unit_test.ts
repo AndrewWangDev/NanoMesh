@@ -5241,22 +5241,23 @@ async function runUnitTests() {
   );
 
   // P1-1: Cache-busting ?v= version synchronization across HTML & Worker entries
-  const expectedAssetVer = "20261203-browser3";
+  const policyAssetVersion = "20261204-policy";
+  const browserAssetVersion = "20261203-browser3";
   const indexHtmlSrc = fs.readFileSync(path.join(process.cwd(), "public/index.html"), "utf8");
   const loginHtmlSrc = fs.readFileSync(path.join(process.cwd(), "public/login.html"), "utf8");
   const registerHtmlSrc = fs.readFileSync(path.join(process.cwd(), "public/register.html"), "utf8");
   const authJsSrc = fs.readFileSync(path.join(process.cwd(), "public/auth.js"), "utf8");
   assert.ok(
-    indexHtmlSrc.includes("/app.js?v=20261203-recovery") &&
-      indexHtmlSrc.includes(`/i18n-init.js?v=${expectedAssetVer}`) &&
-      loginHtmlSrc.includes(`/auth.js?v=${expectedAssetVer}`) &&
-      loginHtmlSrc.includes(`/i18n-init.js?v=${expectedAssetVer}`) &&
-      registerHtmlSrc.includes(`/auth.js?v=${expectedAssetVer}`) &&
-      registerHtmlSrc.includes(`/i18n-init.js?v=${expectedAssetVer}`) &&
-      authJsSrc.includes(`./i18n.js?v=${expectedAssetVer}`) &&
-      freshAppJs.includes(`./i18n.js?v=${expectedAssetVer}`) &&
-      freshAppJs.includes(`/local-runner.js?v=${expectedAssetVer}`) &&
-      localRunnerSource.includes(`./local-image-generation.js?v=${expectedAssetVer}`),
+    indexHtmlSrc.includes(`/app.js?v=${policyAssetVersion}`) &&
+      indexHtmlSrc.includes(`/i18n-init.js?v=${policyAssetVersion}`) &&
+      loginHtmlSrc.includes(`/auth.js?v=${policyAssetVersion}`) &&
+      loginHtmlSrc.includes(`/i18n-init.js?v=${policyAssetVersion}`) &&
+      registerHtmlSrc.includes(`/auth.js?v=${policyAssetVersion}`) &&
+      registerHtmlSrc.includes(`/i18n-init.js?v=${policyAssetVersion}`) &&
+      authJsSrc.includes(`./i18n.js?v=${policyAssetVersion}`) &&
+      freshAppJs.includes(`./i18n.js?v=${policyAssetVersion}`) &&
+      freshAppJs.includes(`/local-runner.js?v=${browserAssetVersion}`) &&
+      localRunnerSource.includes(`./local-image-generation.js?v=${browserAssetVersion}`),
     "The updated app and unchanged browser dependencies must use their expected cache versions"
   );
 

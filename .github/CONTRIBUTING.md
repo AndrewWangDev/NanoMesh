@@ -6,45 +6,18 @@ First off, thank you for taking the time to contribute to NanoMesh! Projects lik
 
 By participating in this project, you agree to abide by our [Code of Conduct](CODE_OF_CONDUCT.md).
 
-## Getting Started
+## Getting started
 
-### Prerequisites
+Use Node.js 22.12.0 or later and npm. For browser inference changes, test with a browser and device that support the model's WebGPU or Wasm requirements.
 
-- **Node.js**: `v20.x` LTS or later
-- **npm**: `v9.x` or later
-- **Cloudflare Wrangler CLI**: `v3.x` (`npm install -g wrangler`)
-- **Modern Browser**: Chrome 113+ or Edge 113+ with WebGPU enabled (for browser node testing)
+1. Fork and clone the repository, then run `npm ci` from the cloned root. The project scripts use the lockfile's Wrangler version.
+2. Follow the [local development guide](../DEPLOY.md#local-worker-setup) to copy the example config, set local secrets and apply migrations to local D1.
+3. Run the checks relevant to your change.
 
-### Local Development Setup
-
-1. **Fork and Clone**:
    ```bash
-   git clone https://github.com/<your-username>/nanomesh.git
-   cd nanomesh
-   ```
-
-2. **Install Dependencies**:
-   ```bash
-   npm ci
-   ```
-
-3. **Configure Local Environment**:
-   Create a `.dev.vars` file in the project root for local testing secrets:
-   ```env
-   JWT_SECRET="local-dev-jwt-secret-key-32-chars-min"
-   TURNSTILE_SECRET_KEY="1x0000000000000000000000000000000AA"
-   ADMIN_PASSWORD="local-test-password"
-   ```
-
-4. **Run Local Dev Gateway**:
-   ```bash
-   npm run dev
-   ```
-   Wrangler will launch the local worker and expose static assets on `http://localhost:8787`.
-
-5. **Type Checking & Static Analysis**:
-   ```bash
-   npx tsc --noEmit
+   npm run typecheck:all
+   npm run lint
+   npm test
    ```
 
 ## Development Workflow & Branching Strategy
@@ -69,6 +42,6 @@ By participating in this project, you agree to abide by our [Code of Conduct](CO
 
 3. **Pull Request Guidelines**:
    - Ensure your branch is rebased onto the latest `master`.
-   - Run `npx tsc --noEmit` locally and confirm there are **0 errors**.
+   - Record the local checks and affected flows you verified.
    - Fill out the provided [Pull Request Template](PULL_REQUEST_TEMPLATE.md).
    - Ensure atomic transactions and fail-closed security properties for any credit settlement or gateway routing changes.

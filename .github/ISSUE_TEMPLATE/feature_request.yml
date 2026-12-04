@@ -12,7 +12,7 @@ body:
     attributes:
       label: "Problem or Motivation"
       description: "Is your proposal related to a performance bottleneck, missing model tier, or workflow limitation?"
-      placeholder: "e.g., The linear pipeline cannot currently execute fan-out parallel branches..."
+      placeholder: "e.g., I need to compare results from two independently configured roles."
     validations:
       required: true
   - type: textarea

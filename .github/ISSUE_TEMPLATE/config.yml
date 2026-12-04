@@ -1,8 +1,8 @@
 blank_issues_enabled: false
 contact_links:
   - name: "🔒 Report a Security Vulnerability"
-    url: "https://github.com/AndrewWangDev/nanomesh/security/advisories/new"
-    about: "Please report potential security vulnerabilities privately."
+    url: "https://github.com/AndrewWangDev/NanoMesh/blob/master/.github/SECURITY.md"
+    about: "Find the email address for confidential security reports."
   - name: "💬 Community RFC & Discussions"
     url: "https://github.com/AndrewWangDev/nanomesh/discussions"
     about: "Ask questions, share thoughts, or discuss future architecture."

@@ -1,8 +1,8 @@
 ================================================================================
 [ARCHIVED HISTORICAL DESIGN DRAFT / 历史架构设计草稿]
 This document is an unformatted early draft preserved strictly for historical context.
-For active production architecture, routing mechanisms, and API contracts,
-please refer to README.md and DEPLOY.md in the repository root.
+For current routing and API behavior, read docs/engineering.md or
+docs/engineering.zh-CN.md. For deployment, read DEPLOY.md or DEPLOY_zh.md.
 ================================================================================
 
 NanoMesh

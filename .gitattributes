@@ -1,0 +1,3 @@
+/public/vendor/float16/LICENSE -text
+/public/vendor/transformers/LICENSE.* -text
+/public/vendor/transformers/ThirdPartyNotices.onnxruntime.txt -text

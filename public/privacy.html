@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="zh-CN">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
@@ -41,56 +41,68 @@
   <main class="legal-main">
     <header class="legal-hero">
       <h1 class="legal-title" data-i18n="privacy.title">NanoMesh 隐私政策</h1>
-      <div class="legal-meta" data-i18n="privacy.updated">最后更新日期：2026-10-05</div>
+      <div class="legal-meta" data-i18n="privacy.updated">文案修订日期：2026-12-04</div>
     </header>
 
     <!-- Section 1 -->
     <section>
-      <h2 class="legal-section-h2" data-i18n="privacy.sec1.title">一、 隐私保护承诺</h2>
+      <h2 class="legal-section-h2" data-i18n="privacy.sec1.title">一、适用范围</h2>
       <p class="legal-p" data-i18n="privacy.sec1.desc">
-        NanoMesh 致力于保护您的数字隐私，我们坚持“数据最小化”原则，仅收集维持系统运行所必需的最少个人信息。我们承诺，绝对不会出于广告目的向任何第三方出售您的信息。
+        本政策说明 nano.andrewwangdev.com 托管服务如何处理账号、工作流和会话数据。自托管实例的数据处理安排由其运营者说明。
       </p>
     </section>
 
     <!-- Section 2 -->
     <section>
-      <h2 class="legal-section-h2" data-i18n="privacy.sec2.title">二、 我们收集的信息</h2>
-      <p class="legal-p" data-i18n="privacy.sec2.lead">为了保障系统的正常运行与安全，我们会收集以下数据：</p>
+      <h2 class="legal-section-h2" data-i18n="privacy.sec2.title">二、处理的数据及用途</h2>
+      <p class="legal-p" data-i18n="privacy.sec2.lead">我们使用以下数据提供账号、任务执行、历史同步和积分结算，并防止滥用。</p>
 
       <h3 class="legal-section-h3" data-i18n="privacy.sec2.item1.title">身份验证数据</h3>
       <p class="legal-p" data-i18n="privacy.sec2.item1.desc">
-        邮箱地址、GitHub ID、Google ID等。（用于账号注册与登录授权）
+        邮箱、第三方登录标识，以及你选择启用的登录凭据，用于注册、登录和恢复访问。使用 GitHub 或 Google 登录时会与该提供方交换登录所需信息。电子邮件验证码由 Resend 发送。
       </p>
 
       <h3 class="legal-section-h3" data-i18n="privacy.sec2.item2.title">安全与防滥用数据</h3>
       <p class="legal-p" data-i18n="privacy.sec2.item2.desc">
-        人机验证状态、IP 地址、浏览器环境信息等。（用于防范恶意攻击与刷量拦截）
+        账号验证可能使用 Cloudflare Turnstile 处理人机验证信息。服务使用连接信息（如 IP 地址）和请求记录防止滥用。
       </p>
 
       <h3 class="legal-section-h3" data-i18n="privacy.sec2.item3.title">核心服务数据</h3>
       <p class="legal-p" data-i18n="privacy.sec2.item3.desc">
-        基础个人资料、用户提交的提示词、主动上传作为附件的文件、以及开发者主动上传的模型权重与元数据等。
+        服务处理基本个人资料、提示词、附件、模型生成内容，以及执行和积分记录，用于完成任务、续接对话、保存历史和结算。
+      </p>
+      <h3 class="legal-section-h3" data-i18n="privacy.sec2.inference.title">推理与数据接收方</h3>
+      <p class="legal-p" data-i18n="privacy.sec2.inference.desc">
+        浏览器模型在设备上运行，并与 Worker 交换任务输入和结果。云端编排及推理可将当前任务所需的提示词、附件或历史内容发送给 Cloudflare Workers AI，或发送给该岗位选用的远程推理服务，例如配置后的 Gemini 或兼容 API。
+      </p>
+      <h3 class="legal-section-h3" data-i18n="privacy.sec2.storage.title">服务端存储与浏览器副本</h3>
+      <p class="legal-p" data-i18n="privacy.sec2.storage.desc">
+        服务使用 Cloudflare D1 保存账号、历史和运行记录，并使用 R2 保存附件、头像和生成的媒体。浏览器也会保存本地历史和待同步记录。你可以通过浏览器设置清除本站数据，这也会清除仍未同步的本地记录。
       </p>
     </section>
 
     <!-- Section 3 -->
     <section>
-      <h2 class="legal-section-h2" data-i18n="privacy.sec3.title">三、 您的权利与数据管理</h2>
-      <p class="legal-p" data-i18n="privacy.sec3.lead">您对自己的数据拥有查看、更正、删除的权利。</p>
+      <h2 class="legal-section-h2" data-i18n="privacy.sec3.title">三、管理账号与数据</h2>
+      <p class="legal-p" data-i18n="privacy.sec3.lead">你可以在设置中管理个人资料和登录方式，也可通过下方邮箱提出隐私请求。</p>
 
       <h3 class="legal-section-h3" data-i18n="privacy.sec3.item1.title">查看与更正</h3>
       <p class="legal-p" data-i18n="privacy.sec3.item1.desc">
-        您可以随时在 设置 - 账号信息 页面中查看或更正您的个人资料。
+        在「设置 → 账号信息」查看或更正个人资料。
       </p>
 
       <h3 class="legal-section-h3" data-i18n="privacy.sec3.item2.title">授权管理</h3>
       <p class="legal-p" data-i18n="privacy.sec3.item2.desc">
-        您可以随时在设置页解除绑定的第三方账号（如 GitHub / Google OAuth 解绑）。
+        如果账号还有其他可用的登录方式，可在设置中解除 GitHub 或 Google 等第三方账号绑定。
       </p>
 
       <h3 class="legal-section-h3" data-i18n="privacy.sec3.item3.title">账号注销</h3>
       <p class="legal-p" data-i18n="privacy.sec3.item3.desc">
-        您可以在 设置 - 账号信息 的底部选择注销账号。注销成功后，我们将在 24 小时内删除或匿名化您的个人信息。为维护系统正常运行、或相关法律法规有额外的存储期限约束的，我们将在保存期限结束后进行删除或匿名化。
+        可在「设置 → 账号信息」申请注销。如有尚待结算的积分预占，需等待结算。注销会停用账号、清空剩余积分、移除服务端会话历史，并启动附件和头像清理。云端文件清理失败时会留待重试。
+      </p>
+      <h3 class="legal-section-h3" data-i18n="privacy.sec3.retained.title">注销后的记录</h3>
+      <p class="legal-p" data-i18n="privacy.sec3.retained.desc">
+        服务保留部分记账记录，以及用于限制原邮箱或第三方账号短期重新注册的哈希记录。浏览器中的本地副本由你通过本站数据设置清除。关于某类数据的处理状态或保留情况，可使用下方邮箱联系。
       </p>
     </section>
 
@@ -98,7 +110,7 @@
     <section>
       <h2 class="legal-section-h2" data-i18n="privacy.sec4.title">四、 联系我们</h2>
       <p class="legal-p">
-        <span data-i18n="privacy.sec4.desc">有关隐私与数据合规的请求，请联系我们的隐私保护团队：</span>
+        <span data-i18n="privacy.sec4.desc">如需查询个人数据的处理情况或提出隐私请求，请联系：</span>
         <a href="mailto:privacy@andrewwangdev.com" class="legal-email-link">privacy@andrewwangdev.com</a>
       </p>
     </section>
@@ -110,6 +122,6 @@
     </div>
   </main>
 
-  <script type="module" src="/privacy.js?v=20261203-browser3"></script>
+  <script type="module" src="/privacy.js?v=20261204-policy"></script>
 </body>
 </html>

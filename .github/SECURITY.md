@@ -1,41 +1,13 @@
-# Security Policy
+# Security policy
 
-NanoMesh takes the security of our distributed AI orchestration runtime and our community seriously. We appreciate your efforts to responsibly disclose vulnerabilities.
+## Supported code
 
-## Supported Versions
+Security fixes land on the `master` branch. Include the affected commit or deployment when reporting an issue.
 
-Only the latest release on the `master` branch receives active security updates:
+## Private reports
 
-| Version | Supported          |
-| ------- | ------------------ |
-| 1.0.x (master) | :white_check_mark: |
-| < 1.0.0 | :x:                |
+Email [me@andrewwangdev.com](mailto:me@andrewwangdev.com), using `[SECURITY] NanoMesh` in the subject. Use this private channel for vulnerability reports.
 
-## Reporting a Vulnerability
+Include the affected component and version, observed behavior, impact, and any relevant redacted logs. Remove credentials, personal data and private attachments from the report.
 
-**Please do NOT report security vulnerabilities through public GitHub issues, discussions, or social channels.**
-
-Instead, please report potential security vulnerabilities through one of the following private channels:
-
-1. **GitHub Private Vulnerability Reporting (Recommended)**:  
-   Navigate to the **Security** tab of this repository, click **Advisories**, and then click **Report a vulnerability**.
-2. **Security Contact Email**:  
-   Send details and reproduction steps to:
-   - **Email**: `me@andrewwangdev.com`
-   - **Subject**: `[SECURITY VULNERABILITY] NanoMesh - <Brief Summary>`
-
-### What to Include in Your Report
-
-To help us triage and resolve the issue efficiently, please include:
-- A clear description of the vulnerability and its potential impact.
-- Step-by-step reproduction instructions or a minimal Proof of Concept (PoC).
-- The affected component (e.g., Gateway WebAuthn, Edge Dispatcher, WebGPU Browser Engine, D1 Settlement).
-- Any proposed remediations or patches if available.
-
-## Our Security Response Process
-
-- **Acknowledgement & Triage**: We strive to acknowledge receipt of your vulnerability report as soon as possible. Rather than committing to rigid arbitrary timeframes (such as 24 or 48 hours), our maintainers prioritize and investigate confirmed vulnerabilities promptly and thoroughly.
-- **Coordination & Patching**: Once confirmed, a fix will be developed and verified in a private security fork.
-- **Responsible Disclosure**: A public Security Advisory and CVE (if applicable) will be published alongside the patch release. We will gladly credit the reporter in release notes unless requested to remain anonymous.
-
-Thank you for helping keep NanoMesh and its users safe!
+The maintainers review reports, assess impact, and coordinate remediation and disclosure with the reporter. If you prefer to remain anonymous in an advisory, include that preference in your report.

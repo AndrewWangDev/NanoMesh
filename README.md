@@ -61,7 +61,7 @@ The Worker coordinates orchestration. D1 stores workflow metadata, run state, re
 3. **Rank** eligible models using semantic anchors, rating, context headroom, tier preference and deterministic session jitter.
 4. **Execute** a resolved plan with primary and eligible standby models; stream events, then commit the authoritative result.
 
-Each workflow dynamically selects the compute tiers best suited to its requirements.
+Each workflow selects compute tiers based on role requirements and model availability.
 
 [Read the engineering notes →](docs/engineering.md)
 

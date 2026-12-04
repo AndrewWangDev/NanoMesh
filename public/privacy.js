@@ -1,5 +1,6 @@
-import { init, setLocale, getLocale } from './i18n.js?v=1791660000000';
+import { init, setLocale, getLocale } from './i18n.js?v=20261204-policy';
 init();
+document.documentElement.lang = getLocale() === 'zh' ? 'zh-CN' : 'en';
 
 // Back navigation
 const backBtn = document.getElementById('legal-back-btn');
@@ -42,5 +43,6 @@ if (langBtn) {
   langBtn.addEventListener('click', () => {
     const nextLang = getLocale() === 'zh' ? 'en' : 'zh';
     setLocale(nextLang);
+    document.documentElement.lang = nextLang === 'zh' ? 'zh-CN' : 'en';
   });
 }

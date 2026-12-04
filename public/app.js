@@ -3,7 +3,7 @@ import {
   t, setLocale, getLocale, 
   getCompactRoleName, getCompactModelName, 
   getCompactIntentName, getCompactArbitrationText
-} from './i18n.js?v=20261203-browser3';
+} from './i18n.js?v=20261204-policy';
 
 function localToast(message, type = 'error') {
   const container = document.getElementById('toast-container');

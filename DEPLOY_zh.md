@@ -1,14 +1,12 @@
-# 🚀 NanoMesh (灵微络) 开源自托管部署指南
+# NanoMesh 自托管部署指南
 
-> **NanoMesh** 是一个基于 Cloudflare 边缘计算（Workers + D1 + R2 + Workers AI）与浏览器端侧计算（WebGPU）构建的**轻·中·重多能级分布式模型仲裁与流式调度引擎**。
->
-> 本项目定位为**“人人皆可独立部署的调度与执行中枢”**，而非承担庞大集中式流量的中心化云服务。开发者或团队 Fork 本仓库后，可以零成本或极低成本快速拉起专属的私有 AI 编排平台。
+在自己的 Cloudflare 账户中部署 NanoMesh，并在 `/admin` 配置模型、模板和推理端点。
 
 ---
 
 ## 目录
 - [一、 架构设计与生态定位](#一-架构设计与生态定位)
-- [二、 15 分钟极速边缘部署](#二-15-分钟极速边缘部署)
+- [二、 Cloudflare 部署](#二-cloudflare-部署)
 - [三、 三级算力节点自托管实战手册](#三-三级算力节点自托管实战手册)
   - [1. 轻节点 (Light Node - Browser WebGPU)](#1-轻节点-light-node---browser-webgpu)
   - [2. 中节点 (Medium Node - Workers AI Edge)](#2-中节点-medium-node---workers-ai-edge)
@@ -20,40 +18,32 @@
 
 ## 一、 架构设计与生态定位
 
-### 1. 为什么是“调度中枢”而非“中心化平台”？
-传统的中心化大模型服务（如各类聚合 API 平台）面临三大困境：
-1. **沉重的自建算力成本**：高昂的 GPU 服务器租金（每月数十至数百美元）与网络带宽；
-2. **边缘无状态并发写锁冲突**：中心化数据库在维护实时并发连接时，易产生大量跨区网络往返时延（RTT）与锁争用；
-3. **平台与用户利益绑定过深**：一旦开放用户上传模型与审核，需要承担安全合规审查与滥用风险。
+- **端侧浏览器**通过 WebGPU 或 Wasm 在用户设备上运行兼容模型。
+- **边缘节点**通过 Worker 绑定调用 Workers AI。
+- **远程节点**通过支持的协议接入自建 HTTPS 推理网关或商用 API。
 
-### 2. NanoMesh 的去中心化解决方案 (Tailscale-style Distributed Architecture)
-NanoMesh 采用 **轻·中·重分级算力拓扑** 与 **无状态流量塑形体系**：
-- **轻节点（端侧）**：把小参数模型（如 SmolLM2-135M, Qwen2.5-0.5B）直接下发给用户浏览器，利用客户端 WebGPU 硬件加速完成端侧推理，**0 服务器成本，0 算力费用**；
-- **中节点（边缘）**：直接接入 Cloudflare 全球 300+ 机房的 Workers AI 原生算力，就近就地完成文本分析、嵌入向量生成（`bge-m3`）与通用多模态理解；
-- **重节点（外部）**：将重度推理（如 DeepSeek-R1、Llama-3.3-70B、Gemini-1.5-Pro）解耦为标准化协议接口。你可以接入自己闲置的 VPS / GPU 算力，也可直接填入 Google AI Studio 或 OpenAI 兼容 API Key。
-- **Fork 实例完全自主管理**：Fork 仓库后，你就是自己集群的管理员（`/admin`），无需依赖任何第三方中继后端，成本完全可控。
+Worker 协调工作流，D1 保存工作流状态和积分账本，R2 保存上传及生成的媒体。部署成本取决于实际配置和用量。
 
 ---
 
-## 二、 15 分钟极速边缘部署
+## 二、 Cloudflare 部署
 
-### 前置环境准备
-- [Node.js 22.12.0 或更高版本 (推荐 Node.js 22 LTS)](https://nodejs.org/)
-- [Cloudflare 免费账户](https://dash.cloudflare.com/)
-- 本地安装 Cloudflare CLI 工具 Wrangler：
-  ```bash
-  npm install -g wrangler
-  wrangler login
-  ```
+### 前置环境
 
----
+- [Node.js 22.12.0 或更新版本](https://nodejs.org/)及 npm。
+- 可使用 Workers、D1、R2 和 Workers AI 的 [Cloudflare 账户](https://dash.cloudflare.com/)。
+- 与站点对应的 Turnstile 组件，以及通过验证的 Resend 发信地址。
 
-### Step 1: 克隆仓库与安装依赖
+### Step 1: 克隆、安装依赖并登录
+
 ```bash
 git clone https://github.com/AndrewWangDev/NanoMesh.git
-cd NanoMesh/NanoMesh-Frontend
-npm install
+cd NanoMesh
+npm ci
+npx wrangler login
 ```
+
+下文使用锁文件安装的 Wrangler 版本。
 
 ---
 
@@ -62,7 +52,7 @@ npm install
 
 ```bash
 # 1. 创建 D1 数据库 (名称推荐: nanomesh-db)
-wrangler d1 create nanomesh-db
+npx wrangler d1 create nanomesh-db
 
 # 终端将输出类似如下信息，请记录下 database_id：
 # [[d1_databases]]
@@ -71,47 +61,17 @@ wrangler d1 create nanomesh-db
 # database_id = "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
 
 # 2. 创建 R2 资产存储桶 (名称推荐: nanomesh-assets)
-wrangler r2 bucket create nanomesh-assets
+npx wrangler r2 bucket create nanomesh-assets
 ```
 
 ---
 
 ### Step 3: 配置 `wrangler.toml`
-复制示例配置文件并填入真实 ID：
+以 [`wrangler.toml.example`](wrangler.toml.example) 为起点。Bash 使用 `cp wrangler.toml.example wrangler.toml`，PowerShell 使用 `Copy-Item wrangler.toml.example wrangler.toml`。已有部署时，可将相关设置合并到现有配置。
 
-```bash
-cp wrangler.toml.example wrangler.toml
-```
-
-编辑 `wrangler.toml`：
-```toml
-name = "nanomesh-frontend"
-main = "src/index.ts"
-compatibility_date = "2024-09-23"
-compatibility_flags = ["nodejs_compat"]
-
-[assets]
-directory = "./public"
-binding = "ASSETS"
-
-[ai]
-binding = "AI"
-
-[[d1_databases]]
-binding = "DB"
-database_name = "nanomesh-db"
-database_id = "填入你刚刚生成的 database_id"  # <-- 替换此处
-
-[[r2_buckets]]
-binding = "R2"
-bucket_name = "nanomesh-assets"
-
-[vars]
-ENVIRONMENT = "production"                                # 运行环境标识 (生产环境下强制要求独立持久化盐)
-TURNSTILE_SITE_KEY = "你的_Cloudflare_Turnstile_Site_Key"  # 用于防刷人机验证
-RESEND_FROM_EMAIL = "noreply@yourdomain.com"              # 验证码发信邮箱
-FRONTEND_URL = "https://nano.yourdomain.com"              # 你的前端访问完整域名
-```
+- 填入实际的 Worker 名称、D1 数据库名称和 ID、R2 存储桶名称。保留 `DB`、`R2`、`AI`、`ASSETS` 绑定及 `run_worker_first = true`。
+- 按站点配置 `TURNSTILE_SITE_KEY`、`RESEND_FROM_EMAIL` 和 `FRONTEND_URL`。
+- 若仅通过自定义域名提供服务，绑定域名后设置 `workers_dev = false`，并单独检查预览地址。
 
 ### 结算恢复与可选的附件清理
 
@@ -126,10 +86,11 @@ FRONTEND_URL = "https://nano.yourdomain.com"              # 你的前端访问�
 ### Step 4: 执行全量数据库迁移
 将项目数据架构与内置独立岗位、流水线同步到远程 D1 数据库：
 
+先用 `npx wrangler d1 migrations list nanomesh-db --remote` 查看待应用项，并将示例名称替换为配置中的数据库名称。
+
 ```bash
 npx wrangler d1 migrations apply nanomesh-db --remote
 ```
-*(确认提示按 `y` 即可，系统将自动依次执行 `0001` 到 `0023` 的全部结构与种子数据迁移)*
 
 ---
 
@@ -138,29 +99,29 @@ npx wrangler d1 migrations apply nanomesh-db --remote
 
 ```bash
 # 管理员控制台登录强密码 (必填)
-wrangler secret put ADMIN_PASSWORD
+npx wrangler secret put ADMIN_PASSWORD
 
 # 用户身份认证与会话签发 JWT 密钥 (至少 32 字符随机串, 必填)
-wrangler secret put JWT_SECRET
+npx wrangler secret put JWT_SECRET
 
-# 外部重节点 (VPS) 动态通信签名专用密钥 (自建 VPS 算力集群时必填，切勿与 JWT_SECRET 复用)
-wrangler secret put HEAVY_JWT_SECRET
+# 外部重节点 (VPS) 动态通信签名专用密钥 (节点选择 jwt_ephemeral 且无节点专用密钥时使用)
+npx wrangler secret put HEAVY_JWT_SECRET
 
 # Cloudflare Turnstile 密钥 (必填)
-wrangler secret put TURNSTILE_SECRET_KEY
+npx wrangler secret put TURNSTILE_SECRET_KEY
 
 # Resend 邮件服务 API Key (用于发送邮箱注册验证码, 必填)
-wrangler secret put RESEND_API_KEY
+npx wrangler secret put RESEND_API_KEY
 
 # Cloudflare 账户与 R2 S3 鉴权凭证 (用于轻节点模型上传与多模态素材传输, 必填)
 # (注：系统已支持 Cloudflare_Account_ID 与全大写 CLOUDFLARE_ACCOUNT_ID 双向容错兼容)
-wrangler secret put Cloudflare_Account_ID
-wrangler secret put R2_ACCESS_KEY_ID
-wrangler secret put R2_SECRET_ACCESS_KEY
+npx wrangler secret put Cloudflare_Account_ID
+npx wrangler secret put R2_ACCESS_KEY_ID
+npx wrangler secret put R2_SECRET_ACCESS_KEY
 
 # 敏感数据持久化专用盐值 (用于礼品卡哈希与账号注销墓碑哈希派生，至少 32 字符随机串, 生产环境必填)
-# (重要：切勿与 JWT_SECRET 复用！独立盐值可确保日常轮转 JWT 密钥时，已存礼品卡和注销冷静期哈希永久有效)
-wrangler secret put PERSISTENT_DATA_SALT
+# (重要：切勿与 JWT_SECRET 复用！独立盐值可确保日常轮转 JWT 密钥时，现有兑换码和注销标记仍可继续识别)
+npx wrangler secret put PERSISTENT_DATA_SALT
 ```
 
 ---
@@ -169,12 +130,12 @@ wrangler secret put PERSISTENT_DATA_SALT
 ```bash
 npm run deploy
 ```
-部署成功后，控制台将输出你的 Worker 线上访问地址（例如 `https://nanomesh-frontend.your-username.workers.dev`）。
+部署后打开本次配置的 Worker 地址或自定义域名。
 
 ---
 
 ### Step 7: (推荐) 配置 Cloudflare WAF 全网全局频控 (Rate Limiting)
-NanoMesh 采用分层防御模型：Worker 内部运行 L1 零延迟防抖限流，并通过 D1 数据库执行原子扣费保障经济安全。针对全网跨机房的恶意调用与 DDoS 缓解，推荐在 Cloudflare Dashboard 中开启 WAF 规则：
+Worker 对部分 API 操作实施限流。需要额外的流量控制时，可在 Cloudflare 控制台配置 WAF，并按实际用量调整以下示例。
 - **入口路径**：`/api/chat*` 及 `/api/auth/*`
 - **限频规则**：限制同一 IP 每 10 秒不超过 20 次请求，超出时执行 Cloudflare 托管质询（Managed Challenge）或拦截。
 
@@ -187,18 +148,19 @@ NanoMesh 采用分层防御模型：Worker 内部运行 L1 零延迟防抖限流
 启用部署所需的模型和模板，确认每个必需岗位都有胜任模型。在节点管理中配置模型的积分费率，并另行核对供应商费用。
 
 ### 1. 轻节点 (Light Node - Browser WebGPU)
-- **原理**：浏览器从 R2 等配置的来源下载未缓存的权重，并在用户设备上运行推理。工作流编排、续接和保存结果仍需连接 Worker。
-- **配置步骤**：
-  1. 在管理员面板选择 **“部署新算力节点”**；
-  2. **能级目标**：选择 `端侧浏览器 (WebGPU/WASM)`；
-  3. **模型标识**：填写如 `browser-qwen-0.5b`；
-  4. **权重分发**：点击“上传模型权重”，将你的 ONNX 模型文件上传到 R2（系统会自动存放在 `models/light/` 并生成带强缓存的免鉴权公开下载链接）；
-  5. 点击保存，系统即刻在端侧可用模型列表中激活该节点。
+
+1. 在 `/admin` 新增算力节点，选择「端侧浏览器（WebGPU/WASM）」。
+2. 填写唯一的 NanoMesh 模型 ID。在端点栏填写 Hugging Face 模型仓库 ID，例如 `onnx-community/SmolLM2-135M-Instruct-ONNX-GQA`。
+3. 选择包含任务所需 Transformers.js 配置、分词器或处理器及 ONNX 文件的仓库。按实际能力填写输入、输出模态和能力标签。
+4. 通用浏览器模型可填写完整的 40 位 Hugging Face 提交 SHA。内置 Janus 文生图使用 [`local-image-generation.js`](public/local-image-generation.js) 固定的版本。
+5. 保存并启用模型后，检查它是否出现在目标岗位的胜任模型列表。
+
+浏览器下载尚未缓存的模型文件并在本地推理。Worker 协调执行、续接和结果保存。独立的模型上传接口可通过公开链接提供 `models/light/` 下的文件。浏览器节点注册使用 Hugging Face 仓库 ID。托管权重前请核对 [NOTICE](NOTICE) 和上游许可中的再分发条款。
 
 ---
 
 ### 2. 中节点 (Medium Node - Workers AI Edge)
-- **原理**：零维护成本，直接调用 Cloudflare 边缘计算原生托管的 AI 模型。
+Worker 通过 Workers AI 绑定调用模型。当前可用模型请查阅 [Workers AI 模型目录](https://developers.cloudflare.com/workers-ai/models/)。
 - **配置步骤**：
   1. 点击 **“部署新算力节点”**；
   2. **能级目标**：选择 `Cloudflare 边缘就近 (Workers AI)`；
@@ -217,10 +179,10 @@ NanoMesh 统一抽象了标准化协议接口，支持自建算力与第三方�
 
 #### 形态 A：接入商业大模型 API（如 Google AI Studio / DeepSeek）
 1. **接口协议格式**：
-   - 若使用 Google Gemini：选择 `Google AI Studio (Gemini REST)`，终端地址填入 `https://generativelanguage.googleapis.com/v1beta`；
+   - 接入 Google Gemini 时选择 `Google AI Studio (Gemini REST)`，填入 `https://generativelanguage.googleapis.com/v1beta/models/<model-id>`，并替换为实际可用的模型标识。NanoMesh 会追加生成方法。
    - 若使用 DeepSeek / OpenAI 兼容接口：选择 `OpenAI 兼容协议 (/v1/chat/completions)`，终端地址填入如 `https://api.deepseek.com/v1/chat/completions`；
 2. **鉴权方式**：选择 `静态 Bearer 令牌 (API Key)`；
-3. **认证凭据**：填入你的 API Key（**前端查询时系统会自动遮罩为 `••••••••`，杜绝凭据泄露**）；
+3. 填入 API Key。管理页面查看节点时会遮罩已配置的密钥。
 4. 保存后，该节点即可作为复杂任务的保底算力。
 
 #### 形态 B：接入自家 VPS / 私网 GPU 服务器
@@ -230,7 +192,7 @@ NanoMesh 统一抽象了标准化协议接口，支持自建算力与第三方�
    *(注意：NanoMesh 内置 SSRF 防御守卫，禁止填写 `127.0.0.1` 或内网私有 IP)*
 3. **鉴权方式**：选择 `动态短期 JWT 凭据 (jwt_ephemeral)`；
 4. **认证凭据**：填入该节点的私有通信密钥（或在 Step 5 配置全局 `HEAVY_JWT_SECRET`）；
-5. **工作机制**：NanoMesh 调度器向你的 VPS 发起调用时，会根据请求体实时计算 SHA-256 摘要，并利用专用密钥即时签发 60 秒有效期的防篡改、防重放 JWT（通过 `Authorization: Bearer <Token>` 传递），你的 VPS 只需简单校验该 JWT 即可确保请求来源可信（系统严禁复用 `JWT_SECRET` 内部主密钥）。
+5. NanoMesh 通过 `Authorization: Bearer <token>` 发送签名 JWT。令牌有效期为 60 秒，携带请求体的 SHA-256 摘要和唯一的 `jti`。接收网关负责校验签名、过期时间和请求体摘要，并在令牌有效期内拒绝重复使用的 `jti`。
 
 ---
 
@@ -238,21 +200,28 @@ NanoMesh 统一抽象了标准化协议接口，支持自建算力与第三方�
 
 访问 `/admin` 控制台，进入 **“工序胜任度矩阵与流水线拼装”** 模块：
 
-### 1. 胜任度健康矩阵诊断 (Competence Matrix)
-系统自动对数据库中的独立岗位（如“意图理解”、“视觉多模态解析”、“语义润色”）与活跃节点池进行笛卡尔积能力交集计算：
-- **🟢 胜任充裕 (Healthy)**：该岗位拥有 2 个以上可胜任模型（具备故障透明容灾转移能力）；
-- **🟡 单点风险 (Warning)**：该岗位仅有 1 个胜任模型；
-- **🔴 孤儿岗位 (Critical Orphaned)**：该岗位在当前节点池中缺少可用模型，需补充对应模态节点。
+### 1. 岗位胜任度矩阵
 
-### 2. 线性流水线拼接器 (Linear Pipeline Splicer)
-管理员可以自由挑选岗位，按需拼接全新工作流，系统内置**三大安全与语法门禁**：
-- **门禁 1 (模态断裂硬校验)**：检查相邻两工序的模态交集。若前一工序输出 `[audio]`，后一工序要求输入 `[image]`，系统实时阻断并给出精准错误指引。
-- **门禁 2 (胜任模型在存校验)**：检查链路中的所有工序是否至少拥有 1 个在存活跃模型，严禁保存空转流水线。
-- **门禁 3 (合法闭环入库与优先级赋权)**：校验通过后，自动计算整条链路的头尾模态，生成可供前端直接调度的 DAG 工作流模板。
+矩阵统计输入输出模态和能力标签符合岗位要求的启用模型。两个或更多模型可提供备选，一个模型表示只有单个候选，零个模型时需先更新节点配置再启用依赖该岗位的模板。端点是否可用需通过实际请求验证。候选失败或超时后，可以尝试符合条件的备选模型。
+
+### 2. 线性模板编排
+
+管理员选择不同的已注册岗位并排序。保存时校验相邻岗位的输出与输入模态是否有交集。启用时，每个岗位还需要至少一个胜任的启用模型。模板记录推导出的头尾模态，每次请求由仲裁根据实际输入与注册表判断能否执行。
 
 ---
 
 ## 五、 本地开发与全量测试套件
+
+### 本地 Worker 配置
+
+若尚未配置，从仓库根目录复制示例为 `wrangler.toml`。设置 `ENVIRONMENT = "development"`，并将 `FRONTEND_URL` 填为实际打开的本地来源，例如 `http://localhost:8787`。`.dev.vars` 存放本地专用的 `ADMIN_PASSWORD`、`JWT_SECRET` 等密钥。测试账号流程时使用 Turnstile 测试凭据，并根据流程配置邮件发件人。
+
+```bash
+npx wrangler d1 migrations apply nanomesh-db --local
+npm run dev
+```
+
+数据库名称以本地配置为准。下列自动化套件使用模拟推理。
 
 在本地开发调试或提交 PR 之前，可运行本地全量自动化测试：
 
@@ -279,7 +248,3 @@ npm run dev
 - `tests/sqlite_state_closure_test.ts` 将仓库迁移应用到内存 SQLite，验证真实唯一约束、事务、并发更新、结算重试、会话占用和冻结计划续接。该套件使用模拟 R2 和推理。
 
 发布媒体处理或推理相关改动前，分别记录浏览器和真实节点的检查结果。调度矩阵验证指派和续接；WebGPU 模型加载、PDF 渲染、Workers AI 推理和 VPS 网关各自需要对应环境的实测。
-
----
-
-> **结语**：NanoMesh 架构的设计理念在于**“把控制权还给开发者”**。无论是单人学习、课程设计成果展示、求职简历作品，还是小型团队内部自建多模型调度中枢，NanoMesh 都能以最小的运维开销提供卓越的可靠性与扩展性。

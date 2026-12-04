@@ -1,50 +1,56 @@
 NanoMesh
 Copyright (c) 2026 Andrew Wang Dev and NanoMesh Contributors.
 
-This product includes software developed as part of the NanoMesh Project
-(https://github.com/AndrewWangDev/nanomesh).
+NanoMesh source code is distributed under the MIT License. See LICENSE.
+Project source: https://github.com/AndrewWangDev/NanoMesh
 
-========================================================================
-Open Source License & Third-Party AI Model Attribution Notice
-========================================================================
+Browser distribution
+--------------------
 
-1. Open-Source Engine License
-   NanoMesh is distributed under the MIT License. A copy of the license is
-   included in the LICENSE file.
+The version and source of each tracked browser runtime artifact are recorded
+in scripts/browser-dependencies.json. License texts accompanying this distribution:
 
-2. Third-Party AI Model Licensing & Non-Distribution Notice
-   NanoMesh operates as an adaptive runtime orchestration engine and protocol
-   gateway. NanoMesh DOES NOT bundle, host, mirror, or vend proprietary AI model
-   weights or dataset artifacts within this repository.
+- PDF.js 6.5.438 (Apache-2.0) and its CMaps, fonts, color profiles and Wasm
+  resources: public/vendor/pdfjs/6.5.438/ contains their license files.
+- Transformers.js 3.8.1 (Apache-2.0):
+  public/vendor/transformers/LICENSE.transformers
+- Hugging Face Jinja 0.5.3 (MIT), bundled with Transformers.js:
+  public/vendor/transformers/LICENSE.jinja
+- ONNX Runtime Web 1.22.0-dev.20250409-89f8206ba4 (MIT). Its JavaScript/Wasm
+  files are distributed via the Transformers.js package. The ONNX Runtime
+  1.22.0 upstream notices accompany those files:
+  public/vendor/transformers/LICENSE.onnxruntime
+  public/vendor/transformers/ThirdPartyNotices.onnxruntime.txt
+  https://github.com/microsoft/onnxruntime/tree/v1.22.0
+- @petamoriken/float16 3.8.7 (MIT):
+  public/vendor/float16/LICENSE
 
-   Runtime inference nodes interact with open-weights models dynamically
-   retrieved or accessed via upstream model registries according to their
-   respective upstream licenses, for example:
+The hosted pages load Marked and DOMPurify from a CDN and load Turnstile from
+Cloudflare. The browser dependency manifest tracks their versions or URLs.
 
-   - SmolLM2 (SmolLM2-135M / SmolLM2-360M)
-     Developed by Hugging Face.
-     Licensed under the Apache License, Version 2.0.
-     https://huggingface.co/HuggingFaceTB/SmolLM2-135M
+Models and inference services
+-----------------------------
 
-   - Llama 3.1 (Meta-Llama-3.1-8B-Instruct)
-     Developed by Meta Platforms, Inc.
-     Licensed under the Llama 3.1 Community License Agreement.
-     Copyright (c) Meta Platforms, Inc. All Rights Reserved.
-     https://llama.meta.com/llama3/license/
+NanoMesh registers or downloads model weights at runtime. The following
+entries identify sources used by the browser or registered as provider models.
+Consult the terms for the specific weights and provider before redistributing
+weights or making them publicly downloadable from your deployment.
 
-   PDF.js 6.5.438 is distributed for browser-side PDF parsing.
-   Its Apache License 2.0 and bundled resource notices are available in
-   public/vendor/pdfjs/6.5.438/.
+- SmolLM2-135M-Instruct (Hugging Face, Apache-2.0)
+  Original: https://huggingface.co/HuggingFaceTB/SmolLM2-135M-Instruct
+  Configured ONNX repository and revision:
+  https://huggingface.co/onnx-community/SmolLM2-135M-Instruct-ONNX-GQA/tree/4622e1d79184ea906d69dc88fca479db019fa32a
+- Janus-Pro-1B (DeepSeek)
+  Original model and terms: https://huggingface.co/deepseek-ai/Janus-Pro-1B
+  Upstream model license reference:
+  https://github.com/deepseek-ai/Janus/blob/main/LICENSE-MODEL
+  Configured ONNX repository and revision:
+  https://huggingface.co/onnx-community/Janus-Pro-1B-ONNX/tree/04efdf2e36cb07a034b0d94f7322356b292f0418
+- Meta Llama 3.1, including Meta-Llama-3.1-8B-Instruct
+  Copyright (c) Meta Platforms, Inc. All Rights Reserved.
+  Llama 3.1 Community License Agreement:
+  https://dev.meta.ai/llama/llama3_1/license
 
-3. Cryptographic Implementation & Standard Compliance
-   The WebAuthn / Passkey authentication subsystem (ECDSA P-256 over Web Crypto)
-   and the CBOR payload decoding engine (RFC 8949) are original implementations
-   authored directly from W3C WebAuthn Level 3 and IETF RFC 8949 specifications.
-
-4. Export Administration & Privacy Compliance
-   - Export Regulations: NanoMesh provides publicly available encryption and
-     orchestration source code conforming to License Exception TSU / EAR 740.13(e)
-     of the United States Export Administration Regulations (EAR99).
-   - Data Minimization (GDPR / CCPA): The client-side WebGPU execution tier
-     processes model tensors strictly within the user's local browser memory
-     sandbox without telemetry egress or centralized logging.
+Hosted inference is also subject to the selected service's terms. Instances
+that register additional models or host weights should record the model source,
+revision, applicable terms and any notices required for redistribution.

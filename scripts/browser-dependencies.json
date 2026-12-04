@@ -91,6 +91,41 @@
     "sha256": "c46655e8a94afc45338d4cb2b840475f88e5012d524509916e505079c00bfa39"
   },
   {
+    "package": "@petamoriken/float16",
+    "version": "3.8.7",
+    "source": "https://registry.npmjs.org/@petamoriken/float16/-/float16-3.8.7.tgz",
+    "path": "public/vendor/float16/LICENSE",
+    "sha256": "9a1be8b97e196980874da3f8a08b5476217d3819ac18f17dc679dbb912860e20"
+  },
+  {
+    "package": "@huggingface/transformers",
+    "version": "3.8.1",
+    "source": "https://registry.npmjs.org/@huggingface/transformers/-/transformers-3.8.1.tgz",
+    "path": "public/vendor/transformers/LICENSE.transformers",
+    "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+  },
+  {
+    "package": "@huggingface/jinja",
+    "version": "0.5.3",
+    "source": "https://registry.npmjs.org/@huggingface/jinja/-/jinja-0.5.3.tgz",
+    "path": "public/vendor/transformers/LICENSE.jinja",
+    "sha256": "d6e7b19451c1b3d1d66353bb4b1274138953b3bfd9ae60c56e77b1f548796982"
+  },
+  {
+    "package": "onnxruntime-web",
+    "version": "1.22.0-dev.20250409-89f8206ba4",
+    "source": "https://cdn.jsdelivr.net/gh/microsoft/onnxruntime@v1.22.0/LICENSE",
+    "path": "public/vendor/transformers/LICENSE.onnxruntime",
+    "sha256": "2f07c72751aed99790b8a4869cf2311df85a860b22ded05fa22803587a48922c"
+  },
+  {
+    "package": "onnxruntime-web",
+    "version": "1.22.0-dev.20250409-89f8206ba4",
+    "source": "https://cdn.jsdelivr.net/gh/microsoft/onnxruntime@v1.22.0/ThirdPartyNotices.txt",
+    "path": "public/vendor/transformers/ThirdPartyNotices.onnxruntime.txt",
+    "sha256": "e9e90971a8e75a9a8ac0c6412e29c1202d079998389915aa485f46c816c3b4cc"
+  },
+  {
     "url": "https://challenges.cloudflare.com/turnstile/v0/api.js?onload=onloadTurnstileCallback&render=explicit",
     "entry": "public/login.html",
     "service": "Cloudflare Turnstile"

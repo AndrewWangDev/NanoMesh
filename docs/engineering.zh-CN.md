@@ -2,7 +2,7 @@
 
 [产品首页](../README_zh.md) · [English](engineering.md) · [部署指南](../DEPLOY_zh.md)
 
-本文基于已验证的 [`726a13bd`](https://github.com/AndrewWangDev/NanoMesh/tree/726a13bd39b6da3624454bcb0752994ca89ad845) 源码。实际运行能力以部署配置、当前注册的模型及模板为准。
+本文说明仓库中的实现。下方回归结果对应 [`726a13bd`](https://github.com/AndrewWangDev/NanoMesh/tree/726a13bd39b6da3624454bcb0752994ca89ad845)。各部署的启用模型和端点可用性由实际配置决定。
 
 ## 1. 请求协议与资产
 
@@ -41,15 +41,16 @@ $$
 
 ## 3. 执行与 SSE
 
-运行时支持有序多阶段及受支持的证据准备、归并、综合输出和并行组；当前模板编辑器不是任意 DAG 拓扑构造器。
+管理员在模板中排序岗位。执行中可按受支持的模式并行处理资料、汇合结果，再交给后续岗位。浏览器推理通过续接或提交接口交回结果。
 
 | 事件 | 用途 |
 | :--- | :--- |
 | `dag_plan` | 实际模板、节点拓扑与模型分配 |
 | `node_start` / `node_complete` | 节点进度、实际模型与完成状态 |
-| `client_exec_request` | 浏览器推理交接；不是最终完成 |
+| `client_exec_request` | 将当前岗位交给浏览器推理 |
 | `text_chunk` / `asset_chunk` | 正文及媒体交付 |
-| `dag_complete` / `dag_error` | 正常终止与错误回滚 |
+| `dag_complete` | 当前服务端流结束。按负载字段判断安全拦截、能力不可达或需要澄清。`tail_requires_client_commit` 表示等待浏览器提交，`state_committed: false` 表示仍需确认结果或恢复提交。 |
+| `dag_error` | 执行出错，按运行状态处理失败。 |
 | `security_blocked` / `capability_unreachable` | 安全或能力边界 |
 
 符合条件的低温文本执行可使用确定性节点缓存；生图绕过纯文本结果缓存。模型端点及 Revision 纳入冻结身份，避免不兼容版本复用。
@@ -64,7 +65,7 @@ $$
 | `DETACH_RESET` | 建立独立任务上下文 |
 | `SWITCH_BRANCH` | 切换至历史分支 |
 
-会话账本持久化资产、分支、提交、修订及权威成功摘要。画布重新执行沿用冻结输入，新的追问继承最近成功状态。加载旧历史页或旧修订不应回退当前权威状态。
+会话账本持久化资产、分支、提交、修订及权威成功摘要。画布重新执行沿用冻结输入，新的追问继承最近成功状态。浏览旧历史时维持当前会话状态。
 
 ## 5. 状态恢复与交付
 
