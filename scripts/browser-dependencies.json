@@ -56,11 +56,11 @@
     "integrity": "sha384-/TQbtLCAerC3jgaim+N78RZSDYV7ryeoBCVqTuzRrFec2akfBkHS7ACQ3PQhvMVi"
   },
   {
-    "url": "https://cdn.jsdelivr.net/npm/dompurify@3.1.6/dist/purify.min.js",
+    "url": "https://cdn.jsdelivr.net/npm/dompurify@3.5.1/dist/purify.min.js",
     "entry": "public/index.html",
     "package": "dompurify",
-    "version": "3.1.6",
-    "integrity": "sha384-+VfUPEb0PdtChMwmBcBmykRMDd+v6D/oFmB3rZM/puCMDYcIvF968OimRh4KQY9a"
+    "version": "3.5.1",
+    "integrity": "sha384-0wW2WsM7JTc/TTsxe+kNSzU+dvZH64ADzDeTAofsegjyZ0zHFqR13c2PNlRYidAV"
   },
   {
     "package": "@petamoriken/float16",
