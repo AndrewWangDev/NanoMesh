@@ -1928,6 +1928,23 @@ export async function settleOrQueueBillingPhase(
   }
 }
 
+export async function getBillingQueueStatus(env: Env) {
+  const queue = await env.DB.prepare(
+    `SELECT COUNT(*) AS remaining, MIN(created_at) AS oldest_created_at,
+            CAST(strftime('%s', 'now') - strftime('%s', MIN(created_at)) AS INTEGER) AS oldest_age_seconds
+     FROM pending_billing_settlements`
+  ).first<{
+    remaining: number;
+    oldest_created_at: string | null;
+    oldest_age_seconds: number | null;
+  }>();
+  return {
+    remaining: Number(queue?.remaining ?? 0),
+    oldest_created_at: queue?.oldest_created_at ?? null,
+    oldest_age_seconds: queue?.oldest_age_seconds ?? null
+  };
+}
+
 export async function retryPendingBillingSettlements(env: Env) {
   // Fence abandoned runs before releasing their reservations. Allow a full day
   // for active inference, handoff, and result submission before sweeping.
@@ -2057,22 +2074,11 @@ export async function retryPendingBillingSettlements(env: Env) {
     }
   }
 
-  const queue = await env.DB.prepare(
-    `SELECT COUNT(*) AS remaining, MIN(created_at) AS oldest_created_at,
-            CAST(strftime('%s', 'now') - strftime('%s', MIN(created_at)) AS INTEGER) AS oldest_age_seconds
-     FROM pending_billing_settlements`
-  ).first<{
-    remaining: number;
-    oldest_created_at: string | null;
-    oldest_age_seconds: number | null;
-  }>();
   const result = {
     attempted: rows.results.length,
     settled: rows.results.length - failed,
     failed,
-    remaining: Number(queue?.remaining ?? 0),
-    oldest_created_at: queue?.oldest_created_at ?? null,
-    oldest_age_seconds: queue?.oldest_age_seconds ?? null
+    ...(await getBillingQueueStatus(env))
   };
   if (failed || (result.oldest_age_seconds ?? 0) >= 3600) {
     console.warn("[BillingRetry] Pending settlements need attention", result);
@@ -3043,7 +3049,7 @@ export async function handleGetSessionRunResult(
   try {
     const lookup = env.DB.prepare(
       "SELECT run_id, commit_state, base_commit_id, expected_base_revision, tail_result_json, " +
-        " CASE WHEN json_valid(envelope_json) THEN json_extract(envelope_json, '$.round_index') END AS round_index" +
+        " CASE WHEN json_valid(envelope_json) THEN json_extract(envelope_json, '$.instruction_payload') END AS user_prompt, CASE WHEN json_valid(envelope_json) THEN json_extract(envelope_json, '$.round_index') END AS round_index" +
         " FROM dag_run_plans WHERE user_id = ? AND session_id = ? AND " +
         (runId ? "run_id = ?" : "client_op_id = ?")
     ).bind(session.userId, cleanId, lookupId);
@@ -3054,6 +3060,7 @@ export async function handleGetSessionRunResult(
         base_commit_id: string | null;
         expected_base_revision: number | null;
         round_index: number | null;
+        user_prompt: string | null;
         tail_result_json: string | null;
       }>();
     let run = await readRun();
@@ -3091,6 +3098,7 @@ export async function handleGetSessionRunResult(
         base_run_id: run.base_commit_id || run.run_id,
         round_index: Number(run.round_index || commit?.round_index || 1),
         revision: run.base_commit_id ? Number(run.expected_base_revision || 1) + 1 : 1,
+        user_prompt: run.user_prompt,
         final_output: tail.finalOutput,
         generated_media: media,
         state

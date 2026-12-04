@@ -155,8 +155,42 @@ setDefaultExpiry(30);
 
 // Language Toggle
 let currentLang = localStorage.getItem('nanomesh-lang') || 'zh';
+let billingQueue = null;
+let billingError = false;
+let billingBusy = false;
+function renderBillingQueue() {
+  const zh = currentLang === 'zh';
+  document.getElementById('billing-heading').textContent = zh ? '积分结算恢复' : 'Billing recovery';
+  const button = document.getElementById('billing-retry');
+  button.textContent = zh ? '重试待结算' : 'Retry pending settlements';
+  button.disabled = billingBusy;
+  const queue = document.getElementById('billing-queue');
+  if (billingError) queue.textContent = zh ? '结算请求失败，请重试。' : 'Billing request failed. Please retry.';
+  else if (billingQueue) {
+    const oldest = billingQueue.oldest_created_at ? billingQueue.oldest_created_at + ' UTC' : '—';
+    queue.textContent = zh ? `待结算 ${billingQueue.remaining} 条，最早登记时间 ${oldest}` :
+      `Pending settlements: ${billingQueue.remaining}. Oldest entry: ${oldest}`;
+    if (billingQueue.attempted != null) queue.textContent += zh ?
+      `。本次成功 ${billingQueue.settled} 条，失败 ${billingQueue.failed} 条。` :
+      `. Settled: ${billingQueue.settled}. Failed: ${billingQueue.failed}.`;
+  } else queue.textContent = zh ? '正在读取待结算记录…' : 'Loading pending settlements…';
+}
+async function loadBillingQueue(retry = false) {
+  if (billingBusy) return;
+  billingBusy = true;
+  renderBillingQueue();
+  try {
+    const res = await fetch('/api/admin/billing/' + (retry ? 'retry' : 'status'), { method: retry ? 'POST' : 'GET' });
+    if (!res.ok) throw new Error('billing_unavailable');
+    billingQueue = await res.json();
+    billingError = false;
+  } catch { billingError = true; }
+  finally { billingBusy = false; renderBillingQueue(); }
+}
+document.getElementById('billing-retry').addEventListener('click', () => loadBillingQueue(true));
 function applyAdminLang(lang) {
   currentLang = lang;
+  renderBillingQueue();
   localStorage.setItem('nanomesh-lang', lang);
   document.getElementById('admin-lang-toggle').textContent = lang === 'zh' ? '中 / EN' : 'EN / 中';
   const isZh = lang === 'zh';
@@ -213,6 +247,7 @@ function switchTab(tab) {
     document.getElementById('nav-tab-gift-codes')?.classList.add('active');
     document.getElementById('view-gift-codes')?.classList.add('active-view');
     loadGiftCodes();
+    void loadBillingQueue();
   } else if (tab === 'notifications') {
     document.getElementById('nav-tab-notifications')?.classList.add('active');
     document.getElementById('view-notifications')?.classList.add('active-view');
@@ -1162,7 +1197,9 @@ async function loadGiftCodes() {
 
     if (!res.ok) throw new Error('加载兑换码失败');
     const data = await res.json();
-    if (requestId !== giftCodeListRequest) return;
+    if (requestId !== giftCodeListRequest || currentTab !== 'gift-codes') return;
+    document.getElementById('login-section').style.display = 'none';
+    document.getElementById('admin-section').style.display = 'flex';
     const pageCount = Math.max(1, Math.ceil(data.total / data.limit));
     if (data.page > pageCount) {
       currentCodePage = pageCount;

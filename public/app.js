@@ -1855,6 +1855,10 @@ document.addEventListener('DOMContentLoaded', async () => {
           const btnRow = document.createElement('div');
           btnRow.style.cssText = 'display:flex; gap:8px; margin-top:8px; flex-wrap:wrap;';
           const pendingRunId = serverSnap.awaiting_commit.run_id;
+          banner.dataset.runId = pendingRunId;
+          const sessionId = window.chatSessionId;
+          const accountId = window.historyAccountId;
+          const matchesSession = () => window.chatSessionId === sessionId && window.historyAccountId === accountId;
           if (serverSnap.awaiting_commit.can_retry_commit && window.chatSessionId) {
             const retryBtn = document.createElement('button');
             retryBtn.type = 'button';
@@ -1862,23 +1866,37 @@ document.addEventListener('DOMContentLoaded', async () => {
             retryBtn.style.cssText = 'padding:4px 10px;';
             retryBtn.textContent = isEn ? 'Retry Save' : '重试提交状态';
             retryBtn.onclick = async () => {
+              if (!matchesSession() || window._awaitingCommitMeta?.run_id !== pendingRunId) return;
               retryBtn.disabled = true;
+              abandonBtn.disabled = true;
               try {
-                const r = await fetch('/api/session/' + encodeURIComponent(window.chatSessionId) + '/commit-retry', {
+                const r = await fetch('/api/session/' + encodeURIComponent(sessionId) + '/commit-retry', {
                   method: 'POST',
                   headers: { 'Content-Type': 'application/json' },
                   body: JSON.stringify({ run_id: pendingRunId })
                 });
-                if (r.ok) {
-                  const snap = await r.json().catch(() => null);
-                  banner.remove();
-                  setAwaitingCommitResolutionState(false);
-                  if (snap) hydrateGitStateFromServer(snap);
+                if (!r.ok || !matchesSession() || window._awaitingCommitMeta?.run_id !== pendingRunId) return;
+                isAwaitingRunResult = true;
+                setAwaitingCommitResolutionState(false);
+                banner.remove();
+                if (activeRunLookup?.runId === pendingRunId && activeRunLookup.sessionId === sessionId &&
+                    activeRunLookup.accountId === accountId) {
+                  await activeRunLookup.checkAfterCommit();
                 } else {
-                  retryBtn.disabled = false;
+                  const assistantId = 'recovered-' + crypto.randomUUID();
+                  const response = document.createElement('div');
+                  response.id = 'response-text-' + assistantId;
+                  response.className = 'chat-response-text';
+                  flowEl.appendChild(response);
+                  currentActiveAssistantId = assistantId;
+                  await resolveInterruptedRun({ accountId, sessionId, runId: pendingRunId, assistantId,
+                    userText: '', restored: true, signal: new AbortController().signal });
                 }
-              } catch {
+              } catch (error) {
+                console.warn('Retry save failed:', error);
+              } finally {
                 retryBtn.disabled = false;
+                abandonBtn.disabled = false;
               }
             };
             btnRow.appendChild(retryBtn);
@@ -1889,9 +1907,13 @@ document.addEventListener('DOMContentLoaded', async () => {
           abandonBtn.style.cssText = 'padding:4px 10px; color:#ef4444;';
           abandonBtn.textContent = isEn ? 'Abandon Result' : '放弃此结果';
           abandonBtn.onclick = async () => {
+            if (!matchesSession() || window._awaitingCommitMeta?.run_id !== pendingRunId) return;
             abandonBtn.disabled = true;
             const abRes = await abandonPendingCommit(pendingRunId);
-            if (abRes?.ok) banner.remove();
+            if (abRes?.ok) {
+              banner.remove();
+              if (activeRunLookup?.runId === pendingRunId && matchesSession()) await activeRunLookup.check();
+            }
             else abandonBtn.disabled = false;
           };
           btnRow.appendChild(abandonBtn);
@@ -1929,6 +1951,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   // Console Back Button & Workflow State Management
   let isWorkflowExecuting = false;
   let isAwaitingCommitResolution = false;
+  let activeRunLookup = null;
   let isAwaitingRunResult = false;
   let historyOpenRequest = 0;
   let pendingDownloadCancellation = null;
@@ -2086,6 +2109,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     // 1. Abort active execution if running
     pendingDownloadCancellation = null;
     historyOpenRequest++;
+    activeRunLookup = null;
     isAwaitingRunResult = false;
     isAwaitingCommitResolution = false;
     window.isAwaitingCommitResolution = false;
@@ -2319,7 +2343,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     if (!accountId) return [];
     const items = JSON.parse(localStorage.getItem('nanomesh_trace_history:' + accountId) || '[]');
     const bySession = new Map(items.map(item => [item.sessionId, item]));
-    for (const { round, ...item } of readPendingHistoryRuns(accountId)) {
+    for (const { round, conflictingCloudRound, historyConflict, ...item } of readPendingHistoryRuns(accountId)) {
       if (!bySession.has(item.sessionId)) bySession.set(item.sessionId, item);
     }
     return [...bySession.values()];
@@ -2370,9 +2394,25 @@ document.addEventListener('DOMContentLoaded', async () => {
     ]);
     if (requestId !== historyOpenRequest || accountId !== window.historyAccountId ||
         previousSessionId !== window.chatSessionId || window.isWorkflowExecuting) return;
-    const pending = readPendingHistoryRuns(accountId, sessionId).map(item => item.round);
-    const rounds = mergeHistoryRounds(page?.rounds, [...(record.rounds || []), ...pending]);
+    const pending = readPendingHistoryRuns(accountId, sessionId);
+    const cachedCloud = pending.filter(item => item.conflictingCloudRound).map(item => item.conflictingCloudRound);
+    const rounds = mergeHistoryRounds(page?.rounds, [...cachedCloud, ...(record.rounds || []), ...pending.map(item => item.round)]);
     restoreConversationFromHistory({ ...record, rounds }, snapshot, page ? page.nextBefore : false);
+    for (const item of pending.filter(entry => entry.historyConflict)) {
+      const button = document.createElement('button');
+      button.className = 'top-action-btn';
+      button.textContent = (getLocale() === 'en' ? 'Download conflicting local round ' : '下载有冲突的本地记录，第 ') + item.round.roundIndex;
+      button.onclick = () => {
+        if (accountId !== window.historyAccountId || sessionId !== window.chatSessionId) return;
+        const url = URL.createObjectURL(new Blob([JSON.stringify(item.round, null, 2)], { type: 'application/json' }));
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = item.round.runId + '.json';
+        link.click();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+      };
+      document.getElementById('messages-flow')?.prepend(button);
+    }
   }
 
   function setHistoryPageButton(container, record, snapshot, before) {
@@ -2461,6 +2501,32 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
   }
 
+  async function reconcileHistoryConflict(accountId, key, entry) {
+    // Preserve the pending round across failed reads. A subsequent sync retries only the GET.
+    let before = null;
+    const stored = localStorage.getItem(key);
+    do {
+      const page = await fetchHistoryPage(accountId, entry.sessionId, before);
+      if (window.historyAccountId !== accountId || localStorage.getItem(key) !== stored) return false;
+      const cloudRound = page.rounds.find(r => r.runId === entry.round.runId);
+      if (cloudRound) {
+        localStorage.setItem(key, JSON.stringify({ ...entry, conflictingCloudRound: cloudRound }));
+        const history = readLocalHistory(accountId);
+        const session = history.find(item => item.sessionId === entry.sessionId);
+        if (session) {
+          session.rounds = mergeHistoryRounds(page.rounds, session.rounds);
+          writeLocalHistory(history, accountId);
+        }
+        localToast(getLocale() === 'en' ? 'History conflict. Open history to download the local copy.' :
+          '历史记录有冲突。打开该会话历史可下载本地副本。', 'warning');
+        return false;
+      }
+      if (before === page.nextBefore) break;
+      before = page.nextBefore;
+    } while (before);
+    return false;
+  }
+
   async function syncSaveHistoryToCloud(record, accountId = window.historyAccountId) {
     if (!accountId || !record?.sessionId || !record.round?.runId) return false;
     const { round, sessionId, id, title, cost, duration, nodesCount, cached } = record;
@@ -2469,6 +2535,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     const payload = JSON.stringify({ sessionId, id, title, cost, duration, nodesCount, cached, round: fields });
     if (historySavesInFlight.has(pendingKey)) return historySavesInFlight.get(pendingKey);
     const save = (async () => {
+      if (accountId !== window.historyAccountId) return false;
       let pending = payload;
       let savedOnDevice = false;
       try {
@@ -2481,12 +2548,26 @@ document.addEventListener('DOMContentLoaded', async () => {
         console.warn('Could not queue history on this device:', e);
       }
       try {
+        const queued = JSON.parse(pending);
+        if (queued.conflictingCloudRound) return false;
+        if (queued.historyConflict) return await reconcileHistoryConflict(accountId, pendingKey, queued);
         const res = await fetch('/api/history', {
           method: 'POST',
           headers: { ...historyHeaders(accountId), 'Content-Type': 'application/json' },
           body: pending
         });
-        const ack = res.ok ? await res.json().catch(() => null) : null;
+        const ack = res.ok || res.status === 409 ? await res.json().catch(() => null) : null;
+        if (res.status === 409 && accountId === window.historyAccountId) {
+          if (ack?.error === 'history_run_conflict' && ack.sessionId === sessionId && ack.runId === round.runId) {
+            if (localStorage.getItem(pendingKey) !== pending) return false;
+            const conflicted = { ...JSON.parse(pending), historyConflict: true };
+            localStorage.setItem(pendingKey, JSON.stringify(conflicted));
+            return await reconcileHistoryConflict(accountId, pendingKey, conflicted);
+          } else if (ack?.error === 'history_account_mismatch' || ack?.error === 'history_version_required') {
+            localToast(getLocale() === 'en' ? 'Reload the page to sync history.' : '请刷新页面以同步历史。', 'warning');
+            return false;
+          }
+        }
         if (ack?.success === true && ack.sessionId === sessionId && ack.runId === round.runId) {
           if (savedOnDevice && localStorage.getItem(pendingKey) === pending) localStorage.removeItem(pendingKey);
           return true;
@@ -4650,9 +4731,11 @@ document.addEventListener('DOMContentLoaded', async () => {
       : (isEn ? 'Connection ended. Checking the result…' : '连接已中断，正在确认本次结果…');
     pending.appendChild(label);
     response?.replaceChildren(pending);
-    const savedRunId = window._activeServerRunId;
+    let savedRunId = context.runId || window._activeServerRunId;
+    let commitConfirmed = !!context.restored;
 
     const checkResult = async () => {
+      if (!isCurrent() || !isAwaitingRunResult) return '';
       const query = new URLSearchParams(savedRunId ? { runId: savedRunId } : { clientOpId });
       let result;
       try {
@@ -4664,8 +4747,14 @@ document.addEventListener('DOMContentLoaded', async () => {
       }
       if (!isCurrent()) return '';
 
+      if (result?.status === 'committed' || result?.status === 'failed' || result?.status === 'not_found') {
+        const banner = document.querySelector('.dag-awaiting-commit-recovery-banner');
+        if (banner?.dataset.runId === savedRunId) banner.remove();
+        if (savedRunId && window._awaitingCommitMeta?.run_id === savedRunId) setAwaitingCommitResolutionState(false);
+      }
       if (result?.status === 'committed') {
         window._activeServerRunId = result.run_id;
+        window._isCurrentTurnRolledBack = false;
         const runIsLatest = result.state?.commit_order?.at(-1) === result.base_run_id &&
           Number(result.state.commits?.[result.base_run_id]?.revision || 1) === result.revision;
         if (runIsLatest) commitStagedCanvasDraft(activeDagNodes);
@@ -4674,9 +4763,20 @@ document.addEventListener('DOMContentLoaded', async () => {
         const media = result.generated_media || [];
         const round = buildHistoryRound({
           runId: result.run_id, baseRunId: result.base_run_id, revision: result.revision,
-          roundIndex: result.round_index, userPrompt: userText, finalOutput: output,
+          roundIndex: result.round_index, userPrompt: context.restored ? (result.user_prompt ?? userText) : userText, finalOutput: output,
           generatedImageIds: media.filter(asset => asset.modality === 'image').map(asset => asset.asset_id)
         });
+        if (context.restored) {
+          const commit = result.state?.commits?.[result.base_run_id];
+          round.assets = (result.state?.session_asset_ledger || []).filter(a =>
+            commit?.introduced_asset_ids?.includes(a.asset_id)).map(a => ({
+            id: a.asset_id, name: a.filename, type: a.mime_type, r2Key: a.r2_key, modality: a.modality
+          }));
+          round.template = null;
+          round.nodes = [];
+          round.candidateTemplates = [];
+          round.resolvedPlan = null;
+        }
         if (!runIsLatest) {
           // This lookup can finish after another tab commits a newer round.
           round.template = null;
@@ -4707,15 +4807,17 @@ document.addEventListener('DOMContentLoaded', async () => {
         window._currentStagedNewFiles = [];
         window.currentRoundAssets?.forEach(asset => { asset.isNew = false; });
         window._currentRoundFrozenInput?.frozenAssets?.forEach(asset => { asset.isNew = false; });
+        saveTraceToHistory({ sessionId, title: round.userPrompt.slice(0, 30), round });
+        activeRunLookup = null;
         isAwaitingRunResult = false;
         hydrateGitStateFromServer(result.state);
         setWorkflowExecutionLocked(false);
         document.getElementById('dag-sink-anchor')?.classList.add('completed');
-        saveTraceToHistory({ sessionId, title: userText.slice(0, 30), round });
         return output;
       }
 
       if (result?.status === 'failed' || result?.status === 'not_found') {
+        activeRunLookup = null;
         isAwaitingRunResult = false;
         handleSSEMessage('dag_error', { error: isEn
           ? 'The response was incomplete. No partial text was saved. You can try again.'
@@ -4728,8 +4830,10 @@ document.addEventListener('DOMContentLoaded', async () => {
         return '';
       }
 
-      if (result?.state?.occupancy_phase === 'AWAITING_COMMIT' &&
+      if (!commitConfirmed && result?.state?.occupancy_phase === 'AWAITING_COMMIT' &&
           result.state.awaiting_commit?.run_id === result.run_id) {
+        savedRunId = result.run_id;
+        activeRunLookup.runId = savedRunId;
         hydrateGitStateFromServer(result.state);
       }
       label.textContent = isEn ? 'Result not confirmed yet.' : '本次结果仍待确认。';
@@ -4741,13 +4845,23 @@ document.addEventListener('DOMContentLoaded', async () => {
     retry.textContent = isEn ? 'Check result' : '检查结果';
     retry.disabled = true;
     pending.appendChild(retry);
-    retry.onclick = async () => {
-      retry.disabled = true;
-      try { await checkResult(); }
-      finally { retry.disabled = false; }
+    let inFlight;
+    const check = () => {
+      if (!inFlight) {
+        retry.disabled = true;
+        inFlight = checkResult().finally(() => { inFlight = null; retry.disabled = false; });
+      }
+      return inFlight;
     };
-    try { return await checkResult(); }
-    finally { retry.disabled = false; }
+    const checkAfterCommit = async () => {
+      commitConfirmed = true;
+      if (inFlight) await inFlight;
+      if (isCurrent() && isAwaitingRunResult) return check();
+      return '';
+    };
+    activeRunLookup = { sessionId, accountId, runId: savedRunId, check, checkAfterCommit };
+    retry.onclick = check;
+    return check();
   }
 
   async function sendChatMessage(reRouteOptions = {}) {

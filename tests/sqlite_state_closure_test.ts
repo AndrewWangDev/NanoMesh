@@ -20,6 +20,7 @@ import {
   commitAuthoritativeSessionTurn,
   computeClientOpRequestDigest,
   computePlanHash,
+  ensureActiveSessionState,
   finishRunWithoutCommit,
   handleAbandonSessionRun,
   handleCommitRetrySessionTurn,
@@ -372,6 +373,7 @@ async function verifyAdminRegressions(db: DatabaseSync, env: Env, userId: string
   getElement("filter-batch-select").value = giftBatch.batch_id;
   runInNewContext(script("async function loadGiftCodes()", "// Filter pills for codes"), {
     ...context,
+    currentTab: "gift-codes",
     currentCodePage: 1,
     currentCodeFilter: "all",
     giftCodeListRequest: 0,
@@ -935,9 +937,11 @@ async function verifyImageDelivery(env: Env, userId: string) {
     api_format: "openai_compat" as const
   };
   const envelope = buildEnvelope("nm-b04-image-delivery", userId, "Draw a small landscape");
+  await ensureActiveSessionState(env, userId, envelope.session_id);
   const cdn = "https://images.example.test/result";
   const realFetch = globalThis.fetch;
   const realSetTimeout = globalThis.setTimeout;
+  let pausedPngPut: Promise<void> | undefined;
   let edgeCalls = 0;
   let cacheCalls = 0;
   let edgeOutput: () => unknown = () => new Uint8Array(png);
@@ -966,9 +970,10 @@ async function verifyImageDelivery(env: Env, userId: string) {
       } as unknown as Env["AI"],
       R2: {
         ...env.R2,
-        put(key: string, value: ArrayBuffer, options?: R2PutOptions) {
+        async put(key: string, value: ArrayBuffer, options?: R2PutOptions) {
           const mime = (options?.httpMetadata as R2HTTPMetadata)?.contentType;
           order.push({ name: "put", mime, key });
+          if (mime === "image/png" && pausedPngPut) await pausedPngPut;
           return env.R2.put(key, value, options);
         }
       } as R2Bucket
@@ -985,8 +990,13 @@ async function verifyImageDelivery(env: Env, userId: string) {
         sessionId: envelope.session_id,
         preDeductedCredits: 1,
         hasPreDeducted: true,
-        onRegisterStagingAsset: async ({ mimeType, r2Key }) => {
-          order.push({ name: "staging", mime: mimeType, key: r2Key });
+        onRegisterStagingAsset: async (info) => {
+          await registerStagingGeneratedAsset(env, {
+            ...info,
+            userId,
+            sessionId: envelope.session_id
+          });
+          order.push({ name: "staging", mime: info.mimeType, key: info.r2Key });
         },
         onCompleteStateCommit: async ({ generatedMedia }) => {
           assert.equal(generatedMedia.length, 1);
@@ -1133,6 +1143,41 @@ async function verifyImageDelivery(env: Env, userId: string) {
     assert.equal(cancelledBodies, 5);
 
     cloudOutput = () => Response.json({ data: [{ b64_json: gif.toString("base64") }] });
+    let releasePut!: () => void;
+    pausedPngPut = new Promise<void>((resolve) => {
+      releasePut = resolve;
+    });
+    edgeOutput = () => new Uint8Array(png);
+    const slowPut = await start(edge, [cloud]);
+    let watchdog: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const result = await Promise.race([
+        new Response(slowPut.stream).text(),
+        new Promise<never>((_, reject) => {
+          watchdog = realSetTimeout(() => reject(new Error("Standby blocked by R2.put")), 2000);
+        })
+      ]);
+      assert.match(result, /event: dag_complete/);
+      assert.equal(result.match(/event: asset_chunk/g)?.length, 1);
+      assert.equal(slowPut.order.find((item) => item.name === "commit")?.mime, "image/gif");
+    } finally {
+      clearTimeout(watchdog);
+      releasePut();
+      pausedPngPut = undefined;
+    }
+    await new Promise((resolve) => realSetTimeout(resolve, 0));
+    assert.equal(slowPut.order.filter((item) => item.name === "commit").length, 1);
+    const lateKey = slowPut.order.find(
+      (item) => item.name === "put" && item.mime === "image/png"
+    )?.key;
+    assert.ok(lateKey);
+    const lateAsset = await env.DB.prepare(
+      "SELECT status FROM session_assets WHERE user_id = ? AND session_id = ? AND r2_key = ?"
+    )
+      .bind(userId, envelope.session_id, lateKey)
+      .first<{ status: string }>();
+    assert.equal(lateAsset?.status, "STAGING");
+    assert.deepEqual(slowPut.charges, [1]);
     edgeOutput = suspendedBody;
     const failover = await start(edge, [cloud]);
     const failoverSse = await new Response(failover.stream).text();
@@ -1667,6 +1712,7 @@ async function runRealSqliteClosureSuite() {
   assert.equal(confirmed.status, "committed");
   assert.equal(confirmed.run_id, replayJson.run_id);
   assert.equal(confirmed.final_output, replayJson.final_output);
+  assert.equal(confirmed.user_prompt, "请总结这个结论");
   assert.equal(confirmed.base_run_id, replayJson.run_id);
   assert.equal(confirmed.round_index, 1);
   assert.equal(confirmed.revision, 1);
@@ -3362,11 +3408,15 @@ async function runRealSqliteClosureSuite() {
     await getAdminSigningSecret(env),
     300
   );
-  const retryBilling = (cookie: string, target = billingCronEnv) =>
+  const retryBilling = (
+    cookie: string,
+    target = billingCronEnv,
+    origin = "https://nanomesh.local"
+  ) =>
     worker.fetch(
       new Request("https://nanomesh.local/api/admin/billing/retry", {
         method: "POST",
-        headers: { Cookie: cookie }
+        headers: { Cookie: cookie, Origin: origin }
       }),
       target,
       {} as ExecutionContext
@@ -3374,6 +3424,21 @@ async function runRealSqliteClosureSuite() {
   assert.equal((await retryBilling(`session=${tokenA}`)).status, 401);
   assert.equal(pendingRow()?.last_attempt_at, null);
   const adminCookie = `admin_session=${billingAdminToken}`;
+  assert.equal(
+    (await retryBilling(adminCookie, billingCronEnv, "https://other.example")).status,
+    403
+  );
+  assert.equal((await retryBilling(adminCookie, billingCronEnv, "")).status, 403);
+  const queueStatus = await worker.fetch(
+    new Request("https://nanomesh.local/api/admin/billing/status", {
+      headers: { Cookie: adminCookie }
+    }),
+    billingCronEnv,
+    {} as ExecutionContext
+  );
+  assert.equal(queueStatus.status, 200);
+  assert.equal((await queueStatus.json<any>()).remaining, 1);
+  assert.equal(pendingRow()?.last_attempt_at, null);
   const stillPending = await retryBilling(adminCookie, {
     ...billingCronEnv,
     DB: failBillingEnv.DB

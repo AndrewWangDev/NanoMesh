@@ -3940,6 +3940,48 @@ async function runUnitTests() {
   );
   assert.equal(storageMap.has(pendingKey), false);
 
+  const conflictingRound = { runId: "run413", roundIndex: 2, assistantOutput: "Cloud original" };
+  const conflictRequests: string[] = [];
+  let unavailableConflictPage = true;
+  customFetchHandler = async (url, init) => {
+    conflictRequests.push(init?.method || "GET");
+    if (init?.method === "POST")
+      return Response.json(
+        { error: "history_run_conflict", sessionId: syncedRecord.sessionId, runId: "run413" },
+        { status: 409 }
+      );
+    assert.ok(url.includes("sessionId=sess_vm_413"));
+    if (unavailableConflictPage) return Response.json({}, { status: 503 });
+    return Response.json(
+      url.includes("before=")
+        ? { rounds: [conflictingRound], nextBefore: null }
+        : { rounds: [], nextBefore: "3:1:7" }
+    );
+  };
+  assert.equal(await vmApi.syncSaveHistoryToCloud(historyWrite), false);
+  assert.deepEqual(conflictRequests, ["POST", "GET"]);
+  assert.equal(JSON.parse(storageMap.get(pendingKey)!).historyConflict, true);
+  unavailableConflictPage = false;
+  assert.equal(await vmApi.syncSaveHistoryToCloud(historyWrite), false);
+  assert.deepEqual(conflictRequests, ["POST", "GET", "GET", "GET"]);
+  const conflictCopy = JSON.parse(storageMap.get(pendingKey)!);
+  assert.equal(conflictCopy.round.assistantOutput, "Original");
+  assert.equal(conflictCopy.conflictingCloudRound.assistantOutput, "Cloud original");
+  await vmApi.syncSaveHistoryToCloud(historyWrite);
+  assert.equal(conflictRequests.length, 4);
+  storageMap.delete(pendingKey);
+  for (const error of ["history_account_mismatch", "history_version_required"]) {
+    customFetchHandler = async (_url, init) => {
+      assert.equal(init.method, "POST");
+      return Response.json({ error }, { status: 409 });
+    };
+    assert.equal(await vmApi.syncSaveHistoryToCloud(historyWrite), false);
+    assert.equal(JSON.parse(storageMap.get(pendingKey)!).historyConflict, undefined);
+    storageMap.delete(pendingKey);
+  }
+  console.log(
+    "  [PASS] History 409 preserves the device copy, reads the matching cloud run and retries failed reads without a new POST"
+  );
   // 24.3 Deferred WebGPU unlock + "甲" -> micro-tune to "乙" -> follow-up inherits "乙" -> failed micro-tune rollback keeps "乙"
   let resolveTailCommit!: (val: any) => void;
   const tailCommitPromise = new Promise((r) => {
@@ -4176,7 +4218,7 @@ async function runUnitTests() {
   const event = (kind: string, data: object) =>
     "event: " + kind + "\ndata: " + JSON.stringify(data) + "\n\n";
   const interruptedRun = "run_eof_handover";
-  let resultCheckStatus: "unavailable" | "failed" | "committed" = "unavailable";
+  let resultCheckStatus: "unavailable" | "pending" | "failed" | "committed" = "unavailable";
   let chatScenario: "handover" | "before_plan" | "regular" = "handover";
   const newestState = {
     active_branch_id: "main",
@@ -4229,7 +4271,18 @@ async function runUnitTests() {
     if (url === "/api/chat" && chatScenario === "before_plan") return makeSseResponse([]);
     if (url === "/api/chat/continue")
       return makeSseResponse([event("text_chunk", { chunk: "PARTIAL_UNCOMMITTED" })]);
+    if (url.endsWith("/commit-retry")) return Response.json(newestState);
     if (url.includes("/run-result?")) {
+      if (resultCheckStatus === "pending")
+        return Response.json({
+          status: "pending",
+          run_id: interruptedRun,
+          state: {
+            ...newestState,
+            occupancy_phase: "AWAITING_COMMIT",
+            awaiting_commit: { run_id: interruptedRun, can_retry_commit: true }
+          }
+        });
       if (resultCheckStatus === "unavailable") return Response.json({}, { status: 503 });
       if (resultCheckStatus === "failed") return Response.json({ status: "failed" });
       return Response.json({
@@ -4293,9 +4346,41 @@ async function runUnitTests() {
   assert.equal(countChatRequests(), 1, "Result reconciliation never resends /api/chat");
   assert.equal(historyFromEof.at(-1).assistantOutput, "Recovered committed text");
   assert.equal(vmApi.getState().lastRoundSummary, "Newest committed revision");
+  for (const refreshed of [false, true]) {
+    capturedFetches.length = 0;
+    historyFromEof.length = 0;
+    const lastButton = (text: string) =>
+      [...mockElements.values()].filter((el) => el.textContent === text).at(-1);
+    resultCheckStatus = "pending";
+    if (refreshed) {
+      vmApi.hydrateGitStateFromServer({
+        ...newestState,
+        occupancy_phase: "AWAITING_COMMIT",
+        awaiting_commit: { run_id: interruptedRun, can_retry_commit: true }
+      });
+    } else {
+      mockElements.get("chat-input").value = "恢复待提交";
+      await vmApi.sendChatMessage();
+    }
+    resultCheckStatus = refreshed ? "unavailable" : "committed";
+    const retrySave = lastButton("重试提交状态");
+    assert.ok(retrySave?.onclick);
+    await retrySave.onclick();
+    if (refreshed) {
+      assert.ok(vmApi.getState().isWorkflowExecuting);
+      assert.equal(historyFromEof.length, 0);
+      resultCheckStatus = "committed";
+      await lastButton("检查结果").onclick();
+    }
+    assert.equal(vmApi.getState().isWorkflowExecuting, false);
+    assert.equal(historyFromEof.length, 1);
+    assert.equal(historyFromEof[0].assistantOutput, "Recovered committed text");
+    assert.equal(countChatRequests(), refreshed ? 0 : 1);
+    assert.ok(capturedFetches.some((f) => f.url.endsWith("/run-result?runId=" + interruptedRun)));
+  }
   customFetchHandler = previousFetch;
   console.log(
-    "  [PASS] NM-R01 handover EOF, pending lock, safe follow-up, and lookup before dag_plan"
+    "  [PASS] NM-R01 handover EOF, commit retry including after refresh, safe follow-up, and lookup before dag_plan"
   );
 
   // The route label, menu and saved snapshot all use the actual template, including on rollback.
@@ -5162,7 +5247,7 @@ async function runUnitTests() {
   const registerHtmlSrc = fs.readFileSync(path.join(process.cwd(), "public/register.html"), "utf8");
   const authJsSrc = fs.readFileSync(path.join(process.cwd(), "public/auth.js"), "utf8");
   assert.ok(
-    indexHtmlSrc.includes("/app.js?v=20261203-history2") &&
+    indexHtmlSrc.includes("/app.js?v=20261203-recovery") &&
       indexHtmlSrc.includes(`/i18n-init.js?v=${expectedAssetVer}`) &&
       loginHtmlSrc.includes(`/auth.js?v=${expectedAssetVer}`) &&
       loginHtmlSrc.includes(`/i18n-init.js?v=${expectedAssetVer}`) &&

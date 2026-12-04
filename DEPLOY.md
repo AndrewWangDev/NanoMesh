@@ -117,7 +117,7 @@ FRONTEND_URL = "https://nano.yourdomain.com"              # Fully qualified doma
 
 - The sample enables `*/15 * * * *` for billing recovery. Each invocation reconciles stranded credit reservations and retries up to 50 pending settlements. It makes no R2 calls.
 - Existing deployments that keep `0 3 * * *` retain daily maintenance at 03:00 UTC, including billing retries for compatibility. This schedule also clears expired verification codes, handshakes and counters. With D1 and R2 bound, it can delete `tmp/` objects older than 24 hours unless they belong to committed assets or to uploaded or staged assets in a locked session. Leave this schedule disabled if attachments must be kept.
-- With all schedules disabled, a signed-in administrator can send `POST /api/admin/billing/retry` on the same origin. It runs the same billing recovery and returns counts and the age of the oldest pending settlement. A batch failure returns HTTP 503.
+- With all schedules disabled, a signed-in administrator can open **Gift Codes → Billing recovery** in `/admin` to inspect the queue and retry. The page sends `POST /api/admin/billing/retry` on the same origin. It runs the same billing recovery and returns counts and the age of the oldest pending settlement. A batch failure returns HTTP 503.
 
 Check recent invocations in the Worker’s **Settings → Trigger Events → View events**. Set a log alert for `[BillingRetry] Pending settlements need attention` to detect item failures or a settlement pending for at least one hour. [Cloudflare Cron Triggers](https://developers.cloudflare.com/workers/configuration/cron-triggers/#view-past-events)
 

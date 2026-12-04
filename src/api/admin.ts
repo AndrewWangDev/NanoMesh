@@ -6,7 +6,7 @@ import { getCloudflareAccountId, getSinglePresignedPutUrl } from "../lib/r2s3";
 import { hashGiftCode, normalizeGiftCode, getPersistentSalt } from "./billing";
 import { resolveRoleCompetence } from "../orchestration/competence";
 import { isSafeExternalUrl } from "../orchestration/dispatcher";
-import { retryPendingBillingSettlements } from "./session";
+import { getBillingQueueStatus, retryPendingBillingSettlements } from "./session";
 import type { DAGRole, ModelMetadata } from "../orchestration/types";
 
 function safeJsonParse<T>(val: any, fallback: T): T {
@@ -565,6 +565,14 @@ export async function handleAdminRetryBilling(request: Request, env: Env): Promi
   const session = await getAdminSession(request, env);
   if (!session) return new Response("Unauthorized", { status: 401 });
   try {
+    if (request.method === "GET") {
+      return Response.json(await getBillingQueueStatus(env), {
+        headers: { "Cache-Control": "no-store" }
+      });
+    }
+    if (request.method !== "POST") return new Response("Method not allowed", { status: 405 });
+    if (request.headers.get("Origin") !== new URL(request.url).origin)
+      return new Response("Forbidden", { status: 403 });
     const result = await retryPendingBillingSettlements(env);
     return Response.json(result, { headers: { "Cache-Control": "no-store" } });
   } catch (err) {

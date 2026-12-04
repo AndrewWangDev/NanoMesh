@@ -91,7 +91,10 @@ export default {
             res = await admin.handleAdminLogin(request, env, ctx);
           else if (adminPath === "/api/admin/logout")
             res = await admin.handleAdminLogout(request, env);
-          else if (adminPath === "/api/admin/billing/retry" && request.method === "POST")
+          else if (
+            (adminPath === "/api/admin/billing/retry" && request.method === "POST") ||
+            (adminPath === "/api/admin/billing/status" && request.method === "GET")
+          )
             res = await admin.handleAdminRetryBilling(request, env);
           // Compute Topology Nodes
           else if (adminPath === "/api/admin/nodes" && request.method === "GET")

@@ -448,14 +448,13 @@ async function executeImageCandidate(
 
   async function waitFor<T>(
     operation: () => Promise<T>,
-    timeoutMessage: string,
+    timeoutMessage?: string,
     discard?: (result: T) => void
   ): Promise<T> {
     assertCandidateRunning();
-    const timer = setTimeout(
-      () => candidate.abort(new Error(timeoutMessage)),
-      IMAGE_RESPONSE_TIMEOUT_MS
-    );
+    const timer = timeoutMessage
+      ? setTimeout(() => candidate.abort(new Error(timeoutMessage)), IMAGE_RESPONSE_TIMEOUT_MS)
+      : undefined;
     let onAbort: () => void = () => {};
     const interrupted = new Promise<never>((_, reject) => {
       onAbort = () => reject(signal.reason);
@@ -523,7 +522,7 @@ async function executeImageCandidate(
       read
     });
     assertCandidateRunning();
-    return await publish(buffer, assertCandidateRunning);
+    return await waitFor(() => publish(buffer, assertCandidateRunning));
   } finally {
     clearTimeout(totalTimer);
     parentSignal.removeEventListener("abort", abortCandidate);
