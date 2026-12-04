@@ -14,15 +14,15 @@
   <img alt="WebGPU and Wasm" src="https://img.shields.io/badge/runtime-WebGPU_%2F_Wasm-7774d8?style=flat-square" />
 </div>
 
-NanoMesh is a self-hostable AI workspace and orchestration engine. Submit a prompt with images, documents or audio; NanoMesh selects a compatible workflow, resolves each functional role to an eligible model, and streams the execution onto a visual canvas. Models are registered independently of workflows, so a compatible model can be substituted without redesigning the entire pipeline.
+NanoMesh is a self-hostable AI workspace and orchestration engine. Submit a prompt with images, documents or audio. NanoMesh selects a compatible workflow, assigns an eligible model to each role, and streams execution progress to the canvas. Each workflow can use any model that meets its roles' requirements.
 
-The orchestrator combines **browser inference**, **Cloudflare Workers AI**, and **remote model APIs** with durable multi-turn state. It is designed for tasks that benefit from specialized perception, analysis and synthesis—not just sending every request to one model.
+The orchestrator combines **browser inference**, **Cloudflare Workers AI**, and **remote model APIs** with durable multi-turn state. Specialized models collaborate across perception, reasoning, and synthesis.
 
 ## See it in action
 
 [![NanoMesh conversation and live execution canvas](docs/images/EN_Picture_Chat.png)](https://nano.andrewwangdev.com)
 
-*The actual NanoMesh interface: conversation, resolved workflow, node execution and model choices. Repository screenshot; open the live workspace for the current build.*
+*Real-time workflow visualization and model execution.*
 
 <details>
 <summary>View the workspace home screen</summary>
@@ -38,9 +38,9 @@ The orchestrator combines **browser inference**, **Cloudflare Workers AI**, and 
 | **Role-first orchestration** | Define input/output modalities and capability tags once; resolve eligible models per role. Templates remain separate from model endpoints. |
 | **Three-tier execution** | Run compatible workloads locally with WebGPU/Wasm, on Workers AI, or on a remote inference endpoint. |
 | **Visible execution plans** | Inspect the selected template, model assignments, per-node progress and outputs. Change the template, choose an eligible model or edit a role prompt, then rerun the same round with its frozen inputs. |
-| **Multimodal workflows** | Route perception, text analysis and supported image generation through registered, compatible roles. Parse supported documents in the browser. |
-| **Multi-turn task state** | Refine a previous result, revisit source media, combine new evidence or switch to another branch without blindly forwarding the entire conversation. |
-| **Recoverable delivery** | Confirm interrupted runs by run ID, preserve committed history, bound image candidate execution and retain pending settlement recovery. |
+| **Multimodal workflows** | Supports ordered multi-stage workflows with parallel execution patterns for perception, text analysis, and image generation. Parse supported documents in the browser. |
+| **Multi-turn task state** | Context-aware multi-turn execution with selective evidence retrieval. Refine a result, revisit source media, combine evidence, or switch task branches. |
+| **Recoverable delivery** | Recover interrupted results and return to saved conversations. |
 
 ## Architecture
 
@@ -52,7 +52,7 @@ The orchestrator combines **browser inference**, **Cloudflare Workers AI**, and 
 | **Edge** | Cloudflare Workers AI | Native inference, perception, embeddings and routing classification. |
 | **Cloud / VPS** | OpenAI-compatible or Google AI adapters | Remote synthesis and other registered specialist workloads. |
 
-The Worker owns orchestration. D1 stores workflow metadata, run state, revisions, history, cache and billing records; R2 stores uploaded and generated assets. Browser execution is coordinated through handover and continuation, rather than exposed as a separate public inference server.
+The Worker coordinates orchestration. D1 stores workflow metadata, run state, revisions, history, cache and billing records. R2 stores uploaded and generated assets. A handover and continuation protocol connects browser inference to the running workflow.
 
 ### How a model is selected
 
@@ -61,31 +61,28 @@ The Worker owns orchestration. D1 stores workflow metadata, run state, revisions
 3. **Rank** eligible models using semantic anchors, rating, context headroom, tier preference and deterministic session jitter.
 4. **Execute** a resolved plan with primary and eligible standby models; stream events, then commit the authoritative result.
 
-A browser, edge or remote model can fill a compatible role. The router does not assume that every workflow traverses all three tiers.
+Each workflow dynamically selects the compute tiers best suited to its requirements.
 
 [Read the engineering notes →](docs/engineering.md)
 
 ## Try a workflow
 
-Open the [live workspace](https://nano.andrewwangdev.com), sign in, and submit a small non-sensitive example. These prompts illustrate supported workflow patterns; the selected template and model depend on the deployment's active registry.
+Sign in to the [live workspace](https://nano.andrewwangdev.com) and try one of the prompts below. Use a non-sensitive file for uploads. On a self-hosted instance, explore workflows with your configured models and templates.
 
-| Task | Example prompt | Inspect |
-| :--- | :--- | :--- |
-| Document analysis | Attach a short PDF: “Extract the key facts and list three action items.” | Client parsing, resolved role sequence, output. |
-| Visual understanding | Attach a diagram: “Describe the components and their relationships.” | Media-consuming role and selected vision model. |
-| Image generation | “Generate a simple illustration of a modular AI system.” | Image-capable role, delivered image and history reload. |
-| Conversation follow-up | In the prompt box, ask “Keep the facts; rewrite the result as a three-column table.” | A new round using the latest successful summary. |
+| Task | Example prompt |
+| :--- | :--- |
+| Document analysis | Attach a PDF and ask “Extract the key facts and list three action items.” |
+| Visual understanding | Attach a diagram and ask “Describe the components and their relationships.” |
+| Image generation | “Generate a simple illustration of a modular AI system.” |
+| Conversation follow-up | Ask “Turn your last answer into a three-column table and keep the key facts.” |
 
-Use the canvas to inspect the actual model and tier. Reload the conversation to inspect saved output and media. For a self-hosted instance, `/admin` exposes the node registry, role competence matrix and ordered workflow template editor.
+Open the canvas to follow the workflow and see which models are running. To refine the same round, change its template, model or role prompt on the canvas. To start a follow-up, use the prompt box.
 
 ## Built for recoverable execution
 
-![Interrupted-stream result recovery and commit reconciliation](docs/readme/result-recovery.svg)
-
-- **Run identity:** history records are appended per run; duplicate writes are idempotent and conflicting payloads preserve both copies.
-- **Result reconciliation:** incomplete SSE is not treated as successful output. A read-only lookup restores the committed result or retains a pending confirmation state without automatically re-running inference.
-- **Media integrity:** image-producing candidates bypass text-only result caching; validated output is staged before delivery. A candidate deadline includes the publish stage; late results cannot become the accepted output.
-- **Settlement recovery:** a dedicated billing schedule or same-origin administrator action can recover pending settlements independently of attachment cleanup.
+- Resumable execution with automatic reconciliation of committed results.
+- Validated media delivery with bounded execution and fallback recovery.
+- Reliable billing with idempotent settlement and automated recovery.
 
 ## Self-hosting
 
@@ -105,8 +102,6 @@ npm run dev       # local development after configuration
 npm run deploy    # deploy your configured Worker
 ```
 
-The sample enables billing recovery every 15 minutes. Attachment cleanup is a separate daily maintenance schedule; review retention requirements before enabling it. When all schedules are off, use the administrator's billing recovery panel.
-
 ## Engineering & verification
 
 ```bash
@@ -124,7 +119,7 @@ npm run format:check
 | Browser dependency inventory | 15 entries verified |
 | Typecheck, lint, formatting and dependency gate | Passed |
 
-[CI evidence at `ea6936c4` (2026-12-04)](https://github.com/AndrewWangDev/NanoMesh/actions/runs/47271788746). Integration tests simulate external compute and storage; these counts are regression evidence, not production throughput or latency benchmarks.
+[CI results for `726a13bd` (2026-12-04)](https://github.com/AndrewWangDev/NanoMesh/actions/runs/47332644109)
 
 | Code guide | Start here |
 | :--- | :--- |
@@ -134,10 +129,8 @@ npm run format:check
 | Browser execution and canvas | [`public/app.js`](public/app.js) · [`public/local-runner.js`](public/local-runner.js) |
 | Test harness | [`tests/`](tests/) |
 
-**Scope:** the current template editor and scheduler support ordered multi-stage pipelines with supported parallel execution patterns. Arbitrary graph construction is not advertised. Local inference does not imply an entirely offline system; model downloads, orchestration, persistence and selected remote tasks may require network access. Actual model support and costs depend on configuration.
-
 ## License
 
-[MIT](LICENSE) · [Third-party attribution and model notices](NOTICE). Models and provider services retain their own licenses and terms. NanoMesh is the orchestration layer, not a grant of rights to third-party weights or services.
+[MIT](LICENSE) · [Third-party attribution and model notices](NOTICE). Third-party models and services are subject to their respective licenses and terms.
 
 Built by [Andrew Wang Dev](https://andrewwangdev.com).

@@ -2,7 +2,7 @@
 
 [Product overview](../README.md) · [中文工程说明](engineering.zh-CN.md) · [Deployment](../DEPLOY.md)
 
-This document describes the implementation at the [verified baseline `ea6936c4`](https://github.com/AndrewWangDev/NanoMesh/tree/ea6936c41a8701d75eb64e1118346ddf25ce8ba8). The runtime source and deployment configuration are authoritative. The public workspace's active registry and actual upstream availability can change independently.
+This document describes the implementation at the [verified baseline `726a13bd`](https://github.com/AndrewWangDev/NanoMesh/tree/726a13bd39b6da3624454bcb0752994ca89ad845). The runtime source and deployment configuration are authoritative. The public workspace's active registry and actual upstream availability can change independently.
 
 ## 1. Request and asset model
 
@@ -88,12 +88,12 @@ Source: [`session.ts`](../src/api/session.ts), [`history.ts`](../src/api/history
 
 - Server-side authentication and resource-ownership checks protect session and asset APIs. History requests carry an account fence; this is not a claim of complete isolation of every stale in-memory browser tab across account switches.
 - The browser sanitizes rendered Markdown (DOMPurify 3.5.1 at this baseline) and has an escaped-text fallback. The main page uses a restrictive script CSP. Dependency inventory and advisory checks run in CI.
-- Use the deployment guide for dedicated secrets, asset credentials, Turnstile and outbound mail configuration. Browser-local execution still depends on orchestration, state and model-download traffic when applicable; it does not provide a blanket zero-egress guarantee.
+- Browser inference runs on the user's device. The browser connects to the Worker for orchestration, continuation and session persistence, and downloads uncached model files from the configured source. Remote inference calls the provider selected for the role. Model availability and per-run credit charges follow the deployment's enabled models and configured rates. [Deployment guide](../DEPLOY.md)
 - Isolate-local rate limiting is not a globally synchronized quota. Billing recovery, log/attachment retention and cloud model credentials require deployment-specific configuration.
 - The sample billing-only schedule does not clean R2. Enable daily maintenance only when its retention side effects are desired.
 
 ## 7. Reproducing the regression evidence
 
-Run the documented commands in the repository root. `tests/unit_test.ts` exercises logic and browser VM flows; `tests/integration_test.ts` simulates Worker dependencies (including nine browser/edge/VPS scheduling combinations); `tests/sqlite_state_closure_test.ts` applies real SQLite migrations and exercises state contracts while substituting external dependencies. The [CI snapshot](https://github.com/AndrewWangDev/NanoMesh/actions/runs/47271788746) passed 27 unit suites, 28 integration scenarios, 39 migrations and dependency/static checks. These tests do not establish a production benchmark, universal hardware compatibility or an authenticated live workflow result.
+Run the documented commands in the repository root. `tests/unit_test.ts` exercises logic and browser VM flows; `tests/integration_test.ts` simulates Worker dependencies (including nine browser/edge/VPS scheduling combinations); `tests/sqlite_state_closure_test.ts` applies real SQLite migrations and exercises state contracts while substituting external dependencies. The [CI run](https://github.com/AndrewWangDev/NanoMesh/actions/runs/47332644109) passed 27 unit suites, 28 integration scenarios, 39 migrations and dependency/static checks. Production throughput, latency, hardware compatibility and authenticated live workflows require runtime measurements.
 
-[Original technical README at the same baseline](https://github.com/AndrewWangDev/NanoMesh/blob/ea6936c41a8701d75eb64e1118346ddf25ce8ba8/README.md#english) is retained in Git history for historical protocol examples. Use current source and these notes for implementation semantics, rather than treating every historical statement as a current guarantee.
+[Earlier technical README](https://github.com/AndrewWangDev/NanoMesh/blob/ea6936c41a8701d75eb64e1118346ddf25ce8ba8/README.md#english) contains historical protocol examples. Use the current source and these notes for implementation semantics.

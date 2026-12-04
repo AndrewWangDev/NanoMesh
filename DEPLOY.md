@@ -184,8 +184,10 @@ NanoMesh implements a layered defense model: inside the Worker, L1 zero-latency 
 
 Navigate to `/admin` on your deployed site and sign in with the `ADMIN_PASSWORD` configured in Step 5 to access the centralized node registry.
 
+Enable the models and templates your deployment will use, and verify that each required role has an eligible model. Configure each model's credit rate in the registry and account for any provider charges separately.
+
 ### 3.1 Light Node (Browser WebGPU)
-- **Mechanism**: Model weights are stored in R2. The frontend fetches them via HTTP ranges and executes inference on the user's local GPU using WebGPU, incurring zero server compute costs.
+- **Mechanism**: The browser downloads uncached weights from the configured source, such as R2, and runs inference on the user's device. The browser still connects to the Worker for workflow orchestration, continuation and saving results.
 - **Configuration Steps**:
   1. Open the Admin Console and click **Deploy New Compute Node**.
   2. **Tier Target**: Select `Browser WebGPU / WASM`.
