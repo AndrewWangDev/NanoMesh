@@ -1946,14 +1946,27 @@ export async function getBillingQueueStatus(env: Env) {
 }
 
 export async function retryPendingBillingSettlements(env: Env) {
-  // Fence abandoned runs before releasing their reservations. Allow a full day
-  // for active inference, handoff, and result submission before sweeping.
+  // Give abandoned reservations the existing one-day grace period. Browser
+  // tails without a reservation can close once their execution lease expires.
   await env.DB.prepare(
     `UPDATE dag_run_plans AS p SET commit_state='ABORTED', status='ABORTED',
-       failure_code='session_lock_expired', failure_status=409, client_commit_nonce_hash=NULL
+       failure_code='session_lock_expired', failure_status=409, client_commit_nonce_hash=NULL,
+       updated_at=CURRENT_TIMESTAMP
      WHERE p.commit_state='PENDING'
-       AND EXISTS (SELECT 1 FROM phase_reservations r WHERE r.user_id=p.user_id AND r.run_id=p.run_id
-          GROUP BY r.run_id HAVING datetime(MAX(r.created_at))<datetime('now','-1 day'))
+       AND (
+         EXISTS (SELECT 1 FROM phase_reservations r WHERE r.user_id=p.user_id AND r.run_id=p.run_id
+           GROUP BY r.run_id HAVING datetime(MAX(r.created_at))<datetime('now','-1 day'))
+         OR (
+           p.exec_owner='BROWSER_TAIL' AND p.status='RUNNING'
+           AND NOT EXISTS (SELECT 1 FROM phase_reservations r WHERE r.user_id=p.user_id AND r.run_id=p.run_id)
+           AND EXISTS (
+             SELECT 1 FROM chat_session_states s
+             WHERE s.user_id=p.user_id AND s.session_id=p.session_id AND s.active_run_id=p.run_id
+               AND s.deleted_at IS NULL AND s.occupancy_phase='EXECUTING'
+               AND julianday(s.lock_expires_at)<=julianday('now')
+           )
+         )
+       )
        AND NOT EXISTS (SELECT 1 FROM chat_session_states s WHERE s.user_id=p.user_id AND s.session_id=p.session_id
          AND s.active_run_id=p.run_id AND datetime(s.lock_expires_at)>datetime('now'))`
   ).run();

@@ -4085,7 +4085,7 @@ async function runRealSqliteClosureSuite() {
     "  [PASS] History media distinguishes original and legacy revision despite shared commit ID"
   );
 
-  async function prepareCancellation(label: string, tail: boolean) {
+  async function prepareBrowserRun(label: string, tail: boolean) {
     const sessionId = "cancel-download-" + label;
     const runId = sessionId + "-run";
     const dag = buildSampleDag();
@@ -4158,19 +4158,19 @@ async function runRealSqliteClosureSuite() {
       db
         .prepare("SELECT active_run_id FROM chat_session_states WHERE user_id=? AND session_id=?")
         .get(billingUser, sessionId)?.active_run_id;
-    return { runId, handshakeId, cancel, resume, commit, occupancy };
+    return { sessionId, runId, handshakeId, credential, cancel, resume, commit, occupancy };
   }
 
-  const tailCancelled = await prepareCancellation("tail", true);
+  const tailCancelled = await prepareBrowserRun("tail", true);
   assert.equal((await tailCancelled.cancel()).status, 200);
   assert.equal((await tailCancelled.cancel()).status, 200);
   assert.equal(tailCancelled.occupancy(), null);
   assert.equal((await tailCancelled.commit()).status, 403);
-  const tailCommitted = await prepareCancellation("tail-commit-wins", true);
+  const tailCommitted = await prepareBrowserRun("tail-commit-wins", true);
   assert.equal((await tailCommitted.commit()).status, 200);
   assert.equal((await tailCommitted.cancel()).status, 409);
 
-  const midCancelled = await prepareCancellation("middle", false);
+  const midCancelled = await prepareBrowserRun("middle", false);
   assert.equal((await midCancelled.cancel()).status, 200);
   assert.equal((await midCancelled.cancel()).status, 200);
   assert.equal(midCancelled.occupancy(), null);
@@ -4181,7 +4181,7 @@ async function runRealSqliteClosureSuite() {
       .get(midCancelled.handshakeId)?.status,
     "ABORTED"
   );
-  const midResumed = await prepareCancellation("resume-wins", false);
+  const midResumed = await prepareBrowserRun("resume-wins", false);
   assert.equal(await midResumed.resume(), "reserved");
   assert.equal((await midResumed.cancel()).status, 409);
   assert.equal(midResumed.occupancy(), midResumed.runId);
@@ -4192,6 +4192,69 @@ async function runRealSqliteClosureSuite() {
   );
   console.log(
     "  [PASS] Browser download cancellation arbitrates with handover and commit in both orders"
+  );
+
+  const expiredTail = await prepareBrowserRun("cron-expired-tail", true);
+  const liveTail = await prepareBrowserRun("cron-live-tail", true);
+  const awaitingTail = await prepareBrowserRun("cron-awaiting-tail", true);
+  const reservedTail = await prepareBrowserRun("cron-reserved-tail", true);
+  const expireLease = (sessionId: string) =>
+    db
+      .prepare(
+        "UPDATE chat_session_states SET lock_expires_at=datetime('now','-1 minute') WHERE user_id=? AND session_id=?"
+      )
+      .run(billingUser, sessionId);
+  const readTailPlan = (runId: string) =>
+    db
+      .prepare(
+        "SELECT status, commit_state, failure_code, client_commit_nonce_hash FROM dag_run_plans WHERE user_id=? AND run_id=?"
+      )
+      .get(billingUser, runId);
+  expireLease(expiredTail.sessionId);
+  expireLease(reservedTail.sessionId);
+  assert.ok("client_commit_token" in awaitingTail.credential);
+  assert.equal(
+    await markSessionAwaitingCommit(
+      env,
+      billingUser,
+      awaitingTail.sessionId,
+      awaitingTail.runId,
+      awaitingTail.credential.client_commit_token
+    ),
+    true
+  );
+  const beforeTailSweep = balance();
+  assert.equal(
+    await reservePhaseCredits(env, billingUser, reservedTail.runId, "initial_stream", "test", 1),
+    "reserved"
+  );
+  const sweepBrowserTails = () => runBillingCron("*/15 * * * *");
+  await sweepBrowserTails();
+  assert.equal(readTailPlan(expiredTail.runId)?.status, "ABORTED");
+  assert.equal(readTailPlan(expiredTail.runId)?.commit_state, "ABORTED");
+  assert.equal(readTailPlan(expiredTail.runId)?.failure_code, "session_lock_expired");
+  assert.equal(readTailPlan(expiredTail.runId)?.client_commit_nonce_hash, null);
+  assert.equal((await expiredTail.commit()).status, 403);
+  assert.equal(readTailPlan(liveTail.runId)?.commit_state, "PENDING");
+  assert.equal((await liveTail.commit()).status, 200);
+  assert.equal(readTailPlan(awaitingTail.runId)?.status, "AWAITING_COMMIT");
+  assert.equal(readTailPlan(reservedTail.runId)?.commit_state, "PENDING");
+  assert.equal(balance(), beforeTailSweep - 1);
+
+  expireLease(awaitingTail.sessionId);
+  db.prepare(
+    "UPDATE phase_reservations SET created_at=datetime('now','-2 days') WHERE user_id=? AND run_id=?"
+  ).run(billingUser, reservedTail.runId);
+  await sweepBrowserTails();
+  await sweepBrowserTails();
+  assert.equal(readTailPlan(liveTail.runId)?.commit_state, "COMMITTED");
+  assert.equal(readTailPlan(awaitingTail.runId)?.status, "AWAITING_COMMIT");
+  assert.equal((await awaitingTail.commit()).status, 200);
+  assert.equal(readTailPlan(reservedTail.runId)?.commit_state, "ABORTED");
+  assert.equal(balance(), beforeTailSweep);
+  assert.equal(billingR2Calls, 0);
+  console.log(
+    "  [PASS] Billing Cron closes expired browser tails and preserves commits and refunds"
   );
 
   console.log("  ✓ NM-A05 durable reservation, supplement, duplicate and crash refund: PASSED");
