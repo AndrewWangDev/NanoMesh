@@ -32,6 +32,59 @@ function formatFileSize(bytes) {
 }
 
 // --- Secure Markdown Sanitization Pipeline (DOMPurify + marked) ---
+let markdownPurifyHookInstalled = false;
+function isSafeLocalOrInlineImageSrc(rawSrc) {
+  if (!rawSrc || typeof rawSrc !== 'string') return false;
+  const trimmed = rawSrc.trim();
+  if (!trimmed) return false;
+  if (trimmed.startsWith('blob:')) return true;
+  if (/^data:image\/(?:png|jpeg|jpg|webp|gif);base64,/i.test(trimmed)) return true;
+  if (trimmed.startsWith('/') && !trimmed.startsWith('//')) return true;
+  try {
+    const parsed = new URL(trimmed, window.location.origin);
+    return parsed.origin === window.location.origin && (parsed.protocol === 'https:' || parsed.protocol === 'http:');
+  } catch {
+    return false;
+  }
+}
+
+function ensureMarkdownPurifyHooks() {
+  if (markdownPurifyHookInstalled || !window.DOMPurify || typeof window.DOMPurify.addHook !== 'function') {
+    return;
+  }
+  markdownPurifyHookInstalled = true;
+  window.DOMPurify.addHook('afterSanitizeAttributes', (node) => {
+    if (!node || !node.tagName) return;
+    const tag = node.tagName.toUpperCase();
+    if (tag === 'IMG') {
+      node.removeAttribute('srcset');
+      node.removeAttribute('imagesrcset');
+      const src = node.getAttribute('src') || '';
+      if (!isSafeLocalOrInlineImageSrc(src)) {
+        const altText = (node.getAttribute('alt') || '').trim();
+        let safeHref = null;
+        try {
+          const parsed = new URL(src.trim());
+          if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+            safeHref = parsed.href;
+          }
+        } catch {}
+        if (safeHref && node.parentNode) {
+          const link = document.createElement('a');
+          link.setAttribute('href', safeHref);
+          link.setAttribute('target', '_blank');
+          link.setAttribute('rel', 'noopener noreferrer');
+          link.textContent = altText ? `[Image: ${altText}]` : `[External Image]`;
+          node.parentNode.replaceChild(link, node);
+        } else {
+          node.removeAttribute('src');
+          if (node.parentNode) node.parentNode.removeChild(node);
+        }
+      }
+    }
+  });
+}
+
 function safeRenderMarkdown(rawText) {
   if (!rawText) return '';
   let html = '';
@@ -45,12 +98,13 @@ function safeRenderMarkdown(rawText) {
     html = `<pre style="white-space: pre-wrap; font-family: inherit;">${escapeHtml(rawText)}</pre>`;
   }
 
-  // Sanitize with DOMPurify if present to eliminate any XSS vulnerability
+  // Sanitize with DOMPurify if present to eliminate XSS and external auto-loaded media exfiltration
   if (window.DOMPurify && typeof window.DOMPurify.sanitize === 'function') {
+    ensureMarkdownPurifyHooks();
     return window.DOMPurify.sanitize(html, {
       ADD_ATTR: ['target', 'rel'],
-      FORBID_TAGS: ['style', 'script', 'iframe', 'object', 'embed', 'form'],
-      FORBID_ATTR: ['onerror', 'onload', 'onclick', 'onmouseover', 'onfocus', 'onblur']
+      FORBID_TAGS: ['style', 'script', 'iframe', 'object', 'embed', 'form', 'picture', 'source', 'video', 'audio'],
+      FORBID_ATTR: ['onerror', 'onload', 'onclick', 'onmouseover', 'onfocus', 'onblur', 'srcset', 'imagesrcset', 'poster', 'background']
     });
   }
 
@@ -862,9 +916,17 @@ document.addEventListener('DOMContentLoaded', async () => {
     window.location.href = '/login.html';
   });
 
-  async function executeDeleteAccount() {
-    const res = await fetch('/api/user/delete', { method: 'POST' });
-    const data = await res.json();
+  async function executeDeleteAccount(password) {
+    const payload = { confirm: 'DELETE_ACCOUNT' };
+    if (typeof password === 'string' && password.length > 0) {
+      payload.password = password;
+    }
+    const res = await fetch('/api/user/delete', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await res.json().catch(() => ({}));
     if (!res.ok) {
       if (data.error === 'error.hasFrozenCredits') {
         window.showModal(
@@ -882,6 +944,13 @@ document.addEventListener('DOMContentLoaded', async () => {
   }
 
   function showDeleteAccountWarning() {
+    const needsPwd = Boolean(user && user.has_password);
+    const pwdInputHtml = needsPwd
+      ? `<div style="margin-top: 1rem;">
+           <label for="delete-account-pwd-input" style="display:block;font-size:0.85rem;margin-bottom:0.4rem;color:var(--text-primary);">${getLocale() === 'zh' ? '请输入当前账号密码以确认注销' : 'Enter your current password to confirm deletion'}</label>
+           <input id="delete-account-pwd-input" type="password" autocomplete="current-password" style="width:100%;padding:0.6rem 0.75rem;border-radius:8px;border:1px solid var(--border-color);background:var(--bg-primary);color:var(--text-primary);box-sizing:border-box;" />
+         </div>`
+      : '';
     const html = `
       <div style="text-align: left; color: var(--text-secondary); font-size: 0.95rem; line-height: 1.6; margin-bottom: 1.5rem;">
         <ul style="padding-left: 1.5rem; margin: 0; display: flex; flex-direction: column; gap: 0.75rem;">
@@ -890,6 +959,7 @@ document.addEventListener('DOMContentLoaded', async () => {
           <li>${t('deleteAccount.warn3')}</li>
           <li>${t('deleteAccount.warn4')}</li>
         </ul>
+        ${pwdInputHtml}
       </div>
     `;
     window.showModal(
@@ -897,8 +967,17 @@ document.addEventListener('DOMContentLoaded', async () => {
       html,
       t('deleteAccount.confirm'),
       () => {
+        let pwd = '';
+        if (needsPwd) {
+          const inp = document.getElementById('delete-account-pwd-input');
+          pwd = inp ? inp.value : '';
+          if (!pwd) {
+            localToast(getLocale() === 'zh' ? '请输入当前密码以确认注销' : 'Please enter your current password to confirm');
+            return;
+          }
+        }
         window.hideModal();
-        executeDeleteAccount();
+        executeDeleteAccount(pwd);
       }
     );
   }

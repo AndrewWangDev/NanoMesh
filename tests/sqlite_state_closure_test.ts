@@ -52,7 +52,10 @@ import { handleDeleteHistoryItem, handleGetHistory, handleSaveHistory } from "..
 import { handleDeleteAccount } from "../src/api/user";
 import { handleChatUpload } from "../src/api/presign";
 import { handleRedeem } from "../src/api/billing";
-import { handleRegister } from "../src/api/auth";
+import { handleRegister, handleResetPassword } from "../src/api/auth";
+import { hashPasswordPBKDF2 } from "../src/lib/password";
+import { ACTIVE_USER_EMAIL_SQL, getSession } from "../src/auth/middleware";
+import { getPersistentSalt } from "../src/api/billing";
 import {
   computeDeterministicSignature,
   lookupDeterministicCache,
@@ -144,6 +147,17 @@ function createSqliteR2(opts?: { failDelete?: boolean }) {
       if (!hit) return null;
       return {
         size: hit.body.byteLength,
+        httpEtag: `"etag-${hit.body.byteLength}"`,
+        body: new ReadableStream({
+          start(controller) {
+            controller.enqueue(hit.body.slice());
+            controller.close();
+          }
+        }),
+        writeHttpMetadata(headers: Headers) {
+          const ct = hit.metadata?.httpMetadata?.contentType;
+          if (ct) headers.set("Content-Type", ct);
+        },
         async arrayBuffer() {
           return hit.body.slice().buffer;
         },
@@ -1272,6 +1286,7 @@ async function runRealSqliteClosureSuite() {
       }
     } as any,
     JWT_SECRET: "real-sqlite-test-jwt-secret-99999",
+    TURNSTILE_SECRET_KEY: "test-turnstile-secret-key",
     ADMIN_PASSWORD: "AdminPassword999!",
     FRONTEND_URL: "https://nanomesh.local",
     ENVIRONMENT: "development"
@@ -2448,13 +2463,18 @@ async function runRealSqliteClosureSuite() {
   );
 
   // Account deletion wipes EVERY 0024/0025 table + R2 prefix purges
-  await handleDeleteAccount(
+  const delUserARes = await handleDeleteAccount(
     new Request("https://nanomesh.local/api/user", {
       method: "POST",
-      headers: { Cookie: `session=${tokenA}` }
+      headers: {
+        Cookie: `session=${tokenA}`,
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({ confirm: "DELETE_ACCOUNT" })
     }),
     env
   );
+  assert.equal(delUserARes.status, 200, "Account deletion for passwordless userA must succeed");
   for (const tbl of [
     "user_chat_sessions",
     "chat_session_states",
@@ -4902,7 +4922,11 @@ async function runRealSqliteClosureSuite() {
   const delGuardRes = await handleDeleteAccount(
     new Request("https://nanomesh.local/api/user/delete", {
       method: "POST",
-      headers: { Cookie: `session=${s17DelToken}` }
+      headers: {
+        Cookie: `session=${s17DelToken}`,
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({ confirm: "DELETE_ACCOUNT" })
     }),
     env
   );
@@ -5121,6 +5145,7 @@ async function runRealSqliteClosureSuite() {
   await verifyUploadModalities(db, env);
   await verifyConcurrentProfileRename(db, env);
   await verifyWave1ClosureRegressions(db, env, r2);
+  await verifyWave2SecurityAndCronRegressions(db, env, r2);
   console.log("\n==================================================");
   console.log("   🎉 REAL SQLITE STATE CLOSURE SUITE PASSED!     ");
   console.log("==================================================");
@@ -6038,6 +6063,537 @@ async function verifyWave1ClosureRegressions(
 
   console.log(
     "  ✓ Wave 1 Closure Regressions (Billing, Doc Staging, Handshake Claim, Lock, Rerun/0-Credit, Overage): PASSED"
+  );
+}
+
+async function verifyWave2SecurityAndCronRegressions(
+  db: DatabaseSync,
+  env: Env,
+  r2: { objects: Map<string, any> }
+) {
+  const w2User = "usr_wave2_sec";
+  const w2PwdHash = await hashPasswordPBKDF2("Wave2StrongPass1!");
+  db.prepare(
+    "INSERT OR REPLACE INTO users (user_id, email, username, password_hash, credits, token_version) VALUES (?, ?, ?, ?, 100, 1)"
+  ).run(w2User, "wave2.user@gmail.com", "wave2user", w2PwdHash);
+  const w2Token = await signJWT({ userId: w2User, tokenVersion: 1 }, env.JWT_SECRET, 3600);
+  const w2Env: Env = { ...env, ADMIN_PASSWORD: "Wave2AdminSecret!2026" };
+
+  // 1. CSRF & Content-Type enforcement (including Cookie + Authorization non-bypass)
+  const originNullRes = await worker.fetch(
+    new Request("https://nanomesh.local/api/user/profile", {
+      method: "PUT",
+      headers: {
+        Cookie: `session=${w2Token}`,
+        Origin: "null",
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({ username: "csrfnull" })
+    }),
+    w2Env,
+    {} as ExecutionContext
+  );
+  assert.equal(
+    originNullRes.status,
+    403,
+    "Origin: null with session cookie must be rejected with 403"
+  );
+
+  const crossOriginRes = await worker.fetch(
+    new Request("https://nanomesh.local/api/user/profile", {
+      method: "PUT",
+      headers: {
+        Cookie: `session=${w2Token}`,
+        Origin: "https://evil.example",
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({ username: "csrfevil" })
+    }),
+    w2Env,
+    {} as ExecutionContext
+  );
+  assert.equal(crossOriginRes.status, 403, "Cross-origin Origin header must be rejected with 403");
+
+  const conflictFetchSiteRes = await worker.fetch(
+    new Request("https://nanomesh.local/api/user/profile", {
+      method: "PUT",
+      headers: {
+        Cookie: `session=${w2Token}`,
+        Origin: "https://nanomesh.local",
+        "Sec-Fetch-Site": "cross-site",
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({ username: "csrfconflict" })
+    }),
+    w2Env,
+    {} as ExecutionContext
+  );
+  assert.equal(
+    conflictFetchSiteRes.status,
+    403,
+    "Conflicting same-origin Origin + cross-site Sec-Fetch-Site must be rejected with 403"
+  );
+
+  // Authorization header MUST NOT bypass Cookie CSRF check
+  const cookiePlusBearerCsrf = await worker.fetch(
+    new Request("https://nanomesh.local/api/user/profile", {
+      method: "PUT",
+      headers: {
+        Cookie: `session=${w2Token}`,
+        Authorization: `Bearer ${w2Token}`,
+        Origin: "https://evil.example",
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({ username: "csrfbypass" })
+    }),
+    w2Env,
+    {} as ExecutionContext
+  );
+  assert.equal(
+    cookiePlusBearerCsrf.status,
+    403,
+    "Authorization header MUST NOT bypass Cookie CSRF validation when session cookie is present"
+  );
+
+  // Admin cookie + Authorization header + cross-origin must STILL be rejected with 403
+  const adminLoginRes = await worker.fetch(
+    new Request("https://nanomesh.local/api/admin/login", {
+      method: "POST",
+      headers: {
+        Origin: "https://nanomesh.local",
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({ password: "Wave2AdminSecret!2026" })
+    }),
+    w2Env,
+    {} as ExecutionContext
+  );
+  assert.equal(adminLoginRes.status, 200);
+  const adminSetCookie = adminLoginRes.headers.get("Set-Cookie") || "";
+  assert.ok(
+    adminSetCookie.includes("SameSite=Strict"),
+    "admin_session cookie must be issued with SameSite=Strict"
+  );
+  const adminCookiePair = adminSetCookie.split(";")[0];
+  const adminCsrfWithAuthHeader = await worker.fetch(
+    new Request("https://nanomesh.local/api/admin/logout", {
+      method: "POST",
+      headers: {
+        Cookie: adminCookiePair,
+        Authorization: "Bearer dummy-header",
+        Origin: "https://evil.example"
+      }
+    }),
+    w2Env,
+    {} as ExecutionContext
+  );
+  assert.equal(
+    adminCsrfWithAuthHeader.status,
+    403,
+    "admin_session Cookie CSRF must NOT be bypassed by Authorization header"
+  );
+
+  // Pure Bearer client (no auth cookie) remains compatible
+  const pureBearerRes = await worker.fetch(
+    new Request("https://nanomesh.local/api/user/profile", {
+      method: "PUT",
+      headers: {
+        Authorization: `Bearer ${w2Token}`,
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({ username: "wave2bearer" })
+    }),
+    w2Env,
+    {} as ExecutionContext
+  );
+  assert.equal(
+    pureBearerRes.status,
+    200,
+    "Pure Bearer client without auth cookies must remain allowed"
+  );
+
+  // Bodyless same-origin POST /api/admin/logout allowed (no Content-Type)
+  const adminLogoutRes = await worker.fetch(
+    new Request("https://nanomesh.local/api/admin/logout", {
+      method: "POST",
+      headers: {
+        Cookie: adminCookiePair,
+        Origin: "https://nanomesh.local"
+      }
+    }),
+    w2Env,
+    {} as ExecutionContext
+  );
+  assert.equal(adminLogoutRes.status, 200, "Bodyless same-origin admin logout must succeed");
+
+  // Exact JSON Content-Type enforcement (415 on text/plain and application/json-evil)
+  for (const badCt of ["text/plain", "application/json-evil"]) {
+    const badCtRes = await worker.fetch(
+      new Request("https://nanomesh.local/api/user/profile", {
+        method: "PUT",
+        headers: {
+          Cookie: `session=${w2Token}`,
+          Origin: "https://nanomesh.local",
+          "Content-Type": badCt
+        },
+        body: JSON.stringify({ username: "badct" })
+      }),
+      w2Env,
+      {} as ExecutionContext
+    );
+    assert.equal(badCtRes.status, 415, `Content-Type ${badCt} must return 415`);
+  }
+
+  // Multipart /api/user/avatar remains compatible (not 415)
+  const avatarForm = new FormData();
+  avatarForm.append(
+    "file",
+    new Blob([new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 0, 0])], { type: "image/png" }),
+    "av.png"
+  );
+  const avatarRes = await worker.fetch(
+    new Request("https://nanomesh.local/api/user/avatar", {
+      method: "POST",
+      headers: {
+        Cookie: `session=${w2Token}`,
+        Origin: "https://nanomesh.local"
+      },
+      body: avatarForm
+    }),
+    w2Env,
+    {} as ExecutionContext
+  );
+  assert.equal(avatarRes.status, 200, "Multipart /api/user/avatar must remain supported");
+
+  // 2. Account deletion re-auth + password rate limit + canonical tombstone
+  const missingConfirmRes = await handleDeleteAccount(
+    new Request("https://nanomesh.local/api/user/delete", {
+      method: "POST",
+      headers: { Cookie: `session=${w2Token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ password: "Wave2StrongPass1!" })
+    }),
+    w2Env
+  );
+  assert.equal(missingConfirmRes.status, 400);
+
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const wrongPwdRes = await handleDeleteAccount(
+      new Request("https://nanomesh.local/api/user/delete", {
+        method: "POST",
+        headers: { Cookie: `session=${w2Token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ confirm: "DELETE_ACCOUNT", password: "WrongPassword999!" })
+      }),
+      w2Env
+    );
+    assert.equal(wrongPwdRes.status, 400, `Wrong password attempt ${attempt + 1} must return 400`);
+    assert.equal(((await wrongPwdRes.json()) as any).error, "error.incorrectOldPassword");
+  }
+  const rateLimitedDelRes = await handleDeleteAccount(
+    new Request("https://nanomesh.local/api/user/delete", {
+      method: "POST",
+      headers: { Cookie: `session=${w2Token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ confirm: "DELETE_ACCOUNT", password: "Wave2StrongPass1!" })
+    }),
+    w2Env
+  );
+  assert.equal(
+    rateLimitedDelRes.status,
+    429,
+    "6th account delete password attempt within 15m window must trigger 429 rate limit"
+  );
+
+  // Clear pwd_change_try_* counter for this user and complete real deletion
+  db.prepare("DELETE FROM system_counters WHERE key LIKE ?").run(`pwd_change_try_%_${w2User}`);
+  const okDelRes = await handleDeleteAccount(
+    new Request("https://nanomesh.local/api/user/delete", {
+      method: "POST",
+      headers: { Cookie: `session=${w2Token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ confirm: "DELETE_ACCOUNT", password: "Wave2StrongPass1!" })
+    }),
+    w2Env
+  );
+  assert.equal(okDelRes.status, 200);
+
+  // Canonicalized Gmail +alias/dot re-registration blocked by tombstone (403)
+  const aliasEmail = "wave2user+newalias@gmail.com";
+  db.prepare(
+    "INSERT INTO verification_codes (email, code, expires_at) VALUES (?, '246810', datetime('now', '+10 minutes'))"
+  ).run(aliasEmail);
+  const origFetchW2 = globalThis.fetch;
+  globalThis.fetch = async (input: RequestInfo | URL) => {
+    const u =
+      typeof input === "string"
+        ? input
+        : input instanceof URL
+          ? input.toString()
+          : (input as any).url;
+    if (u.includes("turnstile")) {
+      return new Response(JSON.stringify({ success: true, hostname: "nanomesh.local" }), {
+        status: 200
+      });
+    }
+    return origFetchW2(input);
+  };
+  try {
+    const aliasRegRes = await handleRegister(
+      new Request("https://nanomesh.local/api/auth/register", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          username: "aliasreborn1",
+          email: aliasEmail,
+          password: "Password123!",
+          code: "246810",
+          turnstile_token: "ok"
+        })
+      }),
+      w2Env
+    );
+    assert.equal(
+      aliasRegRes.status,
+      403,
+      "Re-registering with Gmail dot/plus/googlemail alias after deletion must hit 403 cooldown"
+    );
+
+    // Reset-password rejects missing/blank turnstile_token with 400
+    const noCaptchaResetRes = await handleResetPassword(
+      new Request("https://nanomesh.local/api/auth/reset-password", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.77" },
+        body: JSON.stringify({
+          email: "someone@gmail.com",
+          code: "123456",
+          newPassword: "NewPassword123!"
+        })
+      }),
+      w2Env
+    );
+    assert.equal(noCaptchaResetRes.status, 400);
+    assert.equal(((await noCaptchaResetRes.json()) as any).error, "error.invalidCaptcha");
+
+    // Reset-password writes salted email_pwd_rate_* hash (no raw '@' or unsalted SHA-256)
+    db.prepare("DELETE FROM system_counters WHERE key LIKE 'email_pwd_rate_%'").run();
+    const rateEmail = "Salted.Rate+Test@gmail.com";
+    await handleResetPassword(
+      new Request("https://nanomesh.local/api/auth/reset-password", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.78" },
+        body: JSON.stringify({
+          email: rateEmail,
+          code: "000000",
+          newPassword: "NewPassword123!",
+          turnstile_token: "ok"
+        })
+      }),
+      w2Env
+    );
+    const rateRows = db
+      .prepare("SELECT key FROM system_counters WHERE key LIKE 'email_pwd_rate_%'")
+      .all() as Array<{ key: string }>;
+    const unsaltedDigest = Array.from(
+      new Uint8Array(
+        await crypto.subtle.digest("SHA-256", new TextEncoder().encode("saltedrate@gmail.com"))
+      )
+    )
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join("")
+      .slice(0, 32);
+    const expectedSaltedDigest = Array.from(
+      new Uint8Array(
+        await crypto.subtle.digest(
+          "SHA-256",
+          new TextEncoder().encode("saltedrate@gmail.com" + getPersistentSalt(w2Env))
+        )
+      )
+    )
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join("")
+      .slice(0, 32);
+    assert.ok(
+      rateRows.some((r) => r.key.endsWith(`_${expectedSaltedDigest}`)),
+      "email_pwd_rate_* must use persistent-salted canonical email hash"
+    );
+    assert.equal(
+      rateRows.some((r) => r.key.includes("@") || r.key.includes(unsaltedDigest)),
+      false,
+      "email_pwd_rate_* must never contain raw email or unsalted SHA-256"
+    );
+  } finally {
+    globalThis.fetch = origFetchW2;
+  }
+
+  // 3. Active user with email 'deleted_user@gmail.com' is NOT treated as deleted
+  const legitDeletedPrefixUser = "usr_deleted_prefix_legit";
+  db.prepare(
+    "INSERT OR REPLACE INTO users (user_id, email, username, credits, token_version) VALUES (?, ?, ?, 10, 1)"
+  ).run(legitDeletedPrefixUser, "deleted_user@gmail.com", "deletedprefixok");
+  const legitDelToken = await signJWT(
+    { userId: legitDeletedPrefixUser, tokenVersion: 1 },
+    w2Env.JWT_SECRET,
+    3600
+  );
+  const legitSess = await getSession(
+    new Request("https://nanomesh.local/api/auth/me", {
+      headers: { Cookie: `session=${legitDelToken}` }
+    }),
+    w2Env
+  );
+  assert.equal(
+    legitSess?.userId,
+    legitDeletedPrefixUser,
+    "Legitimate deleted_user@gmail.com account must authenticate normally"
+  );
+  const activeSqlHit = db
+    .prepare(`SELECT user_id FROM users WHERE user_id = ? AND ${ACTIVE_USER_EMAIL_SQL}`)
+    .get(legitDeletedPrefixUser) as any;
+  assert.equal(activeSqlHit?.user_id, legitDeletedPrefixUser);
+  const tombstonedSqlHit = db
+    .prepare(`SELECT user_id FROM users WHERE user_id = ? AND ${ACTIVE_USER_EMAIL_SQL}`)
+    .get(w2User) as any;
+  assert.equal(
+    tombstonedSqlHit,
+    undefined,
+    "Tombstoned deleted_<id> must be excluded by ACTIVE_USER_EMAIL_SQL"
+  );
+
+  // 4. Passkey hardening: pre-DB validation, logout clears passkey_challenge, cross-user register rejected
+  let passkeyDbQueries = 0;
+  const spyPasskeyDb = createRealSqliteD1(db, async (sql) => {
+    if (sql.includes("user_passkeys")) passkeyDbQueries++;
+  });
+  const unauthPasskeyProbe = await worker.fetch(
+    new Request("https://nanomesh.local/api/auth/passkey/login/verify", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.79" },
+      body: JSON.stringify({
+        id: "any_cred_id",
+        response: {
+          clientDataJSON: Buffer.from(
+            JSON.stringify({
+              type: "webauthn.get",
+              challenge: "fake",
+              origin: "https://nanomesh.local"
+            })
+          ).toString("base64url"),
+          authenticatorData: Buffer.from("a".repeat(37)).toString("base64url"),
+          signature: "bad_sig"
+        }
+      })
+    }),
+    { ...w2Env, DB: spyPasskeyDb },
+    {} as ExecutionContext
+  );
+  assert.equal(unauthPasskeyProbe.status, 400);
+  assert.equal(
+    passkeyDbQueries,
+    0,
+    "Passkey login verify must reject missing/invalid challenge BEFORE querying user_passkeys"
+  );
+
+  const logoutRes = await worker.fetch(
+    new Request("https://nanomesh.local/api/auth/logout", {
+      method: "POST",
+      headers: { Origin: "https://nanomesh.local" }
+    }),
+    w2Env,
+    {} as ExecutionContext
+  );
+  assert.equal(logoutRes.status, 200);
+  const logoutCookies = logoutRes.headers.getSetCookie
+    ? logoutRes.headers.getSetCookie().join("\n")
+    : logoutRes.headers.get("Set-Cookie") || "";
+  assert.ok(
+    logoutCookies.includes("passkey_challenge=;") && logoutCookies.includes("Max-Age=0"),
+    "Logout must clear passkey_challenge cookie"
+  );
+
+  // 5. Cron: 0 3 * * * drains pending_r2_deletions + pending_r2_prefix_purges + old emails_sent_*; */15 makes zero R2 calls
+  await env.R2.put("tmp/usr_orphan_w2/a.bin", new Uint8Array([1, 2, 3]));
+  await env.R2.put("tmp/usr_orphan_prefix_w2/b.bin", new Uint8Array([4, 5, 6]));
+  db.prepare(
+    "INSERT OR REPLACE INTO pending_r2_deletions (delete_id, user_id, session_id, r2_key) VALUES (?, ?, ?, ?)"
+  ).run("del_w2_1", "usr_orphan_w2", "sess_orphan_w2", "tmp/usr_orphan_w2/a.bin");
+  db.prepare(
+    "INSERT OR REPLACE INTO pending_r2_prefix_purges (user_id, prefixes_json) VALUES (?, ?)"
+  ).run("usr_orphan_prefix_w2", JSON.stringify(["tmp/usr_orphan_prefix_w2/"]));
+  const todayStr = new Date().toISOString().slice(0, 10);
+  db.prepare("INSERT OR REPLACE INTO system_counters (key, value) VALUES (?, ?)").run(
+    "emails_sent_2020-01-01",
+    9
+  );
+  db.prepare("INSERT OR REPLACE INTO system_counters (key, value) VALUES (?, ?)").run(
+    `emails_sent_${todayStr}`,
+    2
+  );
+  let r2CallsIn15m = 0;
+  const r2Spy15m = new Proxy(env.R2 as any, {
+    get(target, prop) {
+      if (prop === "list" || prop === "delete" || prop === "get" || prop === "head") {
+        return (...args: any[]) => {
+          r2CallsIn15m++;
+          return target[prop](...args);
+        };
+      }
+      return target[prop];
+    }
+  });
+  await worker.scheduled(
+    { cron: "*/15 * * * *" } as ScheduledEvent,
+    { ...w2Env, R2: r2Spy15m },
+    {} as ExecutionContext
+  );
+  assert.equal(r2CallsIn15m, 0, "*/15 cron must strictly perform zero R2 calls");
+
+  await worker.scheduled({ cron: "0 3 * * *" } as ScheduledEvent, w2Env, {} as ExecutionContext);
+  assert.equal(
+    r2.objects.has("tmp/usr_orphan_w2/a.bin"),
+    false,
+    "0 3 * * * cron must drain pending_r2_deletions"
+  );
+  assert.equal(
+    r2.objects.has("tmp/usr_orphan_prefix_w2/b.bin"),
+    false,
+    "0 3 * * * cron must drain pending_r2_prefix_purges"
+  );
+  assert.equal(
+    db.prepare("SELECT value FROM system_counters WHERE key = 'emails_sent_2020-01-01'").get(),
+    undefined,
+    "0 3 * * * cron must prune stale emails_sent_* counters"
+  );
+  assert.ok(
+    db.prepare("SELECT value FROM system_counters WHERE key = ?").get(`emails_sent_${todayStr}`),
+    "0 3 * * * cron must preserve current emails_sent_* counter"
+  );
+
+  // 6. Cache-Control: private, no-store on sensitive API responses, preserving public asset cache
+  const meRes = await worker.fetch(
+    new Request("https://nanomesh.local/api/auth/me", {
+      headers: { Cookie: `session=${legitDelToken}` }
+    }),
+    w2Env,
+    {} as ExecutionContext
+  );
+  assert.equal(meRes.headers.get("Cache-Control"), "private, no-store");
+  const histRes = await worker.fetch(
+    new Request("https://nanomesh.local/api/history", {
+      headers: { Cookie: `session=${legitDelToken}` }
+    }),
+    w2Env,
+    {} as ExecutionContext
+  );
+  assert.equal(histRes.headers.get("Cache-Control"), "private, no-store");
+  await env.R2.put("models/light/w2_cache_check.onnx", new Uint8Array([1, 2, 3]), {
+    httpMetadata: { contentType: "application/octet-stream" }
+  });
+  const pubAssetRes = await worker.fetch(
+    new Request("https://nanomesh.local/api/assets/models/light/w2_cache_check.onnx"),
+    w2Env,
+    {} as ExecutionContext
+  );
+  assert.equal(pubAssetRes.headers.get("Cache-Control"), "public, max-age=31536000, immutable");
+
+  console.log(
+    "  ✓ Wave 2 Security & Cron Regressions (CSRF/Media-Type, Re-Auth, Turnstile, Tombstones, Passkey, Cron, Cache-Control): PASSED"
   );
 }
 

@@ -1,6 +1,6 @@
 import { Env } from "../types";
 import { safeJsonBody } from "../lib/utils";
-import { requireAuth } from "../auth/middleware";
+import { isDeletedAccountEmail, requireAuth } from "../auth/middleware";
 import { signJWT } from "../auth/jwt";
 import {
   bufferToBase64Url,
@@ -15,6 +15,37 @@ import {
 } from "../auth/webauthn";
 
 const SESSION_TTL_SECONDS = 30 * 24 * 3600; // 30 days
+const VALID_WEBAUTHN_TRANSPORTS = new Set([
+  "usb",
+  "nfc",
+  "ble",
+  "smart-card",
+  "hybrid",
+  "internal"
+]);
+
+function sanitizePasskeyTransports(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return ["internal"];
+  const filtered = Array.from(
+    new Set(
+      raw
+        .filter((item): item is string => typeof item === "string")
+        .map((item) => item.trim().toLowerCase())
+        .filter((item) => VALID_WEBAUTHN_TRANSPORTS.has(item))
+    )
+  ).slice(0, 6);
+  return filtered.length > 0 ? filtered : ["internal"];
+}
+
+function getPasskeyClientIp(request: Request, env: Env): string {
+  const cfIp = request.headers.get("CF-Connecting-IP")?.trim();
+  if (cfIp) return cfIp;
+  if (env.ENVIRONMENT !== "production") {
+    const xff = request.headers.get("X-Forwarded-For")?.split(",")[0]?.trim();
+    if (xff) return xff;
+  }
+  return "unknown";
+}
 
 export async function handlePasskeyRegisterOptions(request: Request, env: Env): Promise<Response> {
   const auth = await requireAuth(request, env);
@@ -35,7 +66,11 @@ export async function handlePasskeyRegisterOptions(request: Request, env: Env): 
     .all<{ credential_id: string; transports: string }>();
 
   const rpId = getRpId(request, env);
-  const { challenge, cookieHeader } = await createChallenge("register", env.JWT_SECRET);
+  const { challenge, cookieHeader } = await createChallenge(
+    "register",
+    env.JWT_SECRET,
+    auth.userId
+  );
 
   // Opportunistic cleanup of stale challenge CAS entries (> 10m old)
   env.DB.prepare(
@@ -122,7 +157,8 @@ export async function handlePasskeyRegisterVerify(request: Request, env: Env): P
     request,
     "register",
     clientData.challenge,
-    env.JWT_SECRET
+    env.JWT_SECRET,
+    auth.userId
   );
   if (!isChallengeValid) {
     return Response.json({ error: "error.passkeyChallengeExpired" }, { status: 400 });
@@ -175,7 +211,7 @@ export async function handlePasskeyRegisterVerify(request: Request, env: Env): P
   }
   const credentialId = expectedCredentialId;
   const publicKeyB64 = bufferToBase64Url(parsedAttestation.publicKeySpki);
-  const transportsJson = JSON.stringify(response.transports || ["internal"]);
+  const transportsJson = JSON.stringify(sanitizePasskeyTransports(response.transports));
   const friendlyName =
     typeof deviceName === "string" && deviceName.trim()
       ? deviceName.trim().slice(0, 50)
@@ -332,49 +368,44 @@ export async function handlePasskeyLoginVerify(request: Request, env: Env): Prom
 
   if (
     !id ||
+    typeof id !== "string" ||
     !response ||
-    !response.clientDataJSON ||
-    !response.authenticatorData ||
-    !response.signature
+    typeof response.clientDataJSON !== "string" ||
+    typeof response.authenticatorData !== "string" ||
+    typeof response.signature !== "string"
   ) {
     return Response.json({ error: "error.passkeyInvalidPayload" }, { status: 400 });
   }
 
-  // 1. Fetch passkey from database
-  const passkey = await env.DB.prepare(
-    `
-    SELECT credential_id, user_id, public_key, public_key_alg, counter
-    FROM user_passkeys
-    WHERE credential_id = ?
-  `
-  )
-    .bind(id)
-    .first<{
-      credential_id: string;
-      user_id: string;
-      public_key: string;
-      public_key_alg: number;
-      counter: number;
-    }>();
-
-  if (!passkey) {
-    return Response.json({ error: "error.passkeyNotFound" }, { status: 401 });
+  // Per-IP rate limit before D1 credential queries or crypto verification
+  const clientIp = getPasskeyClientIp(request, env);
+  if (clientIp !== "unknown" || env.ENVIRONMENT === "production") {
+    const minuteStr = new Date().toISOString().slice(0, 16);
+    const ipRateKey = `ip_pwd_rate_${minuteStr}_pk_${clientIp}`;
+    const existingCount = await env.DB.prepare("SELECT value FROM system_counters WHERE key = ?")
+      .bind(ipRateKey)
+      .first<{ value: number }>();
+    if (existingCount && existingCount.value >= 20) {
+      return Response.json({ error: "error.ipRateLimit" }, { status: 429 });
+    }
+    const slotRes = await env.DB.prepare(
+      "INSERT INTO system_counters (key, value) VALUES (?, 1) ON CONFLICT(key) DO UPDATE SET value = value + 1 WHERE system_counters.value < 20"
+    )
+      .bind(ipRateKey)
+      .run();
+    if (!slotRes.meta?.changes) {
+      return Response.json({ error: "error.ipRateLimit" }, { status: 429 });
+    }
   }
 
-  // 2. Fetch user (with tombstone / deleted account check)
-  const user = await env.DB.prepare("SELECT * FROM users WHERE user_id = ?")
-    .bind(passkey.user_id)
-    .first<any>();
-
-  // Block deactivated or tombstoned accounts
-  if (!user || (user.email && user.email.startsWith("deleted_"))) {
-    return Response.json({ error: "error.userNotFound" }, { status: 401 });
-  }
-
-  // 3. Verify clientDataJSON
+  // 1. Verify clientDataJSON, Origin, and HMAC challenge BEFORE any credential DB lookup (eliminates enumeration oracle)
   let clientData: any;
+  let clientDataJSONBytes: Uint8Array;
+  let authenticatorDataBytes: Uint8Array;
+  let signatureBytes: Uint8Array;
   try {
-    const clientDataStr = new TextDecoder().decode(base64UrlToBuffer(response.clientDataJSON));
+    clientDataJSONBytes = base64UrlToBuffer(response.clientDataJSON);
+    const clientDataStr = new TextDecoder().decode(clientDataJSONBytes);
     clientData = JSON.parse(clientDataStr);
   } catch {
     return Response.json({ error: "error.passkeyMalformedClientData" }, { status: 400 });
@@ -398,7 +429,14 @@ export async function handlePasskeyLoginVerify(request: Request, env: Env): Prom
     return Response.json({ error: "error.passkeyChallengeExpired" }, { status: 400 });
   }
 
-  // Single-use challenge consumption via CAS in system_counters with creation timestamp
+  try {
+    authenticatorDataBytes = base64UrlToBuffer(response.authenticatorData);
+    signatureBytes = base64UrlToBuffer(response.signature);
+  } catch {
+    return Response.json({ error: "error.passkeyInvalidPayload" }, { status: 400 });
+  }
+
+  // Single-use challenge consumption via atomic CAS in system_counters
   const nowEpoch = Math.floor(Date.now() / 1000);
   const loginChallengeKey = `pk_used_${clientData.challenge}`;
   const loginCasResult = await env.DB.prepare(
@@ -412,11 +450,42 @@ export async function handlePasskeyLoginVerify(request: Request, env: Env): Prom
     return Response.json({ error: "error.passkeyChallengeAlreadyUsed" }, { status: 403 });
   }
 
-  // 4. Verify cryptographic assertion signature
-  const authenticatorDataBytes = base64UrlToBuffer(response.authenticatorData);
-  const clientDataJSONBytes = base64UrlToBuffer(response.clientDataJSON);
-  const signatureBytes = base64UrlToBuffer(response.signature);
-  const publicKeySpkiBytes = base64UrlToBuffer(passkey.public_key);
+  // 2. Fetch passkey and user AFTER challenge verification; return uniform 401 on any credential/account/signature failure
+  const passkey = await env.DB.prepare(
+    `
+    SELECT credential_id, user_id, public_key, public_key_alg, counter
+    FROM user_passkeys
+    WHERE credential_id = ?
+  `
+  )
+    .bind(id)
+    .first<{
+      credential_id: string;
+      user_id: string;
+      public_key: string;
+      public_key_alg: number;
+      counter: number;
+    }>();
+
+  if (!passkey) {
+    return Response.json({ error: "error.passkeyVerifyFailed" }, { status: 401 });
+  }
+
+  const user = await env.DB.prepare("SELECT * FROM users WHERE user_id = ?")
+    .bind(passkey.user_id)
+    .first<any>();
+
+  if (!user || isDeletedAccountEmail(user.email)) {
+    return Response.json({ error: "error.passkeyVerifyFailed" }, { status: 401 });
+  }
+
+  // 3. Verify cryptographic assertion signature
+  let publicKeySpkiBytes: Uint8Array;
+  try {
+    publicKeySpkiBytes = base64UrlToBuffer(passkey.public_key);
+  } catch {
+    return Response.json({ error: "error.passkeyVerifyFailed" }, { status: 401 });
+  }
   const rpId = getRpId(request, env);
 
   const isSignatureValid = await verifyAssertionSignature({
@@ -429,7 +498,7 @@ export async function handlePasskeyLoginVerify(request: Request, env: Env): Prom
   });
 
   if (!isSignatureValid) {
-    return Response.json({ error: "error.passkeySignatureFailed" }, { status: 401 });
+    return Response.json({ error: "error.passkeyVerifyFailed" }, { status: 401 });
   }
 
   // 5. Counter check & update

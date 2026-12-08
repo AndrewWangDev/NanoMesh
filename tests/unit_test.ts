@@ -33,9 +33,19 @@ import {
 } from "../src/orchestration/safety";
 import { getAdminSigningSecret } from "../src/api/admin";
 import { isValidEmailDomain } from "../src/api/auth";
-import { safeJsonBody, safeParseInt, parseMultipartWithLimit } from "../src/lib/utils";
+import {
+  safeJsonBody,
+  safeParseInt,
+  parseMultipartWithLimit,
+  isExactJsonContentType
+} from "../src/lib/utils";
 import { hashPasswordPBKDF2, verifyPassword } from "../src/lib/password";
-import { getSession } from "../src/auth/middleware";
+import {
+  getSession,
+  isDeletedAccountEmail,
+  canonicalizeEmailForAntiAbuse
+} from "../src/auth/middleware";
+import { verifyTurnstile } from "../src/auth/turnstile";
 import { getCloudflareAccountId, getSinglePresignedPutUrl } from "../src/lib/r2s3";
 import bcrypt from "bcryptjs";
 import { getGitHubAuthURL, getGoogleAuthURL } from "../src/auth/oauth";
@@ -5700,8 +5710,342 @@ async function runUnitTests() {
 
   console.log("  ✓ Suite 27 (Follow-up Security & State Closure Regressions): PASSED");
 
+  // ----------------------------------------------------
+  // SUITE 28: Wave 2 Auth, WebAuthn, Turnstile, Media-Type & Markdown XSS Regressions
+  // ----------------------------------------------------
+  console.log("\n[Suite 28] Auth, WebAuthn, Turnstile, Media-Type & Markdown XSS Regressions");
+
+  // 28.1 Exact JSON Content-Type validation
+  assert.equal(
+    isExactJsonContentType(
+      new Request("https://nanomesh.local/api/test", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" }
+      })
+    ),
+    true
+  );
+  assert.equal(
+    isExactJsonContentType(
+      new Request("https://nanomesh.local/api/test", {
+        method: "POST",
+        headers: { "Content-Type": "APPLICATION/JSON ; charset=utf-8" }
+      })
+    ),
+    true
+  );
+  for (const badCt of ["application/json-evil", "application/json+patch", "text/plain"]) {
+    assert.equal(
+      isExactJsonContentType(
+        new Request("https://nanomesh.local/api/test", {
+          method: "POST",
+          headers: { "Content-Type": badCt }
+        })
+      ),
+      false,
+      `Must reject non-exact JSON Content-Type: ${badCt}`
+    );
+  }
+  assert.equal(
+    isExactJsonContentType(new Request("https://nanomesh.local/api/test", { method: "POST" })),
+    false
+  );
+
+  // 28.2 Deleted account email recognition & anti-abuse canonicalization
+  assert.equal(
+    isDeletedAccountEmail("deleted_user@gmail.com"),
+    false,
+    "Active user email containing '@' must never be mistaken for tombstoned account"
+  );
+  assert.equal(isDeletedAccountEmail("deleted_usr_abc123"), true);
+  assert.equal(
+    canonicalizeEmailForAntiAbuse("Alice.Bob+tag123@googlemail.com"),
+    "alicebob@gmail.com"
+  );
+  assert.equal(canonicalizeEmailForAntiAbuse("User+alias@outlook.com"), "user+alias@outlook.com");
+
+  // 28.3 Turnstile hostname binding & non-OK rejection
+  const origTurnstileFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async () =>
+      new Response(JSON.stringify({ success: true, hostname: "evil.example" }), { status: 200 });
+    assert.equal(
+      await verifyTurnstile("tok_1", "real_secret_key", "1.2.3.4", "nanomesh.local"),
+      false,
+      "Turnstile must reject mismatched hostname"
+    );
+
+    globalThis.fetch = async () =>
+      new Response(JSON.stringify({ success: true, hostname: "nanomesh.local" }), { status: 200 });
+    assert.equal(
+      await verifyTurnstile("tok_1", "real_secret_key", "1.2.3.4", "nanomesh.local"),
+      true
+    );
+
+    globalThis.fetch = async () =>
+      new Response(JSON.stringify({ success: true, hostname: "example.com" }), { status: 200 });
+    assert.equal(
+      await verifyTurnstile("tok_1", "1x00000000000000000000AA", "1.2.3.4", "nanomesh.local"),
+      true,
+      "Cloudflare official test secret allows example.com hostname"
+    );
+    assert.equal(
+      await verifyTurnstile("tok_1", "prod_secret_key", "1.2.3.4", "nanomesh.local"),
+      false,
+      "Production secret must reject example.com hostname"
+    );
+
+    globalThis.fetch = async () =>
+      new Response(JSON.stringify({ success: true, hostname: "nanomesh.local" }), { status: 500 });
+    assert.equal(
+      await verifyTurnstile("tok_1", "real_secret_key", "1.2.3.4", "nanomesh.local"),
+      false,
+      "Turnstile must fail closed on non-200 HTTP response"
+    );
+  } finally {
+    globalThis.fetch = origTurnstileFetch;
+  }
+
+  // 28.4 Challenge HMAC user binding & malformed base64url cookie signature safety
+  const boundCh = await createChallenge("register", "secret-challenge-key", "user_owner_1");
+  const boundCookiePair = boundCh.cookieHeader.split(";")[0];
+  const boundReq = new Request("https://nanomesh.local/api/auth/passkey/register/verify", {
+    headers: { Cookie: boundCookiePair }
+  });
+  assert.equal(
+    await verifyChallenge(
+      boundReq,
+      "register",
+      boundCh.challenge,
+      "secret-challenge-key",
+      "user_owner_1"
+    ),
+    true
+  );
+  assert.equal(
+    await verifyChallenge(
+      boundReq,
+      "register",
+      boundCh.challenge,
+      "secret-challenge-key",
+      "user_other_2"
+    ),
+    false,
+    "Challenge bound to user_owner_1 must be rejected for user_other_2"
+  );
+  const badSigCookieReq = new Request("https://nanomesh.local/api/auth/passkey/register/verify", {
+    headers: {
+      Cookie: `passkey_challenge=register:user_owner_1:${boundCh.challenge}:${Math.floor(Date.now() / 1000)}:!!!bad_b64***`
+    }
+  });
+  assert.equal(
+    await verifyChallenge(
+      badSigCookieReq,
+      "register",
+      boundCh.challenge,
+      "secret-challenge-key",
+      "user_owner_1"
+    ),
+    false,
+    "Malformed base64url cookie signature must return false cleanly without throwing"
+  );
+
+  // 28.5 COSE RSA exact bit-length check & alg=0 falsy guard
+  const encodeCborBytesW2 = (bytes: Uint8Array): Uint8Array => {
+    if (bytes.length < 24) return new Uint8Array([0x40 + bytes.length, ...bytes]);
+    if (bytes.length < 256) return new Uint8Array([0x58, bytes.length, ...bytes]);
+    return new Uint8Array([0x59, (bytes.length >> 8) & 0xff, bytes.length & 0xff, ...bytes]);
+  };
+  const buildAttestationWithCose = async (coseKeyBytes: Uint8Array): Promise<Uint8Array> => {
+    const rpHash = new Uint8Array(
+      await crypto.subtle.digest("SHA-256", new TextEncoder().encode("localhost"))
+    );
+    const credId = new Uint8Array(16).fill(7);
+    const ad = new Uint8Array(32 + 1 + 4 + 16 + 2 + 16 + coseKeyBytes.length);
+    ad.set(rpHash, 0);
+    ad[32] = 0x45;
+    ad[53] = 0x00;
+    ad[54] = 0x10;
+    ad.set(credId, 55);
+    ad.set(coseKeyBytes, 71);
+    const encAd = encodeCborBytesW2(ad);
+    const fmt = new Uint8Array([0x63, 0x66, 0x6d, 0x74, 0x64, 0x6e, 0x6f, 0x6e, 0x65]);
+    const att = new Uint8Array([0x67, 0x61, 0x74, 0x74, 0x53, 0x74, 0x6d, 0x74, 0xa0]);
+    const adKey = new Uint8Array([0x68, 0x61, 0x75, 0x74, 0x68, 0x44, 0x61, 0x74, 0x61]);
+    return new Uint8Array([0xa3, ...fmt, ...att, ...adKey, ...encAd]);
+  };
+  const rsaExp = encodeCborBytesW2(new Uint8Array([0x01, 0x00, 0x01]));
+  // 1024-bit modulus padded with 129 leading 0x00 bytes (total 257 bytes) -> must REJECT
+  const padded1024 = new Uint8Array(129 + 128);
+  padded1024[129] = 0x80;
+  padded1024[256] = 0x01;
+  const cosePadded1024 = new Uint8Array([
+    0xa4,
+    0x01,
+    0x03,
+    0x03,
+    0x39,
+    0x01,
+    0x00,
+    0x20,
+    ...encodeCborBytesW2(padded1024),
+    0x21,
+    ...rsaExp
+  ]);
+  await assert.rejects(
+    async () => parseAttestationObject(await buildAttestationWithCose(cosePadded1024)),
+    /2048 bits/,
+    "Leading-zero padded 1024-bit RSA key must be rejected"
+  );
+  // 256-byte modulus starting with 0x01 -> only 2041 bits -> must REJECT
+  const weak2041 = new Uint8Array(256);
+  weak2041[0] = 0x01;
+  weak2041[255] = 0x01;
+  const coseWeak2041 = new Uint8Array([
+    0xa4,
+    0x01,
+    0x03,
+    0x03,
+    0x39,
+    0x01,
+    0x00,
+    0x20,
+    ...encodeCborBytesW2(weak2041),
+    0x21,
+    ...rsaExp
+  ]);
+  await assert.rejects(
+    async () => parseAttestationObject(await buildAttestationWithCose(coseWeak2041)),
+    /2048 bits/,
+    "256-byte 2041-bit RSA key (MSB 0x01) must be rejected"
+  );
+  // alg = 0 (falsy) with kty = 2 -> must NOT default to -7
+  const coseAlgZero = new Uint8Array([
+    0xa5,
+    0x01,
+    0x02,
+    0x03,
+    0x00,
+    0x20,
+    0x01,
+    0x21,
+    ...encodeCborBytesW2(new Uint8Array(32).fill(1)),
+    0x22,
+    ...encodeCborBytesW2(new Uint8Array(32).fill(2))
+  ]);
+  await assert.rejects(
+    async () => parseAttestationObject(await buildAttestationWithCose(coseAlgZero)),
+    /Unsupported COSE key algorithm/,
+    "COSE alg=0 must be rejected rather than falling back to -7"
+  );
+
+  // 28.6 Frontend Markdown external media sanitizer hook (blocks img/srcset/picture/source)
+  const w2AppJsSrc = fs.readFileSync(path.join(process.cwd(), "public", "app.js"), "utf8");
+  assert.ok(
+    w2AppJsSrc.includes("afterSanitizeAttributes") &&
+      w2AppJsSrc.includes("'picture'") &&
+      w2AppJsSrc.includes("'source'") &&
+      w2AppJsSrc.includes("'srcset'"),
+    "public/app.js must forbid picture/source/srcset and install DOMPurify external-img hook"
+  );
+  const hookStart = w2AppJsSrc.indexOf("let markdownPurifyHookInstalled = false;");
+  const hookEnd = w2AppJsSrc.indexOf("function safeRenderMarkdown(");
+  assert.ok(
+    hookStart > 0 && hookEnd > hookStart,
+    "ensureMarkdownPurifyHooks must precede safeRenderMarkdown"
+  );
+  const hookSnippet = w2AppJsSrc.slice(hookStart, hookEnd);
+  let registeredHook: ((node: any) => void) | null = null;
+  const fakeDoc = {
+    createElement: (tag: string) => {
+      const attrs: Record<string, string> = {};
+      return {
+        tagName: tag.toUpperCase(),
+        textContent: "",
+        attrs,
+        setAttribute: (k: string, v: string) => {
+          attrs[k] = v;
+        }
+      };
+    }
+  };
+  const w2VmSandbox: any = {
+    document: fakeDoc,
+    window: {
+      location: { origin: "https://nanomesh.local" },
+      DOMPurify: {
+        addHook: (name: string, fn: (node: any) => void) => {
+          if (name === "afterSanitizeAttributes") registeredHook = fn;
+        }
+      }
+    },
+    URL
+  };
+  vm.runInNewContext(`${hookSnippet}\nensureMarkdownPurifyHooks();`, w2VmSandbox);
+  assert.ok(typeof registeredHook === "function", "afterSanitizeAttributes hook must register");
+  // External https:// image is degraded into safe clickable <a> link
+  let replacedWith: any = null;
+  const externalImgNode = {
+    tagName: "IMG",
+    parentNode: {
+      replaceChild: (newNode: any) => {
+        replacedWith = newNode;
+      },
+      removeChild: () => {}
+    },
+    getAttribute: (name: string) =>
+      name === "src" ? "https://tracker.evil/pixel.png" : name === "alt" ? "Tracker" : null,
+    removeAttribute: () => {}
+  };
+  (registeredHook as any)(externalImgNode);
+  assert.ok(
+    replacedWith && replacedWith.tagName === "A",
+    "External image must degrade to safe <a> link"
+  );
+  assert.equal(replacedWith.attrs.href, "https://tracker.evil/pixel.png");
+  assert.equal(replacedWith.attrs.rel, "noopener noreferrer");
+
+  // Same-origin /api/assets/... image stays intact (only srcset stripped)
+  let sameOriginRemoved = false;
+  let srcsetRemoved = false;
+  const sameOriginImgNode = {
+    tagName: "IMG",
+    parentNode: {
+      replaceChild: () => {
+        sameOriginRemoved = true;
+      },
+      removeChild: () => {
+        sameOriginRemoved = true;
+      }
+    },
+    getAttribute: (name: string) => (name === "src" ? "/api/assets/tmp/u1/img.png" : null),
+    removeAttribute: (name: string) => {
+      if (name === "srcset") srcsetRemoved = true;
+    }
+  };
+  (registeredHook as any)(sameOriginImgNode);
+  assert.equal(sameOriginRemoved, false, "Same-origin /api/assets image must remain rendered");
+  assert.equal(srcsetRemoved, true, "srcset attribute must be stripped from img elements");
+
+  // Non-http external scheme (e.g. //evil.com/x.png) is removed outright
+  let removedNonHttp = false;
+  (registeredHook as any)({
+    tagName: "IMG",
+    parentNode: {
+      replaceChild: () => {},
+      removeChild: () => {
+        removedNonHttp = true;
+      }
+    },
+    getAttribute: (name: string) => (name === "src" ? "//tracker.evil/x.png" : null),
+    removeAttribute: () => {}
+  });
+  assert.equal(removedNonHttp, true, "Protocol-relative external image must be removed");
+
+  console.log("  ✓ Suite 28 (Wave 2 Auth, WebAuthn, Turnstile, Media-Type & Markdown XSS): PASSED");
+
   console.log("\n==================================================");
-  console.log("   🎉 ALL 27 UNIT TEST SUITES PASSED (100%)!      ");
+  console.log("   🎉 ALL 28 UNIT TEST SUITES PASSED (100%)!      ");
   console.log("==================================================");
 }
 

@@ -45,9 +45,9 @@ database_id = "your-d1-database-uuid-here"
 binding = "R2"
 bucket_name = "nanomesh-assets"
 
-# Billing recovery only. See DEPLOY.md / DEPLOY_zh.md for manual recovery and legacy R2 cleanup.
+# Periodic billing recovery (every 15 min, no R2 calls) and daily 03:00 UTC maintenance (R2 cleanup & stale counters).
 [triggers]
-crons = ["*/15 * * * *"]
+crons = ["*/15 * * * *", "0 3 * * *"]
 
 [vars]
 ENVIRONMENT = "production"

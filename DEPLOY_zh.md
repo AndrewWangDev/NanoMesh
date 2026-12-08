@@ -73,10 +73,11 @@ npx wrangler r2 bucket create nanomesh-assets
 - 按站点配置 `TURNSTILE_SITE_KEY`、`RESEND_FROM_EMAIL` 和 `FRONTEND_URL`。
 - 若仅通过自定义域名提供服务，绑定域名后设置 `workers_dev = false`，并单独检查预览地址。
 
-### 结算恢复与可选的附件清理
+### 结算恢复与每日维护定时任务
 
-- 示例启用 `*/15 * * * *`。每次处理滞留的积分预占并重试最多 50 条待结算记录，全程无需访问 R2。
-- 保留 `0 3 * * *` 的部署继续在每天 03:00 UTC 执行原维护任务，包含结算恢复、过期验证码、交接记录和计数器清理。绑定 D1 和 R2 时，该任务也可能删除 `tmp/` 中超过 24 小时的对象。已提交资产引用的对象，以及有有效会话锁的上传或暂存资产引用的对象会保留。需要保留附件时应关闭这条定时任务。
+- 示例默认同时启用 `*/15 * * * *` 与 `0 3 * * *`。
+- `*/15 * * * *` 专责积分结算恢复：每次处理滞留的积分预占并重试最多 50 条待结算记录，全程无需访问 R2。
+- `0 3 * * *` 在每天 03:00 UTC 执行维护任务：全局重试并清空延迟 R2 删除队列（含已注销账号的前缀清理），清理过期验证码、交接记录和历史计数器，并回收 `tmp/` 中超过 24 小时且未被已提交资产或有效会话锁引用的孤儿对象。
 - 所有定时任务关闭时，已登录的管理员可在 `/admin` 的「兑换码管理 → 积分结算恢复」查看积压并重试。页面从同源发送 `POST /api/admin/billing/retry`。该入口执行相同的结算恢复，并返回处理条数及最老待结算记录的等待时间。批次失败返回 HTTP 503。
 
 在 Worker 的 **Settings → Trigger Events → View events** 查看最近的触发记录。可对 Worker 日志中的 `[BillingRetry] Pending settlements need attention` 配置告警，用于发现单笔恢复失败或等待至少一小时的待结算记录。[Cloudflare 定时任务文档](https://developers.cloudflare.com/workers/configuration/cron-triggers/#view-past-events)

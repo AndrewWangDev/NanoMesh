@@ -864,6 +864,9 @@ document.addEventListener('DOMContentLoaded', () => {
           body: JSON.stringify({ email, turnstile_token: turnstileToken, lang: getLocale() })
         });
         const data = await res.json().catch(() => ({}));
+        if (window.turnstile && typeof window.turnstile.reset === 'function') {
+          try { window.turnstile.reset(); } catch {}
+        }
         if (res.ok) {
           showToast(t('auth.codeSent'), 'success');
           let s = 60;
@@ -896,14 +899,18 @@ document.addEventListener('DOMContentLoaded', () => {
       if (!code) return showToast(t('auth.enterCode'));
       if (!newPassword || newPassword.length < 8) return showToast(t('auth.passwordRule'));
 
+      const turnstileToken = document.querySelector('[name="cf-turnstile-response"]')?.value || '';
       btnSubmit.disabled = true;
       try {
         const res = await fetch('/api/auth/reset-password', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ email, code, newPassword })
+          body: JSON.stringify({ email, code, newPassword, turnstile_token: turnstileToken })
         });
         const data = await res.json().catch(() => ({}));
+        if (window.turnstile && typeof window.turnstile.reset === 'function') {
+          try { window.turnstile.reset(); } catch {}
+        }
         if (res.ok) {
           showToast(t('auth.resetPasswordSuccess'), 'success');
           overlay.remove();

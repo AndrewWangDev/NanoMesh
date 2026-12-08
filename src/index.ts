@@ -15,7 +15,8 @@ import {
   handleResetPassword
 } from "./api/auth";
 import { getSession } from "./auth/middleware";
-import { retryPendingBillingSettlements } from "./api/session";
+import { retryPendingBillingSettlements, sweepPendingR2Cleanups } from "./api/session";
+import { isExactJsonContentType } from "./lib/utils";
 
 function getCorsHeaders(env: Env) {
   return {
@@ -61,6 +62,85 @@ function applySecurityHeaders(res: Response, isAdmin: boolean = false): Response
   return res;
 }
 
+const WRITE_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+const MULTIPART_UPLOAD_PATHS = new Set(["/api/upload/file", "/api/user/avatar"]);
+const SENSITIVE_NO_STORE_PREFIXES = [
+  "/api/auth/",
+  "/api/user/",
+  "/api/session/",
+  "/api/admin/",
+  "/api/billing/",
+  "/api/history",
+  "/api/notifications"
+];
+
+function validateApiWriteCsrfAndMediaType(
+  request: Request,
+  cleanPath: string,
+  env: Env
+): Response | null {
+  if (!WRITE_METHODS.has(request.method)) return null;
+
+  // 1. Exact JSON media-type check for non-multipart endpoints when Content-Type is present
+  if (!MULTIPART_UPLOAD_PATHS.has(cleanPath)) {
+    const rawContentType = request.headers.get("Content-Type");
+    if (rawContentType && !isExactJsonContentType(request)) {
+      return Response.json({ error: "unsupported_media_type" }, { status: 415 });
+    }
+  }
+
+  // 2. Unified Cookie CSRF origin / Fetch Metadata guard.
+  // Never bypassed merely because an Authorization header is present (admin routes always authenticate via Cookie).
+  // Pure non-browser Bearer clients (no session/admin_session cookie) remain unaffected.
+  const cookieHeader = request.headers.get("Cookie") || "";
+  const hasAuthCookie = /(?:^|;\s*)(?:session|admin_session)=/.test(cookieHeader);
+  if (!hasAuthCookie) return null;
+
+  const allowedOrigins = new Set<string>([new URL(request.url).origin]);
+  if (env.FRONTEND_URL) {
+    try {
+      allowedOrigins.add(new URL(env.FRONTEND_URL).origin);
+    } catch {
+      // Ignore malformed FRONTEND_URL
+    }
+  }
+
+  const originHeader = request.headers.get("Origin");
+  const origin = originHeader !== null ? originHeader.trim() : null;
+  const secFetchSite = request.headers.get("Sec-Fetch-Site")?.trim().toLowerCase() || null;
+  const referer = request.headers.get("Referer")?.trim() || null;
+
+  if (origin !== null) {
+    if (origin.toLowerCase() === "null" || !allowedOrigins.has(origin)) {
+      return Response.json({ error: "csrf_origin_mismatch" }, { status: 403 });
+    }
+    if (secFetchSite && secFetchSite !== "same-origin") {
+      return Response.json({ error: "csrf_origin_mismatch" }, { status: 403 });
+    }
+    return null;
+  }
+
+  if (secFetchSite) {
+    if (secFetchSite !== "same-origin") {
+      return Response.json({ error: "csrf_origin_mismatch" }, { status: 403 });
+    }
+    return null;
+  }
+
+  if (referer) {
+    try {
+      if (!allowedOrigins.has(new URL(referer).origin)) {
+        return Response.json({ error: "csrf_origin_mismatch" }, { status: 403 });
+      }
+      return null;
+    } catch {
+      return Response.json({ error: "csrf_origin_mismatch" }, { status: 403 });
+    }
+  }
+
+  return null;
+}
+
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
@@ -77,7 +157,10 @@ export default {
             ? url.pathname.replace(/\/+$/, "")
             : url.pathname;
 
-        if (cleanPath.startsWith("/api/auth/oauth/")) {
+        const csrfFailure = validateApiWriteCsrfAndMediaType(request, cleanPath, env);
+        if (csrfFailure) {
+          res = csrfFailure;
+        } else if (cleanPath.startsWith("/api/auth/oauth/")) {
           if (request.method !== "DELETE") {
             res = Response.json({ error: "Method not allowed" }, { status: 405 });
           } else {
@@ -453,6 +536,14 @@ export default {
         newRes.headers.set("X-Content-Type-Options", "nosniff");
         newRes.headers.set("X-Frame-Options", "DENY");
         newRes.headers.set("Referrer-Policy", "strict-origin-when-cross-origin");
+        if (
+          !newRes.headers.has("Cache-Control") &&
+          SENSITIVE_NO_STORE_PREFIXES.some(
+            (prefix) => cleanPath === prefix || cleanPath.startsWith(prefix)
+          )
+        ) {
+          newRes.headers.set("Cache-Control", "private, no-store");
+        }
         return newRes;
       }
 
@@ -567,6 +658,11 @@ export default {
     if (event.cron !== "0 3 * * *") return;
     const cutoffMs = Date.now() - 24 * 60 * 60 * 1000;
 
+    // Drain deferred R2 deletions and deleted-account prefix purges globally
+    await sweepPendingR2Cleanups(env).catch((err) => {
+      console.warn("[Cron] Global deferred R2 cleanup warning:", err);
+    });
+
     if (
       env.DB &&
       env.R2 &&
@@ -629,7 +725,7 @@ export default {
           .run()
           .catch(() => {}),
         env.DB.prepare(
-          "DELETE FROM system_counters WHERE key LIKE 'presign_daily_%' AND key < 'presign_daily_' || date('now', '-2 days')"
+          "DELETE FROM system_counters WHERE (key LIKE 'presign_daily_%' AND key < 'presign_daily_' || date('now', '-2 days')) OR (key LIKE 'emails_sent_%' AND key < 'emails_sent_' || date('now', '-2 days'))"
         )
           .run()
           .catch(() => {}),

@@ -67,13 +67,15 @@ export function isOriginAllowed(origin: string, request: Request, env: Env): boo
 
 export async function createChallenge(
   action: "register" | "login",
-  secret: string
+  secret: string,
+  boundUserId?: string
 ): Promise<{ challenge: string; cookieHeader: string }> {
   const randomBytes = crypto.getRandomValues(new Uint8Array(32));
   const challenge = bufferToBase64Url(randomBytes);
   const timestamp = Math.floor(Date.now() / 1000);
+  const userPart = boundUserId ? encodeURIComponent(boundUserId) : "";
 
-  const payload = `${action}:${challenge}:${timestamp}`;
+  const payload = `${action}:${userPart}:${challenge}:${timestamp}`;
   const enc = new TextEncoder();
   const key = await crypto.subtle.importKey(
     "raw",
@@ -95,7 +97,8 @@ export async function verifyChallenge(
   request: Request,
   action: "register" | "login",
   clientChallenge: string,
-  secret: string
+  secret: string,
+  expectedUserId?: string
 ): Promise<boolean> {
   const cookieHeader = request.headers.get("Cookie");
   if (!cookieHeader) return false;
@@ -110,10 +113,12 @@ export async function verifyChallenge(
     return false;
   }
   const parts = cookieVal.split(":");
-  if (parts.length !== 4) return false;
+  if (parts.length !== 5) return false;
 
-  const [cookieAction, challenge, timestampStr, sigB64] = parts;
+  const [cookieAction, cookieUserPart, challenge, timestampStr, sigB64] = parts;
   if (cookieAction !== action) return false;
+  const expectedUserPart = expectedUserId ? encodeURIComponent(expectedUserId) : "";
+  if (cookieUserPart !== expectedUserPart) return false;
   if (challenge !== clientChallenge) return false;
 
   const timestamp = parseInt(timestampStr, 10);
@@ -122,24 +127,34 @@ export async function verifyChallenge(
     return false;
   }
 
-  const payload = `${action}:${challenge}:${timestampStr}`;
+  const payload = `${action}:${cookieUserPart}:${challenge}:${timestampStr}`;
   const enc = new TextEncoder();
-  const key = await crypto.subtle.importKey(
-    "raw",
-    enc.encode(secret),
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["verify"]
-  );
+  let sigBytes: Uint8Array;
+  try {
+    sigBytes = base64UrlToBuffer(sigB64);
+  } catch {
+    return false;
+  }
+  try {
+    const key = await crypto.subtle.importKey(
+      "raw",
+      enc.encode(secret),
+      { name: "HMAC", hash: "SHA-256" },
+      false,
+      ["verify"]
+    );
 
-  const valid = await crypto.subtle.verify(
-    "HMAC",
-    key,
-    base64UrlToBuffer(sigB64) as any,
-    enc.encode(payload) as any
-  );
+    const valid = await crypto.subtle.verify(
+      "HMAC",
+      key,
+      sigBytes as any,
+      enc.encode(payload) as any
+    );
 
-  return valid;
+    return valid;
+  } catch {
+    return false;
+  }
 }
 
 export function clearChallengeCookie(): string {
@@ -348,11 +363,12 @@ export async function parseAttestationObject(attestationObjectBytes: Uint8Array)
   }
 
   const kty = coseMap.get(1); // 2 = EC2, 3 = RSA
-  const alg = coseMap.get(3) || (kty === 3 ? -257 : -7); // -7 = ES256, -257 = RS256
+  const rawAlg = coseMap.get(3);
+  const alg = rawAlg ?? (kty === 3 ? -257 : kty === 2 ? -7 : undefined);
 
   let publicKeySpki: Uint8Array;
 
-  if (kty === 2 && (alg === -7 || !alg)) {
+  if (kty === 2 && alg === -7) {
     const crv = coseMap.get(-1);
     const x = coseMap.get(-2);
     const y = coseMap.get(-3);
@@ -381,19 +397,25 @@ export async function parseAttestationObject(attestationObjectBytes: Uint8Array)
       false,
       ["verify"]
     );
-  } else if (kty === 3 && (alg === -257 || !alg)) {
+  } else if (kty === 3 && alg === -257) {
     const n = coseMap.get(-1);
     const e = coseMap.get(-2);
     if (!n || !e || !(n instanceof Uint8Array) || !(e instanceof Uint8Array)) {
       throw new Error("Invalid RSA key parameters: modulus n or exponent e missing");
     }
-    const nTrimmed = n[0] === 0 ? n.slice(1) : n;
-    if (nTrimmed.length < 256 || !e.some((b) => b !== 0)) {
+    let firstNonZero = 0;
+    while (firstNonZero < n.length && n[firstNonZero] === 0) {
+      firstNonZero++;
+    }
+    const nTrimmed = n.slice(firstNonZero);
+    const modulusBits =
+      nTrimmed.length > 0 ? (nTrimmed.length - 1) * 8 + (32 - Math.clz32(nTrimmed[0])) : 0;
+    if (modulusBits < 2048 || !e.some((b) => b !== 0)) {
       throw new Error("Invalid RSA key strength: modulus must be >= 2048 bits");
     }
     const jwk = {
       kty: "RSA",
-      n: bufferToBase64Url(n),
+      n: bufferToBase64Url(nTrimmed),
       e: bufferToBase64Url(e),
       alg: "RS256",
       ext: true

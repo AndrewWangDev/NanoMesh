@@ -1,9 +1,13 @@
 import { Env } from "../types";
-import { getSession } from "../auth/middleware";
+import {
+  ACTIVE_USER_EMAIL_SQL,
+  canonicalizeEmailForAntiAbuse,
+  getSession
+} from "../auth/middleware";
 import { signJWT } from "../auth/jwt";
 import { getPersistentSalt } from "./billing";
 import { hashPasswordPBKDF2, verifyPassword } from "../lib/password";
-import { parseMultipartWithLimit, safeJsonBody } from "../lib/utils";
+import { isExactJsonContentType, parseMultipartWithLimit, safeJsonBody } from "../lib/utils";
 import { sweepPendingR2Cleanups } from "./session";
 
 export async function handleUpdateProfile(req: Request, env: Env) {
@@ -257,9 +261,17 @@ export async function handleDeleteAccount(req: Request, env: Env) {
   const session = await getSession(req, env);
   if (!session) return Response.json({ error: "error.unauthorized" }, { status: 401 });
 
-  // 1. Check frozen_credits
+  if (!isExactJsonContentType(req)) {
+    return Response.json({ error: "unsupported_media_type" }, { status: 415 });
+  }
+  const body: any = await safeJsonBody(req);
+  if (body?.confirm !== "DELETE_ACCOUNT") {
+    return Response.json({ error: "error.deleteConfirmRequired" }, { status: 400 });
+  }
+
+  // 1. Check frozen_credits & password confirmation requirement
   const user = await env.DB.prepare(
-    "SELECT email, oauth_id, oauth_provider, frozen_credits FROM users WHERE user_id = ?"
+    "SELECT email, oauth_id, oauth_provider, frozen_credits, password_hash FROM users WHERE user_id = ?"
   )
     .bind(session.userId)
     .first<{
@@ -267,8 +279,37 @@ export async function handleDeleteAccount(req: Request, env: Env) {
       oauth_id: string | null;
       oauth_provider: string | null;
       frozen_credits: number;
+      password_hash: string | null;
     }>();
   if (!user) return Response.json({ error: "error.userNotFound" }, { status: 404 });
+
+  if (user.password_hash) {
+    const rawPassword = body?.password;
+    if (typeof rawPassword !== "string" || !rawPassword) {
+      return Response.json({ error: "error.passwordRequired" }, { status: 400 });
+    }
+    const window15m = Math.floor(Date.now() / (15 * 60 * 1000));
+    const pwdTryKey = `pwd_change_try_${window15m}_${session.userId}`;
+    const existingTry = await env.DB.prepare("SELECT value FROM system_counters WHERE key = ?")
+      .bind(pwdTryKey)
+      .first<{ value: number }>();
+    if (existingTry && existingTry.value >= 5) {
+      return Response.json({ error: "error.rateLimited" }, { status: 429 });
+    }
+    const trySlot = await env.DB.prepare(
+      "INSERT INTO system_counters (key, value) VALUES (?, 1) ON CONFLICT(key) DO UPDATE SET value = value + 1 WHERE system_counters.value < 5"
+    )
+      .bind(pwdTryKey)
+      .run();
+    if (!trySlot.meta?.changes) {
+      return Response.json({ error: "error.rateLimited" }, { status: 429 });
+    }
+    const { valid } = await verifyPassword(rawPassword, user.password_hash);
+    if (!valid) {
+      return Response.json({ error: "error.incorrectOldPassword" }, { status: 400 });
+    }
+    await env.DB.prepare("DELETE FROM system_counters WHERE key = ?").bind(pwdTryKey).run();
+  }
 
   if (user.frozen_credits > 0) {
     return Response.json({ error: "error.hasFrozenCredits" }, { status: 400 });
@@ -296,7 +337,7 @@ export async function handleDeleteAccount(req: Request, env: Env) {
           credits = 0,
           token_version = token_version + 1
       WHERE user_id = ?
-        AND email NOT LIKE 'deleted_%'
+        AND ${ACTIVE_USER_EMAIL_SQL}
         AND COALESCE(frozen_credits, 0) <= 0
         AND NOT EXISTS (SELECT 1 FROM pending_billing_settlements WHERE user_id = ?)
         AND NOT EXISTS (SELECT 1 FROM phase_reservations WHERE user_id = ?)
@@ -308,12 +349,19 @@ export async function handleDeleteAccount(req: Request, env: Env) {
     return Response.json({ error: "error.hasFrozenCredits" }, { status: 400 });
   }
 
-  // 4. Hash fingerprints (email and oauth_id) and insert tombstones (with in-memory Set deduplication)
+  // 4. Hash fingerprints (canonical email + oauth_id) and insert tombstones (with in-memory Set deduplication)
   const encoder = new TextEncoder();
   const persistentSalt = getPersistentSalt(env);
-  const emailData = encoder.encode(user.email + persistentSalt);
+  const rawEmailLower = (user.email || "").toLowerCase().trim();
+  const canonicalEmail = canonicalizeEmailForAntiAbuse(rawEmailLower);
+  const emailData = encoder.encode(canonicalEmail + persistentSalt);
   const emailHashBuffer = await crypto.subtle.digest("SHA-256", emailData);
   const emailHash = Array.from(new Uint8Array(emailHashBuffer))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+  const rawEmailData = encoder.encode(rawEmailLower + persistentSalt);
+  const rawEmailHashBuffer = await crypto.subtle.digest("SHA-256", rawEmailData);
+  const rawEmailHash = Array.from(new Uint8Array(rawEmailHashBuffer))
     .map((b) => b.toString(16).padStart(2, "0"))
     .join("");
 
@@ -397,7 +445,12 @@ export async function handleDeleteAccount(req: Request, env: Env) {
     env.DB.prepare("DELETE FROM user_oauth_bindings WHERE user_id = ?").bind(session.userId),
     env.DB.prepare("DELETE FROM user_passkeys WHERE user_id = ?").bind(session.userId),
     env.DB.prepare("DELETE FROM notifications WHERE user_id = ?").bind(session.userId),
-    env.DB.prepare("DELETE FROM broadcast_reads WHERE user_id = ?").bind(session.userId)
+    env.DB.prepare("DELETE FROM broadcast_reads WHERE user_id = ?").bind(session.userId),
+    env.DB.prepare("DELETE FROM system_counters WHERE key LIKE ? OR key LIKE ? OR key LIKE ?").bind(
+      `email_pwd_rate_%_${rawEmailLower}`,
+      `email_pwd_rate_%_${emailHash.slice(0, 32)}`,
+      `email_pwd_rate_%_${rawEmailHash.slice(0, 32)}`
+    )
   ]);
 
   // 5. Cascade cleanup of user assets & prefixes in R2; pending queues remain until full deletion succeeds

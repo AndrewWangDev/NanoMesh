@@ -202,7 +202,7 @@ export async function handleAdminLogin(
   const headers = new Headers();
   headers.set(
     "Set-Cookie",
-    `admin_session=${token}; HttpOnly; Path=/; Max-Age=${2 * 3600}; SameSite=Lax; Secure`
+    `admin_session=${token}; HttpOnly; Path=/; Max-Age=${2 * 3600}; SameSite=Strict; Secure`
   );
   headers.set("Content-Type", "application/json");
   return new Response(JSON.stringify({ success: true }), { headers });

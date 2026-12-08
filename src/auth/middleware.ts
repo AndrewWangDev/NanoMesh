@@ -1,6 +1,43 @@
 import { Env, SessionPayload } from "../types";
 import { verifyJWT } from "./jwt";
 
+/**
+ * SQL predicate matching active (non-deleted) accounts.
+ * Account deletion anonymizes email to `'deleted_' || user_id` (no `@`),
+ * whereas valid user emails always contain `@`. Escapes SQLite `_` wildcard.
+ */
+export const ACTIVE_USER_EMAIL_SQL =
+  "NOT (email LIKE 'deleted\\_%' ESCAPE '\\' AND instr(email, '@') = 0)";
+
+/**
+ * TypeScript predicate matching anonymized deleted accounts (`'deleted_' || user_id`, no `@`),
+ * without misclassifying legitimate emails such as `deleted_user@gmail.com`.
+ */
+export function isDeletedAccountEmail(email?: string | null): boolean {
+  if (!email || typeof email !== "string") return false;
+  return email.startsWith("deleted_") && !email.includes("@");
+}
+
+/**
+ * Normalizes email for anti-abuse tombstone/rate checks (strips Gmail/Googlemail `+alias` and dots).
+ */
+export function canonicalizeEmailForAntiAbuse(email: string): string {
+  const normalized = String(email || "")
+    .toLowerCase()
+    .trim();
+  const atIdx = normalized.lastIndexOf("@");
+  if (atIdx <= 0) return normalized;
+  let local = normalized.slice(0, atIdx);
+  let domain = normalized.slice(atIdx + 1);
+  if (domain === "googlemail.com") domain = "gmail.com";
+  if (domain === "gmail.com") {
+    const plusIdx = local.indexOf("+");
+    if (plusIdx >= 0) local = local.slice(0, plusIdx);
+    local = local.replace(/\./g, "");
+  }
+  return `${local}@${domain}`;
+}
+
 export async function getSession(request: Request, env: Env): Promise<SessionPayload | null> {
   let token: string | null = null;
 
@@ -64,7 +101,7 @@ export async function getSession(request: Request, env: Env): Promise<SessionPay
     }
   }
 
-  if (!user || (user.email && user.email.startsWith("deleted_"))) return null;
+  if (!user || isDeletedAccountEmail(user.email)) return null;
 
   const currentVersion = user.token_version ?? 1;
   if (payload.tokenVersion < currentVersion) {

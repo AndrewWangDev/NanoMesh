@@ -73,10 +73,11 @@ Use [`wrangler.toml.example`](wrangler.toml.example) as the starting configurati
 - Configure `TURNSTILE_SITE_KEY`, `RESEND_FROM_EMAIL` and `FRONTEND_URL` for your site.
 - For a custom-domain-only deployment, set `workers_dev = false` after binding the domain and review preview URLs separately.
 
-### Billing recovery and optional attachment cleanup
+### Billing recovery and daily maintenance schedules
 
-- The sample enables `*/15 * * * *` for billing recovery. Each invocation reconciles stranded credit reservations and retries up to 50 pending settlements. It makes no R2 calls.
-- Existing deployments that keep `0 3 * * *` retain daily maintenance at 03:00 UTC, including billing retries for compatibility. This schedule also clears expired verification codes, handshakes and counters. With D1 and R2 bound, it can delete `tmp/` objects older than 24 hours unless they belong to committed assets or to uploaded or staged assets in a locked session. Leave this schedule disabled if attachments must be kept.
+- The sample enables both `*/15 * * * *` and `0 3 * * *`.
+- `*/15 * * * *` handles billing recovery only: each invocation reconciles stranded credit reservations and retries up to 50 pending settlements, making no R2 calls.
+- `0 3 * * *` runs daily maintenance at 03:00 UTC: it drains deferred R2 deletion queues (including deleted-account prefix purges), clears expired verification codes, handshakes and stale counters, and sweeps orphaned `tmp/` objects older than 24 hours unless referenced by committed assets or active session locks.
 - With all schedules disabled, a signed-in administrator can open **Gift Codes → Billing recovery** in `/admin` to inspect the queue and retry. The page sends `POST /api/admin/billing/retry` on the same origin. It runs the same billing recovery and returns counts and the age of the oldest pending settlement. A batch failure returns HTTP 503.
 
 Check recent invocations in the Worker’s **Settings → Trigger Events → View events**. Set a log alert for `[BillingRetry] Pending settlements need attention` to detect item failures or a settlement pending for at least one hour. [Cloudflare Cron Triggers](https://developers.cloudflare.com/workers/configuration/cron-triggers/#view-past-events)

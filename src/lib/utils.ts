@@ -3,11 +3,26 @@
  */
 
 /**
+ * Checks whether the request Content-Type header's exact media type (ignoring parameters like charset)
+ * is `application/json`.
+ */
+export function isExactJsonContentType(request: Request): boolean {
+  const raw = request.headers.get("Content-Type");
+  if (!raw) return false;
+  const mediaType = raw.split(";")[0].trim().toLowerCase();
+  return mediaType === "application/json";
+}
+
+/**
  * Safely parses a JSON request body, preventing unhandled TypeError when request body
  * evaluates to JSON literal `null`, primitive types (`123`, `true`, `"string"`), or invalid JSON.
+ * Rejects non-JSON Content-Type headers when Content-Type is explicitly provided.
  * Returns an empty plain object `{}` if parsing fails or if the result is not a non-array object.
  */
 export async function safeJsonBody<T = any>(request: Request): Promise<T> {
+  if (request.headers.get("Content-Type") && !isExactJsonContentType(request)) {
+    return {} as T;
+  }
   try {
     const raw = await request.json();
     if (raw && typeof raw === "object" && !Array.isArray(raw)) {

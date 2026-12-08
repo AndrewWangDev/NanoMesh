@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import worker from "../src/index";
 import { signJWT, verifyJWT } from "../src/auth/jwt";
+import { hashPasswordPBKDF2 } from "../src/lib/password";
 import { handleGetAsset, handleChatUpload } from "../src/api/presign";
 import { handleDeleteAccount, handleUpdatePassword } from "../src/api/user";
 import {
@@ -357,9 +358,16 @@ function createMockD1(store: TableStore) {
           // 8.5 SELECT * FROM account_tombstones
           if (cleanSql.includes("FROM account_tombstones")) {
             let res = [...(store.account_tombstones || [])];
-            if (cleanSql.includes("WHERE hash_id = ?")) {
+            const nowIso = new Date().toISOString();
+            if (cleanSql.includes("WHERE hash_id IN (?, ?)")) {
+              const set = new Set([boundArgs[0], boundArgs[1]]);
+              res = res.filter(
+                (t) =>
+                  set.has(t.hash_id) &&
+                  (!cleanSql.includes("expires_at > datetime('now')") || t.expires_at > nowIso)
+              );
+            } else if (cleanSql.includes("WHERE hash_id = ?")) {
               const hashId = boundArgs[0];
-              const nowIso = new Date().toISOString();
               res = res.filter(
                 (t) =>
                   t.hash_id === hashId &&
@@ -819,9 +827,23 @@ function createMockD1(store: TableStore) {
               );
               return { meta: { changes: 1 } };
             }
+            if (cleanSql.includes("WHERE key LIKE ?") && boundArgs.length >= 1) {
+              const patterns = boundArgs
+                .filter((a) => typeof a === "string")
+                .map((p: string) => {
+                  const escaped = p.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/%/g, ".*");
+                  return new RegExp(`^${escaped}$`);
+                });
+              store.system_counters = (store.system_counters || []).filter(
+                (c) => !patterns.some((re) => re.test(c.key))
+              );
+              return { meta: { changes: 1 } };
+            }
             const cutoffHour = new Date(Date.now() - 24 * 3600 * 1000).toISOString().slice(0, 13);
-            const cutoffPrefix = `ip_code_rate_${cutoffHour}`;
             const cutoffEpoch = Math.floor(Date.now() / 1000) - 600;
+            const cutoffDay = new Date(Date.now() - 3 * 24 * 3600 * 1000)
+              .toISOString()
+              .slice(0, 10);
             store.system_counters = (store.system_counters || []).filter((c) => {
               if (c.key.startsWith("ip_code_rate_20")) {
                 const isExpired = c.key < `ip_code_rate_${cutoffHour}`;
@@ -829,6 +851,14 @@ function createMockD1(store: TableStore) {
               }
               if (c.key.startsWith("ip_pwd_rate_20")) {
                 const isExpired = c.key < `ip_pwd_rate_${cutoffHour}`;
+                return !isExpired;
+              }
+              if (c.key.startsWith("email_pwd_rate_20")) {
+                const isExpired = c.key < `email_pwd_rate_${cutoffHour}`;
+                return !isExpired;
+              }
+              if (c.key.startsWith("emails_sent_20")) {
+                const isExpired = c.key < `emails_sent_${cutoffDay}`;
                 return !isExpired;
               }
               if (c.key.startsWith("pk_used_")) {
@@ -2927,6 +2957,7 @@ function buildMockEnv(): { env: Env; store: TableStore } {
     R2: createMockR2(),
     AI: createMockAI(),
     JWT_SECRET: "test-jwt-secret-for-integration-tests-999",
+    TURNSTILE_SECRET_KEY: "test-turnstile-secret-key",
     ADMIN_PASSWORD: "IntegrationAdminPass123!",
     FRONTEND_URL: "https://nanomesh.local",
     R2_ACCESS_KEY_ID: "mock-r2-access-key-id",
@@ -3575,10 +3606,19 @@ async function runIntegrationTests() {
   assert.equal(store.notifications.length, 1);
   assert.equal(store.broadcast_reads.length, 1);
 
-  // Authenticated user request to delete account
+  // Authenticated user request to delete account (password-bearing account requires confirm + password)
+  const ownerRowForDelete = store.users.find((u) => u.user_id === newUserId);
+  ownerRowForDelete.password_hash = await hashPasswordPBKDF2("NewbieDeletePass123!");
   const deleteReq = new Request("https://nanomesh.local/api/user/delete", {
     method: "POST",
-    headers: { Cookie: `session=${ownerToken}` }
+    headers: {
+      Cookie: `session=${ownerToken}`,
+      "Content-Type": "application/json"
+    },
+    body: JSON.stringify({
+      confirm: "DELETE_ACCOUNT",
+      password: "NewbieDeletePass123!"
+    })
   });
   const deleteRes = await handleDeleteAccount(deleteReq, env);
   assert.equal(deleteRes.status, 200, "handleDeleteAccount must succeed");
@@ -3653,7 +3693,11 @@ async function runIntegrationTests() {
   );
   const deleteOauthReq = new Request("https://nanomesh.local/api/user/delete", {
     method: "POST",
-    headers: { Cookie: `session=${oauthOwnerToken}` }
+    headers: {
+      Cookie: `session=${oauthOwnerToken}`,
+      "Content-Type": "application/json"
+    },
+    body: JSON.stringify({ confirm: "DELETE_ACCOUNT" })
   });
   const deleteOauthRes = await handleDeleteAccount(deleteOauthReq, env);
   assert.equal(
@@ -6357,10 +6401,25 @@ async function runIntegrationTests() {
     last_used_at: null
   });
 
-  const { handlePasskeyLoginVerify } = await import("../src/api/passkey");
+  const { handlePasskeyLoginOptions, handlePasskeyLoginVerify } =
+    await import("../src/api/passkey");
+  const delLoginOptRes = await handlePasskeyLoginOptions(
+    new Request("https://nanomesh.local/api/auth/passkey/login/options", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" }
+    }),
+    env
+  );
+  assert.equal(delLoginOptRes.status, 200);
+  const delLoginOptBody = (await delLoginOptRes.json()) as any;
+  const delChallengeCookie = (delLoginOptRes.headers.get("Set-Cookie") || "").split(";")[0];
+
   const delVerifyReq = new Request("https://nanomesh.local/api/auth/passkey/login/verify", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: {
+      "Content-Type": "application/json",
+      Cookie: delChallengeCookie
+    },
     body: JSON.stringify({
       id: "cred_deleted_user_1",
       rawId: "cred_deleted_user_1",
@@ -6368,7 +6427,7 @@ async function runIntegrationTests() {
         clientDataJSON: Buffer.from(
           JSON.stringify({
             type: "webauthn.get",
-            challenge: "dummy_c",
+            challenge: delLoginOptBody.challenge,
             origin: "https://nanomesh.local"
           })
         ).toString("base64url"),
@@ -6382,8 +6441,8 @@ async function runIntegrationTests() {
   const delVerifyBody = (await delVerifyRes.json()) as any;
   assert.equal(
     delVerifyBody.error,
-    "error.userNotFound",
-    "Must return userNotFound error for deleted user"
+    "error.passkeyVerifyFailed",
+    "Must return uniform passkeyVerifyFailed error for deleted user without enumerating account state"
   );
   console.log("  ✓ Passkey verification strictly rejects tombstoned (deleted_) accounts: PASSED");
 
@@ -6403,7 +6462,7 @@ async function runIntegrationTests() {
     user_id: delTestUserId,
     username: "UserToDelete",
     email: "todelete@nanomesh.local",
-    password_hash: "hash_del",
+    password_hash: await hashPasswordPBKDF2("RefDeletePass123!"),
     credits: 50,
     referral_code: "REF-DEL-CODE-1",
     referred_by: null,
@@ -6413,7 +6472,14 @@ async function runIntegrationTests() {
   // Perform account deletion
   const delReq = new Request("https://nanomesh.local/api/user/delete", {
     method: "POST",
-    headers: { Cookie: `session=${delTestUserToken}` }
+    headers: {
+      Cookie: `session=${delTestUserToken}`,
+      "Content-Type": "application/json"
+    },
+    body: JSON.stringify({
+      confirm: "DELETE_ACCOUNT",
+      password: "RefDeletePass123!"
+    })
   });
   const delRes = await handleDeleteAccount(delReq, env);
   assert.equal(delRes.status, 200, "Account deletion must succeed");
@@ -6724,18 +6790,19 @@ async function runIntegrationTests() {
       .first<{ code: string }>();
     assert.ok(resetCodeRow?.code, "Reset code must be recorded in verification_codes");
 
-    // reset-password succeeds without redundant turnstile_token (no single-use token deadlock)
+    // reset-password requires a fresh turnstile_token (widget resets after forgot-password)
     const resetReq = new Request("https://nanomesh.local/api/auth/reset-password", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         email: registeredEmail,
         code: resetCodeRow.code,
-        newPassword: "BrandNewPassword2026!"
+        newPassword: "BrandNewPassword2026!",
+        turnstile_token: "mock_turnstile_pass"
       })
     });
     const resetRes = await worker.fetch(resetReq, env, {} as any);
-    assert.equal(resetRes.status, 200, "reset-password must return 200 without turnstile_token");
+    assert.equal(resetRes.status, 200, "reset-password must return 200 with fresh turnstile_token");
 
     // Verify login with new password succeeds
     const loginNewReq = new Request("https://nanomesh.local/api/auth/login", {
@@ -6957,60 +7024,82 @@ async function runIntegrationTests() {
   });
 
   // Attempt 5th incorrect guess (increments attempts to 5)
-  const fifthReq = new Request("https://nanomesh.local/api/auth/reset-password", {
-    method: "POST",
-    headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.42" },
-    body: JSON.stringify({
-      email: lockoutUserEmail,
-      code: "000000",
-      newPassword: "NewSecretPass123!"
-    })
-  });
-  const fifthRes = await worker.fetch(fifthReq, env, {} as any);
-  assert.equal(fifthRes.status, 400, "5th attempt with wrong code must return 400");
-
-  // Subsequent attempt with CORRECT code must be rejected with 400 because attempts >= 5
-  const lockedReq = new Request("https://nanomesh.local/api/auth/reset-password", {
-    method: "POST",
-    headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.42" },
-    body: JSON.stringify({
-      email: lockoutUserEmail,
-      code: "654321",
-      newPassword: "NewSecretPass123!"
-    })
-  });
-  const lockedRes = await worker.fetch(lockedReq, env, {} as any);
-  assert.equal(lockedRes.status, 400, "Attempt with code after 5 failures must be rejected");
-  const lockedJson = (await lockedRes.json()) as any;
-  assert.equal(
-    lockedJson.error,
-    "error.codeLockedTooManyAttempts",
-    "Must state code is locked due to too many attempts"
-  );
-  console.log(
-    "  ✓ Password reset atomic attempt exhaustion (attempts >= 5) locks out brute force: PASSED"
-  );
-
-  // Rapid requests exceeding email rate limit (max 5/min) trigger 429
-  let hitRateLimit = false;
-  for (let i = 0; i < 5; i++) {
-    const rateReq = new Request("https://nanomesh.local/api/auth/reset-password", {
+  const origFetch19 = globalThis.fetch;
+  globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    const urlStr =
+      typeof input === "string"
+        ? input
+        : input instanceof URL
+          ? input.toString()
+          : (input as any).url;
+    if (urlStr.includes("turnstile")) {
+      return new Response(JSON.stringify({ success: true, hostname: "nanomesh.local" }), {
+        status: 200
+      });
+    }
+    return origFetch19(input, init);
+  };
+  try {
+    const fifthReq = new Request("https://nanomesh.local/api/auth/reset-password", {
       method: "POST",
       headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.42" },
       body: JSON.stringify({
         email: lockoutUserEmail,
-        code: "999999",
-        newPassword: "NewSecretPass123!"
+        code: "000000",
+        newPassword: "NewSecretPass123!",
+        turnstile_token: "mock_turnstile_pass"
       })
     });
-    const rateRes = await worker.fetch(rateReq, env, {} as any);
-    if (rateRes.status === 429) {
-      hitRateLimit = true;
-      break;
+    const fifthRes = await worker.fetch(fifthReq, env, {} as any);
+    assert.equal(fifthRes.status, 400, "5th attempt with wrong code must return 400");
+
+    // Subsequent attempt with CORRECT code must be rejected with 400 because attempts >= 5
+    const lockedReq = new Request("https://nanomesh.local/api/auth/reset-password", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.42" },
+      body: JSON.stringify({
+        email: lockoutUserEmail,
+        code: "654321",
+        newPassword: "NewSecretPass123!",
+        turnstile_token: "mock_turnstile_pass"
+      })
+    });
+    const lockedRes = await worker.fetch(lockedReq, env, {} as any);
+    assert.equal(lockedRes.status, 400, "Attempt with code after 5 failures must be rejected");
+    const lockedJson = (await lockedRes.json()) as any;
+    assert.equal(
+      lockedJson.error,
+      "error.codeLockedTooManyAttempts",
+      "Must state code is locked due to too many attempts"
+    );
+    console.log(
+      "  ✓ Password reset atomic attempt exhaustion (attempts >= 5) locks out brute force: PASSED"
+    );
+
+    // Rapid requests exceeding email rate limit (max 5/min) trigger 429
+    let hitRateLimit = false;
+    for (let i = 0; i < 5; i++) {
+      const rateReq = new Request("https://nanomesh.local/api/auth/reset-password", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.42" },
+        body: JSON.stringify({
+          email: lockoutUserEmail,
+          code: "999999",
+          newPassword: "NewSecretPass123!",
+          turnstile_token: "mock_turnstile_pass"
+        })
+      });
+      const rateRes = await worker.fetch(rateReq, env, {} as any);
+      if (rateRes.status === 429) {
+        hitRateLimit = true;
+        break;
+      }
     }
+    assert.ok(hitRateLimit, "Exceeding 5 requests/min per email must trigger 429 rate limit");
+    console.log("  ✓ Password reset email sliding window rate limiting triggers HTTP 429: PASSED");
+  } finally {
+    globalThis.fetch = origFetch19;
   }
-  assert.ok(hitRateLimit, "Exceeding 5 requests/min per email must trigger 429 rate limit");
-  console.log("  ✓ Password reset email sliding window rate limiting triggers HTTP 429: PASSED");
 
   // 19.2 Presigned Upload URL Bound Enforcement
   const presignUserToken = await signJWT(
@@ -7393,7 +7482,8 @@ async function runIntegrationTests() {
       body: JSON.stringify({
         email: oauthVictimEmail,
         code: "OAUTH_NOTICE",
-        newPassword: "HackedPassword123!"
+        newPassword: "HackedPassword123!",
+        turnstile_token: "mock_turnstile_pass"
       })
     });
     const exploitRes1 = await worker.fetch(exploitReq1, env, {} as any);
@@ -7408,7 +7498,8 @@ async function runIntegrationTests() {
       body: JSON.stringify({
         email: oauthVictimEmail,
         code: noticeEntry.code,
-        newPassword: "HackedPassword123!"
+        newPassword: "HackedPassword123!",
+        turnstile_token: "mock_turnstile_pass"
       })
     });
     const exploitRes2 = await worker.fetch(exploitReq2, env, {} as any);
@@ -7429,7 +7520,8 @@ async function runIntegrationTests() {
       body: JSON.stringify({
         email: oauthVictimEmail,
         code: "123456",
-        newPassword: "HackedPassword123!"
+        newPassword: "HackedPassword123!",
+        turnstile_token: "mock_turnstile_pass"
       })
     });
     const exploitRes3 = await worker.fetch(exploitReq3, env, {} as any);
@@ -7456,7 +7548,8 @@ async function runIntegrationTests() {
       body: JSON.stringify({
         email: "completely_nonexistent_user_999@gmail.com",
         code: "654321",
-        newPassword: "TestPassword123!"
+        newPassword: "TestPassword123!",
+        turnstile_token: "mock_turnstile_pass"
       })
     });
     const probeUnregRes = await worker.fetch(probeUnregisteredReq, env, {} as any);
@@ -7471,7 +7564,8 @@ async function runIntegrationTests() {
       body: JSON.stringify({
         email: oauthVictimEmail,
         code: "654321",
-        newPassword: "TestPassword123!"
+        newPassword: "TestPassword123!",
+        turnstile_token: "mock_turnstile_pass"
       })
     });
     const probeOAuthRes = await worker.fetch(probeOAuthReq, env, {} as any);
@@ -7495,7 +7589,8 @@ async function runIntegrationTests() {
       body: JSON.stringify({
         email: freshPwdEmail,
         code: "654321",
-        newPassword: "TestPassword123!"
+        newPassword: "TestPassword123!",
+        turnstile_token: "mock_turnstile_pass"
       })
     });
     const probePasswordRes = await worker.fetch(probePasswordReq, env, {} as any);
@@ -12773,7 +12868,8 @@ async function runIntegrationTests() {
         body: JSON.stringify({
           email: "alice@corp.example.com",
           code: "000000",
-          newPassword: "Password123!"
+          newPassword: "Password123!",
+          turnstile_token: "ok"
         })
       }),
       env

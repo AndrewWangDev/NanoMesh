@@ -1,7 +1,13 @@
 import { Env, User } from "../types";
 import { verifyTurnstile } from "../auth/turnstile";
 import { signJWT, verifyJWT } from "../auth/jwt";
-import { getSession } from "../auth/middleware";
+import {
+  ACTIVE_USER_EMAIL_SQL,
+  canonicalizeEmailForAntiAbuse,
+  getSession,
+  isDeletedAccountEmail
+} from "../auth/middleware";
+import { clearChallengeCookie } from "../auth/webauthn";
 import {
   getGitHubAuthURL,
   getGoogleAuthURL,
@@ -33,6 +39,22 @@ export function isValidEmailDomain(email: unknown): boolean {
   if (!isValidEmailSyntax(email)) return false;
   const parts = (email as string).trim().split("@");
   return VALID_EMAIL_DOMAINS.includes(parts[1].toLowerCase());
+}
+
+async function hashWithPersistentSalt(input: string, env: Env): Promise<string> {
+  const data = new TextEncoder().encode(input + getPersistentSalt(env));
+  const buf = await crypto.subtle.digest("SHA-256", data);
+  return Array.from(new Uint8Array(buf))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+function getRequestHostname(req: Request): string | null {
+  try {
+    return new URL(req.url).hostname || null;
+  } catch {
+    return null;
+  }
 }
 
 const SESSION_TTL_SECONDS = 30 * 24 * 3600; // 30 days (2,592,000s)
@@ -181,7 +203,14 @@ export async function handleRegister(req: Request, env: Env) {
 
   const rawIp = getClientIp(req, env);
   const clientIp = rawIp !== "unknown" ? rawIp : null;
-  if (!(await verifyTurnstile(turnstile_token, env.TURNSTILE_SECRET_KEY, clientIp))) {
+  if (
+    !(await verifyTurnstile(
+      turnstile_token,
+      env.TURNSTILE_SECRET_KEY,
+      clientIp,
+      getRequestHostname(req)
+    ))
+  ) {
     return Response.json({ error: "error.invalidCaptcha" }, { status: 400 });
   }
 
@@ -235,18 +264,16 @@ export async function handleRegister(req: Request, env: Env) {
     return Response.json({ error: "error.invalidCode" }, { status: 400 });
   }
 
-  // Check tombstone (90-day cooldown)
-  const encoder = new TextEncoder();
-  const emailData = encoder.encode(email + getPersistentSalt(env));
-  const emailHashBuffer = await crypto.subtle.digest("SHA-256", emailData);
-  const emailHash = Array.from(new Uint8Array(emailHashBuffer))
-    .map((b) => b.toString(16).padStart(2, "0"))
-    .join("");
+  // Check tombstone (90-day cooldown) using both canonicalized and legacy raw lowercased email hash
+  const rawEmailHash = await hashWithPersistentSalt(email, env);
+  const canonicalEmail = canonicalizeEmailForAntiAbuse(email);
+  const canonicalEmailHash =
+    canonicalEmail === email ? rawEmailHash : await hashWithPersistentSalt(canonicalEmail, env);
 
   const tombstone = await env.DB.prepare(
-    "SELECT expires_at FROM account_tombstones WHERE hash_id = ? AND expires_at > datetime('now')"
+    "SELECT expires_at FROM account_tombstones WHERE hash_id IN (?, ?) AND expires_at > datetime('now')"
   )
-    .bind(emailHash)
+    .bind(canonicalEmailHash, rawEmailHash)
     .first();
   if (tombstone) {
     return Response.json({ error: "error.accountCooldown" }, { status: 403 });
@@ -267,7 +294,7 @@ export async function handleRegister(req: Request, env: Env) {
   let awardReferralBonus = false;
   if (referral_code && typeof referral_code === "string" && referral_code.trim()) {
     const referrer = await env.DB.prepare(
-      "SELECT user_id FROM users WHERE referral_code = ? AND email NOT LIKE 'deleted_%'"
+      `SELECT user_id FROM users WHERE referral_code = ? AND ${ACTIVE_USER_EMAIL_SQL}`
     )
       .bind(referral_code.trim().toUpperCase())
       .first<{ user_id: string }>();
@@ -387,7 +414,14 @@ export async function handleLogin(req: Request, env: Env) {
 
   const rawIp = getClientIp(req, env);
   const clientIp = rawIp !== "unknown" ? rawIp : null;
-  if (!(await verifyTurnstile(turnstile_token, env.TURNSTILE_SECRET_KEY, clientIp))) {
+  if (
+    !(await verifyTurnstile(
+      turnstile_token,
+      env.TURNSTILE_SECRET_KEY,
+      clientIp,
+      getRequestHostname(req)
+    ))
+  ) {
     return Response.json({ error: "Invalid captcha" }, { status: 400 });
   }
 
@@ -479,7 +513,7 @@ export async function handleSendCode(req: Request, env: Env, ctx?: ExecutionCont
       .run()
       .catch(() => {}),
     env.DB.prepare(
-      "DELETE FROM system_counters WHERE (key LIKE 'ip_code_rate_20%' AND key < 'ip_code_rate_' || strftime('%Y-%m-%dT%H', 'now', '-24 hours')) OR (key LIKE 'ip_pwd_rate_20%' AND key < 'ip_pwd_rate_' || strftime('%Y-%m-%dT%H', 'now', '-24 hours'))"
+      "DELETE FROM system_counters WHERE (key LIKE 'ip_code_rate_20%' AND key < 'ip_code_rate_' || strftime('%Y-%m-%dT%H', 'now', '-24 hours')) OR (key LIKE 'ip_pwd_rate_20%' AND key < 'ip_pwd_rate_' || strftime('%Y-%m-%dT%H', 'now', '-24 hours')) OR (key LIKE 'email_pwd_rate_20%' AND key < 'email_pwd_rate_' || strftime('%Y-%m-%dT%H', 'now', '-24 hours'))"
     )
       .run()
       .catch(() => {}),
@@ -503,7 +537,8 @@ export async function handleSendCode(req: Request, env: Env, ctx?: ExecutionCont
     !(await verifyTurnstile(
       turnstile_token,
       env.TURNSTILE_SECRET_KEY,
-      clientIp !== "unknown" ? clientIp : null
+      clientIp !== "unknown" ? clientIp : null,
+      getRequestHostname(req)
     ))
   ) {
     return Response.json({ error: "error.invalidCaptcha" }, { status: 400 });
@@ -686,7 +721,9 @@ export async function handleLogout(req: Request, env: Env) {
       .run()
       .catch((err) => console.warn("[Auth] Failed to increment token_version on logout:", err));
   }
-  return new Response(JSON.stringify({ success: true }), { headers: setCookieHeaders(null) });
+  const logoutHeaders = setCookieHeaders(null);
+  logoutHeaders.append("Set-Cookie", clearChallengeCookie());
+  return new Response(JSON.stringify({ success: true }), { headers: logoutHeaders });
 }
 
 export async function handleMe(req: Request, env: Env) {
@@ -817,17 +854,19 @@ async function handleOAuthCallback(
       return clearStateRedirect(`${env.FRONTEND_URL}/login.html?error=account_cooldown`);
     }
 
-    // Check tombstone cooldown for profile email
+    // Check tombstone cooldown for profile email (canonical + legacy raw hash compatibility)
     if (profile.email && typeof profile.email === "string") {
-      const emailData = encoder.encode(profile.email.toLowerCase().trim() + persistentSalt);
-      const emailHashBuffer = await crypto.subtle.digest("SHA-256", emailData);
-      const emailHash = Array.from(new Uint8Array(emailHashBuffer))
-        .map((b) => b.toString(16).padStart(2, "0"))
-        .join("");
+      const lowerEmail = profile.email.toLowerCase().trim();
+      const rawEmailHash = await hashWithPersistentSalt(lowerEmail, env);
+      const canonicalEmail = canonicalizeEmailForAntiAbuse(lowerEmail);
+      const canonicalEmailHash =
+        canonicalEmail === lowerEmail
+          ? rawEmailHash
+          : await hashWithPersistentSalt(canonicalEmail, env);
       const emailTombstone = await env.DB.prepare(
-        "SELECT expires_at FROM account_tombstones WHERE hash_id = ? AND expires_at > datetime('now')"
+        "SELECT expires_at FROM account_tombstones WHERE hash_id IN (?, ?) AND expires_at > datetime('now')"
       )
-        .bind(emailHash)
+        .bind(canonicalEmailHash, rawEmailHash)
         .first();
       if (emailTombstone) {
         return clearStateRedirect(`${env.FRONTEND_URL}/login.html?error=account_cooldown`);
@@ -1071,7 +1110,7 @@ export async function handleForgotPassword(
       .run()
       .catch(() => {}),
     env.DB.prepare(
-      "DELETE FROM system_counters WHERE (key LIKE 'ip_code_rate_20%' AND key < 'ip_code_rate_' || strftime('%Y-%m-%dT%H', 'now', '-24 hours')) OR (key LIKE 'ip_pwd_rate_20%' AND key < 'ip_pwd_rate_' || strftime('%Y-%m-%dT%H', 'now', '-24 hours'))"
+      "DELETE FROM system_counters WHERE (key LIKE 'ip_code_rate_20%' AND key < 'ip_code_rate_' || strftime('%Y-%m-%dT%H', 'now', '-24 hours')) OR (key LIKE 'ip_pwd_rate_20%' AND key < 'ip_pwd_rate_' || strftime('%Y-%m-%dT%H', 'now', '-24 hours')) OR (key LIKE 'email_pwd_rate_20%' AND key < 'email_pwd_rate_' || strftime('%Y-%m-%dT%H', 'now', '-24 hours'))"
     )
       .run()
       .catch(() => {})
@@ -1089,7 +1128,8 @@ export async function handleForgotPassword(
     !(await verifyTurnstile(
       turnstile_token,
       env.TURNSTILE_SECRET_KEY,
-      clientIp !== "unknown" ? clientIp : null
+      clientIp !== "unknown" ? clientIp : null,
+      getRequestHostname(req)
     ))
   ) {
     return Response.json({ error: "error.invalidCaptcha" }, { status: 400 });
@@ -1133,7 +1173,7 @@ export async function handleForgotPassword(
     .first<{ user_id: string; email: string; password_hash: string | null }>();
 
   // If user does not exist or has deleted account, record cooldown notice to eliminate 60s enumeration oracle
-  if (!user || user.email.startsWith("deleted_")) {
+  if (!user || isDeletedAccountEmail(user.email)) {
     const noticeToken = "NOTICE_UNREGISTERED_" + crypto.randomUUID();
     await env.DB.prepare(
       "INSERT INTO verification_codes (email, code, expires_at) VALUES (?, ?, datetime('now', '+10 minutes'))"
@@ -1283,19 +1323,20 @@ export async function handleResetPassword(
     return Response.json({ error: "auth.invalidEmail" }, { status: 400 });
   }
 
-  // Rate limiting (IP rate limit and email rate limit)
+  // Rate limiting (IP rate limit and salted-hash email rate limit)
   const clientIp = getClientIp(req, env);
 
-  if (typeof turnstile_token === "string" && turnstile_token.trim()) {
-    if (
-      !(await verifyTurnstile(
-        turnstile_token,
-        env.TURNSTILE_SECRET_KEY,
-        clientIp !== "unknown" ? clientIp : null
-      ))
-    ) {
-      return Response.json({ error: "error.invalidCaptcha" }, { status: 400 });
-    }
+  if (
+    typeof turnstile_token !== "string" ||
+    !turnstile_token.trim() ||
+    !(await verifyTurnstile(
+      turnstile_token,
+      env.TURNSTILE_SECRET_KEY,
+      clientIp !== "unknown" ? clientIp : null,
+      getRequestHostname(req)
+    ))
+  ) {
+    return Response.json({ error: "error.invalidCaptcha" }, { status: 400 });
   }
 
   const currentMinuteStr = new Date().toISOString().slice(0, 16); // YYYY-MM-DDTHH:mm
@@ -1307,7 +1348,10 @@ export async function handleResetPassword(
     }
   }
 
-  const emailRateKey = `email_pwd_rate_${currentMinuteStr}_${email}`;
+  const saltedEmailRateHash = (
+    await hashWithPersistentSalt(canonicalizeEmailForAntiAbuse(email), env)
+  ).slice(0, 32);
+  const emailRateKey = `email_pwd_rate_${currentMinuteStr}_${saltedEmailRateHash}`;
   if (!(await reserveAtomicCounter(env, emailRateKey, 5))) {
     return Response.json({ error: "error.tooManyRequests" }, { status: 429 });
   }
@@ -1362,7 +1406,7 @@ export async function handleResetPassword(
     .first<{ user_id: string; email: string; password_hash: string | null }>();
 
   // If user does not exist, is deleted, or is pure OAuth without password, return generic error.invalidCode to prevent enumeration
-  if (!user || user.email.startsWith("deleted_") || !user.password_hash) {
+  if (!user || isDeletedAccountEmail(user.email) || !user.password_hash) {
     await env.DB.prepare("DELETE FROM verification_codes WHERE id = ?").bind(activeCode.id).run();
     return Response.json({ error: "error.invalidCode" }, { status: 400 });
   }
