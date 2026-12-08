@@ -1,6 +1,10 @@
 import { Env } from "../types";
 import { BranchCatalogItem, classifyMultiRoundIntent, IntentState } from "./intent";
-import { hardFilterModels, filterTemplatesBySubsistence } from "./subsistence";
+import {
+  hardFilterModels,
+  filterTemplatesBySubsistence,
+  estimateInputTokensFromTexts
+} from "./subsistence";
 import {
   rankCandidateTemplates,
   resolveRoleCompetence,
@@ -8,7 +12,7 @@ import {
   SENTINEL_UNREACHABLE_TEMPLATE
 } from "./competence";
 import { generatePromptEmbedding, scoreAndRankRoleModels } from "./scoring";
-import { performBoundedGatewaySafetyAudit, performGatewaySafetyAudit } from "./safety";
+import { performBoundedGatewaySafetyAudit, type SafetyAuditBudget } from "./safety";
 import {
   AssetBindingDecision,
   AssetDescriptor,
@@ -54,6 +58,7 @@ export interface OrchestrationOptions {
     mounted_asset_bindings?: AssetBindingDecision[];
   };
   disableBrowserInference?: boolean;
+  hydrateMountedDocuments?: (assets: AssetDescriptor[]) => Promise<void>;
 }
 
 function hydrateManifestFromBindings(
@@ -530,25 +535,39 @@ export async function runOrchestrationPipeline(
   options: OrchestrationOptions = {}
 ): Promise<InstantiatedDAG> {
   // ----------------------------------------------------
-  // Guardrail 1: Gateway safety audit (user directive + custom fine-tuning prompts, excluding history & attachments)
+  // Guardrail 1: Gateway safety audit sharing a single bounded per-turn AI window budget
+  // across user directive, custom fine-tuning prompts, and newly uploaded document text
   // ----------------------------------------------------
   const pureDirective = envelope.instruction_payload;
-  let safetyAudit = await performBoundedGatewaySafetyAudit(env, pureDirective);
+  const turnAuditBudget: SafetyAuditBudget = { remaining: 6 };
+  let safetyAudit = await performBoundedGatewaySafetyAudit(env, pureDirective, turnAuditBudget);
   if (safetyAudit.isSafe) {
-    const customTweakInputs: string[] = [];
+    const extraAuditInputs: string[] = [];
     if (typeof options.customNodePrompt === "string" && options.customNodePrompt.trim()) {
-      customTweakInputs.push(options.customNodePrompt.slice(0, 32768));
+      extraAuditInputs.push(options.customNodePrompt.slice(0, 32768));
     }
     if (options.customRolePrompts && typeof options.customRolePrompts === "object") {
       const roleEntries = Object.values(options.customRolePrompts).slice(0, 16);
       for (const val of roleEntries) {
         if (typeof val === "string" && val.trim()) {
-          customTweakInputs.push(val.slice(0, 32768));
+          extraAuditInputs.push(val.slice(0, 32768));
         }
       }
     }
-    for (const tweakText of customTweakInputs) {
-      safetyAudit = await performBoundedGatewaySafetyAudit(env, tweakText);
+    if (Array.isArray(envelope.assets_manifest)) {
+      for (const asset of envelope.assets_manifest) {
+        if (
+          asset &&
+          asset.is_new === true &&
+          typeof asset.in_memory_text === "string" &&
+          asset.in_memory_text.trim().length > 0
+        ) {
+          extraAuditInputs.push(asset.in_memory_text);
+        }
+      }
+    }
+    for (const extraText of extraAuditInputs) {
+      safetyAudit = await performBoundedGatewaySafetyAudit(env, extraText, turnAuditBudget);
       if (!safetyAudit.isSafe) break;
     }
   }
@@ -738,6 +757,7 @@ export async function runOrchestrationPipeline(
           branch_id: bid,
           topic: br?.topic || "历史分支",
           commit_id: br?.head_commit_id,
+          revision: br?.head_revision,
           summary: summaryText.trim(),
           relation:
             bid === targetBranchId
@@ -763,6 +783,33 @@ export async function runOrchestrationPipeline(
         });
       }
     }
+  }
+
+  if (options.hydrateMountedDocuments && envelope.assets_manifest.length > 0) {
+    await options.hydrateMountedDocuments(envelope.assets_manifest);
+  }
+
+  // Recompute estimated input tokens after mounted historical documents are hydrated
+  const mountedDocTexts = envelope.assets_manifest
+    .filter(
+      (a) =>
+        a.bind_mode !== "DROP" &&
+        typeof a.in_memory_text === "string" &&
+        a.in_memory_text.length > 0
+    )
+    .map((a) => a.in_memory_text!);
+  if (mountedDocTexts.length > 0) {
+    const hydratedEstimatedTokens = estimateInputTokensFromTexts([
+      pureDirective,
+      ...mountedDocTexts
+    ]);
+    if (!envelope.metadata || typeof envelope.metadata !== "object") {
+      envelope.metadata = {} as any;
+    }
+    envelope.metadata.estimated_input_tokens = Math.max(
+      Number(envelope.metadata.estimated_input_tokens) || 0,
+      hydratedEstimatedTokens
+    );
   }
 
   envelope.assets_manifest.forEach((a) => {
@@ -897,7 +944,7 @@ export async function runOrchestrationPipeline(
     max_concurrency: r.max_concurrency || 50,
     active_connections: r.active_connections || 0,
     precision: r.precision || 0.8,
-    user_rating: r.user_rating || 5.0,
+    user_rating: r.user_rating ?? 5.0,
     usage_count: r.usage_count || 0,
     cost_per_1k_tokens:
       r.cost_per_1k_tokens !== undefined && r.cost_per_1k_tokens !== null
@@ -909,7 +956,7 @@ export async function runOrchestrationPipeline(
         : 0.0,
     status: r.status,
     is_generalist: r.is_generalist || 0,
-    prior_score: r.prior_score || 0.0,
+    prior_score: r.prior_score ?? 0.0,
     scenario_anchors: safeJsonParse<string[]>(r.scenario_anchors, []),
     anchor_embeddings: r.anchor_embeddings
       ? safeJsonParse<number[][] | null>(r.anchor_embeddings, null)
@@ -1033,8 +1080,12 @@ export async function runOrchestrationPipeline(
     const prepNodeIds: string[] = [];
 
     // Phase I: Evidence Preparation Group (1 sensory asset = 1 small-model subgraph node, or L1 cache hit)
-    // Keep compositional evidence preparation on server/edge targets so a multi-branch prep step never fragments across browser WebGPU handovers.
+    // Keep competent browser perception models eligible alongside edge/cloud models; if ANY branch
+    // selects a browser model, downgrade the ENTIRE prep batch to serial execution. Otherwise, keep
+    // the batch parallel and exclude browser standbys so parallel members never trigger concurrent handover.
     const sensoryPrepAssets = [...rawSensoryAssets, ...cachedSensoryAssets];
+    const prepBatchNodes: InstantiatedDAGNode[] = [];
+    let mustSerializePrepBatch = false;
     for (let i = 0; i < sensoryPrepAssets.length; i++) {
       const asset = sensoryPrepAssets[i];
       const mod = asset.modality === "audio" ? "audio" : "image";
@@ -1043,6 +1094,7 @@ export async function runOrchestrationPipeline(
       const isL1Cached =
         asset.bind_mode === "CACHED_TEXT" &&
         !!(asset.cached_perceptual_text && asset.cached_perceptual_text.trim().length > 0);
+      const wantsParallel = !isL1Cached && rawSensoryAssets.length > 1;
 
       const prepNode = await instantiateNodeWithCompetence(
         role,
@@ -1060,16 +1112,29 @@ export async function runOrchestrationPipeline(
         {
           perceptual_cache_hit: isL1Cached,
           cached_output: isL1Cached ? asset.cached_perceptual_text : undefined,
-          parallel_group:
-            !isL1Cached && rawSensoryAssets.length > 1 ? "prep_parallel_batch" : undefined
+          parallel_group: wantsParallel ? "prep_parallel_batch" : undefined
         }
       );
-      // Only mark parallel_group when node actually runs in cloud/edge (browser WebGPU nodes serialize on worker)
+
       if (prepNode.selected_model.inference_target === "browser") {
-        prepNode.parallel_group = undefined;
+        mustSerializePrepBatch = true;
       }
+      prepBatchNodes.push(prepNode);
       instantiatedNodes.push(prepNode);
       prepNodeIds.push(nodeId);
+    }
+    if (mustSerializePrepBatch) {
+      for (const pn of prepBatchNodes) {
+        pn.parallel_group = undefined;
+      }
+    } else {
+      for (const pn of prepBatchNodes) {
+        if (pn.parallel_group) {
+          pn.standby_models = (pn.standby_models || []).filter(
+            (m) => m.inference_target !== "browser"
+          );
+        }
+      }
     }
 
     // Add lightweight symbolic document reader node in Evidence Prep when documents accompany sensory inputs
@@ -1245,6 +1310,12 @@ export async function runOrchestrationPipeline(
   const instantiatedNodes: InstantiatedDAGNode[] = [];
   const downgradeEvents: Array<{ role_id: string; original_tag: string; fallback_tag: string }> =
     [];
+  const directiveOnlyTokens = estimateInputTokensFromTexts([pureDirective]);
+  const downstreamCandidatesAfterDocConsumed =
+    selectedTemplate.roles.length > 1 && symbolicAssets.length > 0
+      ? hardFilterModels(allModels, directiveOnlyTokens, !!options.disableBrowserInference)
+      : candidateModels;
+  let docConsumedByUpstreamTextNode = false;
 
   for (let roleIdx = 0; roleIdx < selectedTemplate.roles.length; roleIdx++) {
     const role = selectedTemplate.roles[roleIdx];
@@ -1252,9 +1323,13 @@ export async function runOrchestrationPipeline(
     const stageGroup: TopologyStageGroup =
       isMultiNode && roleIdx === 0 ? "evidence_prep" : "synthesis_output";
     const depId = roleIdx === 0 ? "__ORIGIN__" : selectedTemplate.roles[roleIdx - 1].role_id;
+    const roleCandidates =
+      roleIdx > 0 && docConsumedByUpstreamTextNode
+        ? downstreamCandidatesAfterDocConsumed
+        : candidateModels;
     const node = await instantiateNodeWithCompetence(
       role,
-      candidateModels,
+      roleCandidates,
       env,
       promptEmbedding,
       pureDirective,
@@ -1267,6 +1342,16 @@ export async function runOrchestrationPipeline(
       role.original_media ? rawSensoryAssets.filter((a) => a.modality === role.original_media) : []
     );
     instantiatedNodes.push(node);
+    const isSensoryHead =
+      roleIdx === 0 &&
+      isMultiNode &&
+      (role.in_modalities.includes("image") || role.in_modalities.includes("audio"));
+    if (
+      !isSensoryHead &&
+      (role.in_modalities.includes("text") || role.in_modalities.includes("text_doc"))
+    ) {
+      docConsumedByUpstreamTextNode = true;
+    }
   }
 
   return {

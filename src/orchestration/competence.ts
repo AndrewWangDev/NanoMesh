@@ -58,33 +58,41 @@ export async function rankCandidateTemplates(
           questions
         });
         if (clefRes) {
-          const ans: any = clefRes?.answers || clefRes;
-          const scored = [...candidateTemplates]
-            .map((t) => {
-              const entry = ans[t.template_id];
-              const rawScore =
-                typeof entry?.score === "number"
-                  ? entry.score
-                  : typeof entry?.value === "number"
-                    ? entry.value
-                    : t.priority / 10;
-              // Clef-Flash score against 3 levels [0, 1, 2] is an expected index in [0.0, 2.0].
-              // Normalize to 0-100 scale: (rawScore / 2.0) * 100
-              const normalizedScore = rawScore <= 2.0 ? (rawScore / 2.0) * 100 : rawScore;
-              return {
-                template: t,
-                score: normalizedScore
-              };
-            })
-            .sort((a, b) => b.score - a.score);
+          const ans: any = clefRes?.result?.answers ?? clefRes?.answers ?? clefRes;
+          const evaluated = candidateTemplates.map((t) => {
+            const entry = ans && typeof ans === "object" ? ans[t.template_id] : undefined;
+            const rawScore =
+              typeof entry?.score === "number" && Number.isFinite(entry.score)
+                ? entry.score
+                : typeof entry?.value === "number" && Number.isFinite(entry.value)
+                  ? entry.value
+                  : null;
+            if (rawScore === null) {
+              return { template: t, hasSemanticScore: false, score: -1 };
+            }
+            // Clef-Flash score against 3 levels [0, 1, 2] is an expected index in [0.0, 2.0].
+            // Normalize to 0-100 scale: (rawScore / 2.0) * 100
+            const normalizedScore = rawScore <= 2.0 ? (rawScore / 2.0) * 100 : rawScore;
+            return {
+              template: t,
+              hasSemanticScore: true,
+              score: normalizedScore
+            };
+          });
 
-          // Fast-Failed Dual Gate: If maximum relevance score is below 25, no template is capable!
-          const maxScore = scored[0]?.score ?? 0;
-          if (maxScore < 25) {
-            return [SENTINEL_UNREACHABLE_TEMPLATE];
+          const validScored = evaluated.filter((item) => item.hasSemanticScore);
+          if (validScored.length > 0) {
+            validScored.sort((a, b) => b.score - a.score);
+            // Fast-Failed Dual Gate: If maximum valid semantic relevance score is below 25, no template is capable.
+            if (validScored[0].score < 25) {
+              return [SENTINEL_UNREACHABLE_TEMPLATE];
+            }
+            const missingScored = evaluated
+              .filter((item) => !item.hasSemanticScore)
+              .sort((a, b) => b.template.priority - a.template.priority);
+            return [...validScored, ...missingScored].map((s) => s.template).slice(0, 3);
           }
-
-          return scored.map((s) => s.template).slice(0, 3);
+          // All semantic scores missing from Clef-Flash output -> fall through to Llama-3.1 fallback
         }
       } catch (clefErr) {
         console.warn("Clef-Flash score failed, trying Llama-3.1-FP8:", clefErr);

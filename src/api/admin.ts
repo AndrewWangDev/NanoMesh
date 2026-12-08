@@ -451,7 +451,7 @@ function hydrateModelMetadata(r: any): ModelMetadata {
     max_concurrency: r.max_concurrency || 10,
     active_connections: r.active_connections || 0,
     precision: r.precision || 0.8,
-    user_rating: r.user_rating || 5.0,
+    user_rating: r.user_rating ?? 5.0,
     usage_count: r.usage_count || 0,
     cost_per_1k_tokens:
       r.cost_per_1k_tokens !== undefined && r.cost_per_1k_tokens !== null

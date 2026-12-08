@@ -23,7 +23,7 @@
 **模型评分：**Worker 通过 Workers AI 绑定调用 `@cf/baai/bge-m3` 生成用于语义评分的向量。未取得向量时，语义加分为零。实际运行公式为
 
 $$
-S = \mu_0 + 0.5\max(0,s-0.65) + 0.25\frac{R_m}{5} + 0.15F + A_{tier} + J_{session}
+S = \mu_0 + 1.25\max(0,s-0.65) + 0.25\frac{R_m}{5} + 0.15F + A_{tier} + J_{session}
 $$
 
 | 项 | 实现 |

@@ -450,6 +450,19 @@ function createMockD1(store: TableStore) {
                   r.user_id === boundArgs[0] &&
                   (r.r2_key === boundArgs[1] || r.asset_id === boundArgs[2])
               );
+            } else if (
+              cleanSql.includes(
+                "WHERE user_id = ? AND session_id = ? AND status = 'COMMITTED' AND asset_id IN ("
+              )
+            ) {
+              const idSet = new Set(boundArgs.slice(2));
+              res = res.filter(
+                (r) =>
+                  r.user_id === boundArgs[0] &&
+                  r.session_id === boundArgs[1] &&
+                  r.status === "COMMITTED" &&
+                  idSet.has(r.asset_id)
+              );
             } else if (cleanSql.includes("WHERE user_id = ? AND session_id = ? AND asset_id = ?")) {
               res = res.filter(
                 (r) =>

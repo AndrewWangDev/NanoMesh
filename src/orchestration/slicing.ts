@@ -12,6 +12,7 @@ export const HANDOVER_KEY_MEDIA = "__nm_generated_media";
 const HANDOVER_KEY_CONSUMED = "__nm_consumed_assets";
 const HANDOVER_KEY_PERCEPTUAL = "__nm_perceptual_updates";
 const HANDOVER_KEY_ALLOW_FAILOVER = "__nm_allow_standby_failover";
+const HANDOVER_KEY_FAILED_MODELS = "__nm_failed_model_ids_by_node";
 
 export interface ExtractedHandoverBundle {
   nodeTextOutputs: Record<string, string>;
@@ -19,11 +20,12 @@ export interface ExtractedHandoverBundle {
   consumedAssetIds: string[];
   perceptualUpdates: PerceptualCacheEntry[];
   allowStandbyFailover?: boolean;
+  failedModelIdsByNode?: Record<string, string[]>;
 }
 
 /**
  * Serializes node text outputs together with Phase 1 generated media, consumed asset IDs,
- * perceptual cache updates, and standby failover policy into step_outputs_json.
+ * perceptual cache updates, standby failover policy, and server-authoritative failed model IDs per node.
  */
 export function serializeHandoverBundleToStepOutputs(params: {
   nodeTextOutputs: Record<string, string>;
@@ -31,6 +33,7 @@ export function serializeHandoverBundleToStepOutputs(params: {
   consumedAssetIds: string[];
   perceptualUpdates: PerceptualCacheEntry[];
   allowStandbyFailover: boolean;
+  failedModelIdsByNode?: Record<string, string[]>;
 }): Record<string, string> {
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(params.nodeTextOutputs || {})) {
@@ -48,6 +51,9 @@ export function serializeHandoverBundleToStepOutputs(params: {
     out[HANDOVER_KEY_PERCEPTUAL] = JSON.stringify(params.perceptualUpdates);
   }
   out[HANDOVER_KEY_ALLOW_FAILOVER] = params.allowStandbyFailover ? "true" : "false";
+  if (params.failedModelIdsByNode && Object.keys(params.failedModelIdsByNode).length > 0) {
+    out[HANDOVER_KEY_FAILED_MODELS] = JSON.stringify(params.failedModelIdsByNode);
+  }
   return out;
 }
 
@@ -62,6 +68,7 @@ export function extractHandoverBundleFromStepOutputs(
   let consumedAssetIds: string[] = [];
   let perceptualUpdates: PerceptualCacheEntry[] = [];
   let allowStandbyFailover: boolean | undefined = undefined;
+  let failedModelIdsByNode: Record<string, string[]> = {};
 
   if (!stepOutputs || typeof stepOutputs !== "object") {
     return {
@@ -69,7 +76,8 @@ export function extractHandoverBundleFromStepOutputs(
       generatedMedia,
       consumedAssetIds,
       perceptualUpdates,
-      allowStandbyFailover
+      allowStandbyFailover,
+      failedModelIdsByNode
     };
   }
 
@@ -91,6 +99,21 @@ export function extractHandoverBundleFromStepOutputs(
       } catch {}
     } else if (k === HANDOVER_KEY_ALLOW_FAILOVER) {
       allowStandbyFailover = v !== "false";
+    } else if (k === HANDOVER_KEY_FAILED_MODELS) {
+      try {
+        const parsed = JSON.parse(v);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          const normalized: Record<string, string[]> = {};
+          for (const [nodeKey, ids] of Object.entries(parsed)) {
+            if (Array.isArray(ids)) {
+              normalized[nodeKey] = Array.from(
+                new Set(ids.filter((id): id is string => typeof id === "string" && id.length > 0))
+              );
+            }
+          }
+          failedModelIdsByNode = normalized;
+        }
+      } catch {}
     } else if (!k.startsWith("__nm_") && typeof v === "string") {
       nodeTextOutputs[k] = v;
     }
@@ -101,7 +124,8 @@ export function extractHandoverBundleFromStepOutputs(
     generatedMedia,
     consumedAssetIds,
     perceptualUpdates,
-    allowStandbyFailover
+    allowStandbyFailover,
+    failedModelIdsByNode
   };
 }
 
@@ -142,7 +166,8 @@ export function sliceEnvelopeForNode(
   envelope: UnifiedProtocolEnvelope,
   parentOutput?: string,
   parentRoleName?: string,
-  previousBundle?: ArtifactBundle
+  previousBundle?: ArtifactBundle,
+  downstreamModalities?: Set<string>
 ): NodeExecutionContext {
   const claimedAssets: AssetDescriptor[] = [];
   const requiredInModalities = new Set(node.role.in_modalities);
@@ -210,7 +235,15 @@ export function sliceEnvelopeForNode(
         supportsModality(requiredInModalities, asset.modality) &&
         supportsModality(modelInModalities, asset.modality);
       const isTailHarvest = isTailNode && supportsModality(modelInModalities, asset.modality);
-      const isHeadHarvest = isHeadNode && supportsModality(modelInModalities, asset.modality);
+      const downstreamRequiresAsset = downstreamModalities
+        ? downstreamModalities.has(asset.modality)
+        : false;
+      const isHeadHarvest =
+        isHeadNode &&
+        supportsModality(modelInModalities, asset.modality) &&
+        (!isSensoryModality ||
+          supportsModality(requiredInModalities, asset.modality) ||
+          (!isMaskedHeadNode && !downstreamRequiresAsset));
 
       if (isExplicitlyNeeded || isTailHarvest || isHeadHarvest) {
         asset.consumed = true;

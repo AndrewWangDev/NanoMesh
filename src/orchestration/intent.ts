@@ -20,6 +20,7 @@ export interface BranchCatalogItem {
   is_active?: boolean;
   lineage_asset_ids?: string[];
   head_commit_id?: string;
+  head_revision?: number;
 }
 
 export interface MultiRoundIntentAssetOptions {

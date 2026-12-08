@@ -5146,6 +5146,7 @@ async function runRealSqliteClosureSuite() {
   await verifyConcurrentProfileRename(db, env);
   await verifyWave1ClosureRegressions(db, env, r2);
   await verifyWave2SecurityAndCronRegressions(db, env, r2);
+  await verifyWave3RuntimeAndFailoverRegressions(db, env, r2);
   console.log("\n==================================================");
   console.log("   🎉 REAL SQLITE STATE CLOSURE SUITE PASSED!     ");
   console.log("==================================================");
@@ -6594,6 +6595,339 @@ async function verifyWave2SecurityAndCronRegressions(
 
   console.log(
     "  ✓ Wave 2 Security & Cron Regressions (CSRF/Media-Type, Re-Auth, Turnstile, Tombstones, Passkey, Cron, Cache-Control): PASSED"
+  );
+}
+
+async function verifyWave3RuntimeAndFailoverRegressions(
+  db: DatabaseSync,
+  env: Env,
+  r2: { objects: Map<string, any> }
+) {
+  const w3User = "usr_wave3_runtime";
+  db.prepare(
+    "INSERT OR REPLACE INTO users (user_id, email, username, credits, token_version) VALUES (?, ?, ?, 50, 1)"
+  ).run(w3User, "wave3@example.com", "wave3user");
+  const w3Token = await signJWT({ userId: w3User, tokenVersion: 1 }, env.JWT_SECRET, 3600);
+
+  // 1. NM-004: claimBrowserMedia rejects invalid magic on chunk 1 via single-stream cancel (never reads full 2MB)
+  const w3Sess = "sess_wave3_media";
+  const w3Run = "run_wave3_media";
+  await ensureActiveSessionState(env, w3User, w3Sess);
+  db.prepare(
+    "INSERT OR REPLACE INTO dag_run_plans (run_id, user_id, session_id, plan_hash, dag_json, envelope_json, commit_state) VALUES (?, ?, ?, 'ph_w3', '{}', '{}', 'PENDING')"
+  ).run(w3Run, w3User, w3Sess);
+  const badKey = `tmp/${w3User}/bad_magic_2mb.png`;
+  const badTicket = "ast_w3_bad_magic";
+  const declaredSize = 2 * 1024 * 1024;
+  db.prepare(
+    "INSERT OR REPLACE INTO session_assets (user_id, asset_id, session_id, filename, modality, mime_type, file_size, r2_key, source_digest, origin, status) VALUES (?, ?, '__UNBOUND__', 'bad.png', 'image', 'image/png', ?, ?, 'd_bad', 'upload', 'UPLOADED')"
+  ).run(w3User, badTicket, declaredSize, badKey);
+
+  let badChunksRead = 0;
+  let badStreamCancelled = false;
+  const streamingSpyR2 = {
+    ...env.R2,
+    async get(key: string) {
+      if (key === badKey) {
+        return {
+          size: declaredSize,
+          body: new ReadableStream({
+            pull(controller) {
+              badChunksRead++;
+              controller.enqueue(new Uint8Array(64 * 1024).fill(0x21)); // Not PNG magic
+              if (badChunksRead >= 32) controller.close();
+            },
+            cancel() {
+              badStreamCancelled = true;
+            }
+          })
+        } as any;
+      }
+      return env.R2.get(key);
+    }
+  };
+  const badClaim = await claimBrowserMedia(
+    { ...env, R2: streamingSpyR2 as any },
+    w3User,
+    w3Sess,
+    w3Run,
+    0,
+    badTicket,
+    "image"
+  );
+  assert.equal(badClaim, null, "Invalid magic header must return null");
+  assert.equal(badStreamCancelled, true, "Invalid magic stream must be canceled immediately");
+  assert.ok(
+    badChunksRead <= 2,
+    `Must stop reading immediately after chunk 1 fails 12-byte magic check (pulled ${badChunksRead}/32 chunks)`
+  );
+
+  // 2. NM-004: Batched hydrateDocumentTextBodies uses 1 D1 IN query for 5 R2 documents
+  const w3DocSess = "sess_wave3_docs";
+  await ensureActiveSessionState(env, w3User, w3DocSess);
+  const docAssets: any[] = [];
+  for (let i = 0; i < 5; i++) {
+    const aid = `doc_w3_${i}`;
+    const key = `tmp/${w3User}/docs/${w3DocSess}/${aid}.txt`;
+    const bodyText = `Document ${i} content: ` + "X".repeat(18000);
+    await env.R2.put(key, bodyText);
+    db.prepare(
+      "INSERT OR REPLACE INTO session_assets (user_id, asset_id, session_id, filename, modality, mime_type, file_size, text_r2_key, in_memory_text, source_digest, origin, status) VALUES (?, ?, ?, ?, 'text_doc', 'text/plain', ?, ?, NULL, ?, 'upload', 'COMMITTED')"
+    ).run(w3User, aid, w3DocSess, `doc_${i}.txt`, bodyText.length, key, `dig_w3_${i}`);
+    docAssets.push({ asset_id: aid, modality: "text_doc", filename: `doc_${i}.txt` });
+  }
+  let hydrateDbQueries = 0;
+  const spyHydrateDb = {
+    ...env.DB,
+    prepare(sql: string) {
+      if (sql.includes("FROM session_assets")) hydrateDbQueries++;
+      return env.DB.prepare(sql);
+    }
+  } as unknown as D1Database;
+  await hydrateDocumentTextBodies({ ...env, DB: spyHydrateDb }, w3User, w3DocSess, docAssets);
+  assert.equal(hydrateDbQueries, 1, "5 documents must hydrate via 1 batched D1 IN query");
+  for (let i = 0; i < 5; i++) {
+    assert.ok(docAssets[i].in_memory_text.startsWith(`Document ${i} content:`));
+  }
+
+  // 3. NM-004: Batched sweepPendingR2Cleanups uses 1 R2.delete(keys) + 1 D1 DELETE IN
+  db.prepare("DELETE FROM pending_r2_deletions WHERE user_id = ?").run(w3User);
+  for (let i = 0; i < 5; i++) {
+    const k = `tmp/${w3User}/batch_del_${i}.bin`;
+    await env.R2.put(k, new Uint8Array([i]));
+    db.prepare(
+      "INSERT INTO pending_r2_deletions (delete_id, user_id, session_id, r2_key) VALUES (?, ?, ?, ?)"
+    ).run(`del_w3_${i}`, w3User, w3DocSess, k);
+  }
+  let r2BatchDeleteCalls = 0;
+  let d1BatchDeleteCalls = 0;
+  const spyBatchR2 = {
+    ...env.R2,
+    async delete(keys: string | string[]) {
+      r2BatchDeleteCalls++;
+      return env.R2.delete(keys);
+    }
+  };
+  const spyBatchDb = createRealSqliteD1(db, async (sql) => {
+    if (sql.includes("DELETE FROM pending_r2_deletions")) d1BatchDeleteCalls++;
+  });
+  await sweepPendingR2Cleanups({ ...env, DB: spyBatchDb, R2: spyBatchR2 as any }, w3User);
+  assert.equal(r2BatchDeleteCalls, 1, "5 pending deletions must execute in 1 batched R2.delete");
+  assert.equal(d1BatchDeleteCalls, 1, "5 pending deletions must execute in 1 batched D1 DELETE IN");
+  assert.equal(r2.objects.has(`tmp/${w3User}/batch_del_4.bin`), false);
+
+  // 4. NM-009 + NM-016: Multi-hop Cloud->Cloud(fail)->Browser(fail)->Cloud3 skips cloud-2 via server failed_model_ids_by_node,
+  // while preserving cloud-2 on node-2; also tests Workers AI audio output explicit failover
+  const w3FailSess = "sess_wave3_failover";
+  await ensureActiveSessionState(env, w3User, w3FailSess);
+  const w3FailRun = "run_wave3_failover";
+  const makeNodeModel = (
+    id: string,
+    target: "edge" | "browser" | "cloud",
+    endpoint: string,
+    outMod: string[] = ["text"]
+  ) => ({
+    model_id: id,
+    display_name: id,
+    provider: "Test",
+    endpoint,
+    modalities: ["text"],
+    in_modalities: ["text"],
+    out_modalities: outMod,
+    tags: ["#general"],
+    context_window: 8192,
+    max_concurrency: 10,
+    active_connections: 0,
+    precision: 0.9,
+    user_rating: 4.8,
+    usage_count: 1,
+    cost_per_1k_tokens: 1,
+    status: "active",
+    is_generalist: 1,
+    prior_score: 0.25,
+    scenario_anchors: [],
+    inference_target: target,
+    auth_mode: "none" as const,
+    api_format: "workers_ai" as const
+  });
+  const mCloud1 = makeNodeModel("cloud_1_fail", "edge", "@cf/test/cloud1_fail");
+  const mCloud2 = makeNodeModel("cloud_2_fail", "edge", "@cf/test/cloud2_fail");
+  const mBrowser1 = makeNodeModel("browser_1_mid", "browser", "onnx/browser1");
+  const mCloud3 = makeNodeModel("cloud_3_ok", "edge", "@cf/test/cloud3_ok");
+  const mEdgeAudioUnsupported = makeNodeModel("edge_audio_unimpl", "edge", "@cf/test/tts_unimpl", [
+    "audio"
+  ]);
+
+  const multiHopDag: InstantiatedDAG = buildSampleDag({
+    nodes: [
+      {
+        node_id: "node_1",
+        stage_group: "evidence_prep",
+        depends_on: ["__ORIGIN__"],
+        role: {
+          role_id: "role_1",
+          name_zh: "节点1",
+          name_en: "Node 1",
+          in_modalities: ["text"],
+          out_modalities: ["text"],
+          in_degree: 0,
+          out_degree: 1,
+          requisition_tags: ["#general"]
+        },
+        selected_model: mCloud1,
+        standby_models: [mCloud2, mBrowser1, mCloud3],
+        score_details: {
+          model: mCloud1,
+          score: 1,
+          sim: 1,
+          concurrency_penalty: 0,
+          specialist_score: 0
+        },
+        downgraded: false,
+        claimed_assets: []
+      },
+      {
+        node_id: "node_2",
+        stage_group: "synthesis_output",
+        depends_on: ["node_1"],
+        role: {
+          role_id: "role_2",
+          name_zh: "节点2",
+          name_en: "Node 2",
+          in_modalities: ["text"],
+          out_modalities: ["text"],
+          in_degree: 1,
+          out_degree: 0,
+          requisition_tags: ["#general"]
+        },
+        selected_model: mEdgeAudioUnsupported,
+        standby_models: [mCloud2],
+        score_details: {
+          model: mEdgeAudioUnsupported,
+          score: 1,
+          sim: 1,
+          concurrency_penalty: 0,
+          specialist_score: 0
+        },
+        downgraded: false,
+        claimed_assets: []
+      }
+    ]
+  });
+  const w3EnvBase = {
+    envelope_id: "env_w3_hop",
+    session_id: w3FailSess,
+    user_id: w3User,
+    round_index: 1,
+    instruction_payload: "Run multi-hop failover test",
+    assets_manifest: [],
+    constraint_context: { target_language: "zh" as const, output_style: "concise" as const },
+    metadata: { client_timestamp: Date.now(), char_count_total: 25, estimated_input_tokens: 10 }
+  };
+  await acquireSessionExecutionLock(env, {
+    userId: w3User,
+    sessionId: w3FailSess,
+    runId: w3FailRun,
+    clientOpId: "op_w3_hop"
+  });
+  await registerAndFreezeDagRunPlan(env, {
+    runId: w3FailRun,
+    userId: w3User,
+    sessionId: w3FailSess,
+    clientOpId: "op_w3_hop",
+    requestDigest: "req_dig_w3_hop",
+    planHash: await computePlanHash(multiHopDag, w3EnvBase),
+    dag: multiHopDag,
+    originalEnvelope: w3EnvBase,
+    resolvedEnvelope: w3EnvBase,
+    isReRun: false,
+    baseCommitId: undefined,
+    expectedParentCommitId: null,
+    expectedBaseRevision: null
+  });
+  await reservePhaseCredits(env, w3User, w3FailRun, "initial_stream", "initial", 1);
+
+  const phase1Calls: string[] = [];
+  const w3Phase1Env: Env = {
+    ...env,
+    AI: {
+      run: async (endpoint: string) => {
+        phase1Calls.push(endpoint);
+        if (endpoint.includes("cloud1_fail") || endpoint.includes("cloud2_fail")) {
+          throw new Error("Simulated cloud outage");
+        }
+        return { response: "Unexpected success" };
+      }
+    } as any
+  };
+  const p1Stream = await executeDAGStream(w3Phase1Env, multiHopDag, w3EnvBase, {
+    userId: w3User,
+    sessionId: w3FailSess,
+    runId: w3FailRun,
+    hasPreDeducted: true,
+    preDeductedCredits: 1,
+    onSettlePhaseBilling: ({ phase, actualCost, reservedCredits, detailLabel }) =>
+      settleOrQueueBillingPhase(env, {
+        userId: w3User,
+        runId: w3FailRun,
+        phase,
+        reservedCredits,
+        actualCost,
+        templateNameZh: detailLabel
+      }),
+    onStepOutputsPersist: (stepOutputs) =>
+      persistDagStepOutputs(env, w3FailRun, w3User, stepOutputs),
+    clientCapabilities: { webgpu_handover_v3: true }
+  });
+  const p1Sse = await new Response(p1Stream).text();
+  const handoverMatch = p1Sse.match(/event: dag_handover\ndata: ([^\n]+)/);
+  assert.ok(handoverMatch, "Phase 1 must handover to browser_1_mid after cloud_1 & cloud_2 fail");
+  const handoverPayload = JSON.parse(handoverMatch![1]);
+  assert.equal(handoverPayload.model_id, "browser_1_mid");
+
+  // Phase 2: Browser candidate fails -> /api/chat/continue must skip cloud_2_fail (persisted server-side for node_1),
+  // run cloud_3_ok on node_1, AND on node_2 fail over from unimplemented edge audio to cloud_2_fail (proving per-node scoping!)
+  const phase2Calls: string[] = [];
+  const w3Phase2Env: Env = {
+    ...env,
+    AI: {
+      run: async (endpoint: string) => {
+        phase2Calls.push(endpoint);
+        if (endpoint.includes("cloud3_ok")) {
+          return { response: "Node 1 succeeded on cloud_3_ok after skipping cloud_2_fail" };
+        }
+        if (endpoint.includes("cloud2_fail")) {
+          return { response: "Node 2 succeeded on cloud_2_fail after edge audio failover" };
+        }
+        throw new Error(`Unexpected endpoint called in phase 2: ${endpoint}`);
+      }
+    } as any
+  };
+  const contRes = await handleChatContinue(
+    new Request("https://nanomesh.local/api/chat/continue", {
+      method: "POST",
+      headers: { Cookie: `session=${w3Token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        continuation_token: handoverPayload.continuation_token,
+        status: "candidate_failed",
+        failed_model_id: "browser_1_mid",
+        envelope: w3EnvBase,
+        capabilities: { webgpu_handover_v3: false }
+      })
+    }),
+    w3Phase2Env
+  );
+  assert.equal(contRes.status, 200);
+  const p2Sse = await contRes.text();
+  assert.ok(p2Sse.includes("event: dag_complete"), "Phase 2 must complete cleanly");
+  assert.deepEqual(
+    phase2Calls,
+    ["@cf/test/cloud3_ok", "@cf/test/cloud2_fail"],
+    "Phase 2 must skip cloud_2 on node_1 (via server failed_model_ids_by_node) and allow cloud_2 on node_2 (after audio output failover)"
+  );
+
+  console.log(
+    "  ✓ Wave 3 Runtime & Failover Regressions (Stream Magic Early Cancel, Batched Hydration/R2, Server Failed-Model Isolation, Audio Failover): PASSED"
   );
 }
 

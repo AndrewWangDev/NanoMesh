@@ -178,7 +178,7 @@ NanoMesh abstracts heavy compute behind standardized protocol adapters, supporti
 
 #### Pattern A: Commercial Model APIs (e.g., Google AI Studio, DeepSeek)
 1. **Protocol Adapter**:
-   - For Google Gemini, select `Google AI Studio (Gemini REST)` and use `https://generativelanguage.googleapis.com/v1beta/models/<model-id>` with an available model. NanoMesh appends the generation method.
+   - For Google Gemini, select `Google AI Studio (Gemini REST)` and enter the explicit model URL `https://generativelanguage.googleapis.com/v1beta/models/<remote-model-name>` (or base `.../v1beta/models` only when `model_id` matches the exact remote Gemini model name). NanoMesh automatically appends `:generateContent` or `:streamGenerateContent?alt=sse` for the active execution mode and sends the API key via `x-goog-api-key`.
    - For DeepSeek / OpenAI-compatible APIs: Select `OpenAI Compatible Protocol (/v1/chat/completions)` with your provider's endpoint URL.
 2. **Authentication Type**: Select `Static Bearer Token (API Key)`.
 3. Enter your API key. The admin view masks the stored value.

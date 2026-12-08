@@ -23,7 +23,7 @@ Source: [`types.ts`](../src/orchestration/types.ts), [`public/app.js`](../public
 **Ranking.** The runtime uses `@cf/baai/bge-m3` through the Workers AI binding for semantic scoring. When no embedding is available, the semantic bonus contributes zero. It combines generalist prior, gated semantic similarity, rating, context headroom, tier affinity and session hash jitter:
 
 $$
-S = \mu_0 + 0.5\max(0,s-0.65) + 0.25\frac{R_m}{5} + 0.15F + A_{tier} + J_{session}
+S = \mu_0 + 1.25\max(0,s-0.65) + 0.25\frac{R_m}{5} + 0.15F + A_{tier} + J_{session}
 $$
 
 | Term | Implemented behavior |

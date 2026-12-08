@@ -529,6 +529,125 @@ async function executeImageCandidate(
   }
 }
 
+export function normalizeGoogleAiEndpoint(
+  endpoint: string,
+  modelId: string,
+  isStream: boolean
+): string {
+  const url = new URL(endpoint.trim());
+  const action = isStream ? "streamGenerateContent" : "generateContent";
+  let cleanPath = url.pathname.replace(/\/+$/, "");
+  cleanPath = cleanPath.replace(/:(?:streamGenerateContent|generateContent)$/i, "");
+  url.searchParams.delete("alt");
+  if (/\/models$/i.test(cleanPath)) {
+    cleanPath = `${cleanPath}/${encodeURIComponent(modelId)}:${action}`;
+  } else {
+    cleanPath = `${cleanPath}:${action}`;
+  }
+  url.pathname = cleanPath;
+  if (isStream) {
+    url.searchParams.set("alt", "sse");
+  }
+  return url.toString();
+}
+
+export async function readResponseTextWithLimit(
+  response: Response,
+  maxBytes: number
+): Promise<string> {
+  const declaredLen = Number(response.headers?.get?.("content-length") || "0");
+  if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
+    try {
+      await response.body?.cancel();
+    } catch {}
+    throw new Error(`上游响应体超过 ${maxBytes} 字节安全上限`);
+  }
+  if (!response.body || typeof response.body.getReader !== "function") {
+    const text = await response.text();
+    const encoded = new TextEncoder().encode(text);
+    if (encoded.byteLength > maxBytes) {
+      throw new Error(`上游响应体超过 ${maxBytes} 字节安全上限`);
+    }
+    return text;
+  }
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        try {
+          await reader.cancel();
+        } catch {}
+        throw new Error(`上游响应体超过 ${maxBytes} 字节安全上限`);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {}
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder().decode(merged);
+}
+
+export function extractCloudGeneratedImageFromJson(json: any): {
+  base64?: string;
+  imageUrl?: string;
+  diagnosticError?: string;
+} {
+  const entry = json?.data?.[0];
+  if (typeof entry?.b64_json === "string" && entry.b64_json.trim()) {
+    return { base64: entry.b64_json };
+  }
+
+  let fallbackInlineBase64: string | undefined;
+  const candidates = Array.isArray(json?.candidates) ? json.candidates : [];
+  for (const cand of candidates) {
+    const parts = cand?.content?.parts;
+    if (!Array.isArray(parts)) continue;
+    for (const part of parts) {
+      const inline = part?.inlineData || part?.inline_data;
+      const data = typeof inline?.data === "string" ? inline.data.trim() : "";
+      if (!data) continue;
+      const mime = String(inline?.mimeType || inline?.mime_type || "").toLowerCase();
+      if (mime.startsWith("image/")) {
+        return { base64: data };
+      }
+      if (!mime && !fallbackInlineBase64) {
+        fallbackInlineBase64 = data;
+      }
+    }
+  }
+  if (fallbackInlineBase64) {
+    return { base64: fallbackInlineBase64 };
+  }
+
+  if (typeof entry?.url === "string" && entry.url.trim()) {
+    return { imageUrl: entry.url };
+  }
+
+  const blockReason = json?.promptFeedback?.blockReason || json?.prompt_feedback?.block_reason;
+  const finishReason = candidates[0]?.finishReason || candidates[0]?.finish_reason;
+  if (blockReason) {
+    return { diagnosticError: `图像生成被上游安全策略拦截 (blockReason=${blockReason})` };
+  }
+  if (finishReason && String(finishReason).toUpperCase() !== "STOP") {
+    return { diagnosticError: `图像接口未返回图片 (finishReason=${finishReason})` };
+  }
+  return { diagnosticError: "图像接口未返回图片" };
+}
+
 async function readCloudGeneratedImage(
   reader: ImageResponseReader,
   targetUrl: string,
@@ -552,16 +671,11 @@ async function readCloudGeneratedImage(
   const json = JSON.parse(
     new TextDecoder().decode(await reader.read(response.body, MAX_IMAGE_JSON_BYTES))
   );
-  const entry = json?.data?.[0];
-  const parts = json?.candidates?.[0]?.content?.parts;
-  const inlineImage = Array.isArray(parts)
-    ? parts.find((part) => typeof part?.inlineData?.data === "string")?.inlineData?.data
-    : undefined;
-  const base64 = entry?.b64_json || inlineImage;
-  if (base64) return decodeBase64ImageWithGuard(base64);
+  const extracted = extractCloudGeneratedImageFromJson(json);
+  if (extracted.base64) return decodeBase64ImageWithGuard(extracted.base64);
 
-  const imageUrl = entry?.url;
-  if (!imageUrl) throw new Error("图像接口未返回图片");
+  const imageUrl = extracted.imageUrl;
+  if (!imageUrl) throw new Error(extracted.diagnosticError || "图像接口未返回图片");
   if (typeof imageUrl !== "string" || !isSafeExternalUrl(imageUrl, requireHttps)) {
     throw new Error("图像接口返回了不安全的图片地址");
   }
@@ -607,8 +721,10 @@ async function readEdgeGeneratedImage(
   throw new Error("Workers AI 图像接口未返回有效图片或大小超限");
 }
 
+// Only match explicit internal system meta-leakage template lines (bracketed markers or internal directives),
+// preserving normal business headings such as "## 输出语言选择" or "### 规则说明".
 const LLM_META_MARKER_RE =
-  /^(?:【?(?:铁律|输出语言|内容详略|系统守则|指令规则|全局预设|规则说明|交付铁律)|Ironclad Rule)/i;
+  /^(?:【(?:铁律|输出语言|内容详略|系统守则|指令规则|全局预设|规则说明|交付铁律)】|系统执行指示（仅供内部遵从|Ironclad Rule\s*[:：])/i;
 
 export function sanitizeLLMOutput(text: string): string {
   if (!text) return "";
@@ -919,8 +1035,11 @@ export async function buildAuthHeaders(
   if (authMode === "bearer_static") {
     const token = model.auth_secret || "";
     if (token) {
-      headers["Authorization"] = `Bearer ${token}`;
-      headers["x-goog-api-key"] = token;
+      if (model.api_format === "google_ai") {
+        headers["x-goog-api-key"] = token;
+      } else {
+        headers["Authorization"] = `Bearer ${token}`;
+      }
     }
     return headers;
   }
@@ -1206,33 +1325,56 @@ async function parseAIResponse(
   return "";
 }
 
-async function callWithTimeout<T>(
+export async function callWithTimeout<T>(
   fn: (signal: AbortSignal) => Promise<T>,
   timeoutMs: number,
   parentSignal?: AbortSignal
 ): Promise<T> {
+  const createAbortError = () => {
+    const err = new Error("Inference aborted");
+    err.name = "AbortError";
+    return err;
+  };
   const childController = new AbortController();
-  const onParentAbort = () => childController.abort();
-  if (parentSignal) {
-    if (parentSignal.aborted) {
-      childController.abort();
-    } else {
-      parentSignal.addEventListener("abort", onParentAbort, { once: true });
-    }
+  if (parentSignal?.aborted) {
+    childController.abort();
+    throw createAbortError();
   }
 
   let timer: any;
+  let onParentAbort: (() => void) | undefined;
+
+  const racePromises: Array<Promise<T>> = [];
+
   const timeoutPromise = new Promise<T>((_, reject) => {
     timer = setTimeout(() => {
       childController.abort();
       reject(new Error(`Inference timed out after ${timeoutMs}ms`));
     }, timeoutMs);
   });
+  racePromises.push(timeoutPromise);
+
+  if (parentSignal) {
+    const parentAbortPromise = new Promise<T>((_, reject) => {
+      onParentAbort = () => {
+        childController.abort();
+        reject(createAbortError());
+      };
+      parentSignal.addEventListener("abort", onParentAbort, { once: true });
+    });
+    racePromises.push(parentAbortPromise);
+  }
+
+  const taskPromise = Promise.resolve().then(() => fn(childController.signal));
+  // Prevent unhandled rejection if the underlying uncancelable promise rejects after abort/timeout
+  taskPromise.catch(() => {});
+  racePromises.unshift(taskPromise);
+
   try {
-    return await Promise.race([fn(childController.signal), timeoutPromise]);
+    return await Promise.race(racePromises);
   } finally {
     clearTimeout(timer);
-    if (parentSignal) {
+    if (parentSignal && onParentAbort) {
       parentSignal.removeEventListener("abort", onParentAbort);
     }
   }
@@ -1607,6 +1749,24 @@ export async function executeDAGStream(
           { text: string; node: InstantiatedDAGNode; model: ModelMetadata }
         >();
         const initialBundle = extractHandoverBundleFromStepOutputs(options.stepOutputs);
+        const failedModelIdsByNode: Record<string, string[]> = {};
+        if (initialBundle.failedModelIdsByNode) {
+          for (const [nk, ids] of Object.entries(initialBundle.failedModelIdsByNode)) {
+            if (Array.isArray(ids) && ids.length > 0) {
+              failedModelIdsByNode[nk] = [...ids];
+            }
+          }
+        }
+        const recordNodeFailedModel = (failedNodeId: string, failedModelId: string) => {
+          if (!failedNodeId || !failedModelId) return;
+          const existing = failedModelIdsByNode[failedNodeId] || [];
+          if (!existing.includes(failedModelId)) {
+            failedModelIdsByNode[failedNodeId] = [...existing, failedModelId];
+          }
+        };
+        let activeBatchMediaBytes = 0;
+        const MAX_CONCURRENT_BATCH_MEDIA_BYTES = 20 * 1024 * 1024;
+        const MAX_WORKERS_AI_BINARY_BYTES = 8 * 1024 * 1024;
         for (const [storedNodeId, storedText] of Object.entries(initialBundle.nodeTextOutputs)) {
           const matchedNode = dag.nodes.find((n) => (n.node_id || n.role.role_id) === storedNodeId);
           if (matchedNode && typeof storedText === "string" && storedText.trim()) {
@@ -1695,7 +1855,8 @@ export async function executeDAGStream(
             generatedMedia: currentBundle.generated_media,
             consumedAssetIds: consumedIds,
             perceptualUpdates: perceptualCacheUpdates,
-            allowStandbyFailover: options.allowStandbyFailover !== false
+            allowStandbyFailover: options.allowStandbyFailover !== false,
+            failedModelIdsByNode
           });
           await options.onStepOutputsPersist(serialized);
         }
@@ -1792,11 +1953,36 @@ export async function executeDAGStream(
               );
               return null;
             }
+            if (typeof r2Obj.size === "number" && r2Obj.size > maxBytes) {
+              try {
+                await (r2Obj as any).body?.cancel?.();
+              } catch {}
+              const limitMb = Math.round(maxBytes / (1024 * 1024));
+              throw new Error(
+                `${label}资产体积超过 ${limitMb}MB 内存安全上限，已拒绝加载以防止 Worker 内存溢出。`
+              );
+            }
+            if (
+              typeof r2Obj.size === "number" &&
+              activeBatchMediaBytes + r2Obj.size > MAX_CONCURRENT_BATCH_MEDIA_BYTES
+            ) {
+              try {
+                await (r2Obj as any).body?.cancel?.();
+              } catch {}
+              throw new Error(
+                `${label}并发批次累计媒体内存超过安全上限，已拒绝加载以防止 Worker 内存溢出。`
+              );
+            }
             const buf = await r2Obj.arrayBuffer();
             if (buf.byteLength > maxBytes) {
               const limitMb = Math.round(maxBytes / (1024 * 1024));
               throw new Error(
                 `${label}资产体积超过 ${limitMb}MB 内存安全上限，已拒绝加载以防止 Worker 内存溢出。`
+              );
+            }
+            if (activeBatchMediaBytes + buf.byteLength > MAX_CONCURRENT_BATCH_MEDIA_BYTES) {
+              throw new Error(
+                `${label}并发批次累计媒体内存超过安全上限，已拒绝加载以防止 Worker 内存溢出。`
               );
             }
             return new Uint8Array(buf);
@@ -1818,6 +2004,12 @@ export async function executeDAGStream(
           };
           assertBatchRunning();
           const nodeId = node.node_id || node.role.role_id;
+          const fetchAbortSignal =
+            isParallelMember && currentBatchAbortSignal
+              ? (AbortSignal as any).any
+                ? (AbortSignal as any).any([abortController.signal, currentBatchAbortSignal])
+                : abortController.signal
+              : abortController.signal;
           const parentNode =
             node.stage_group === "evidence_prep"
               ? undefined
@@ -1926,13 +2118,22 @@ export async function executeDAGStream(
             return { output: reducedText, handedOver: false };
           }
 
+          // Collect explicit sensory modalities declared by downstream nodes so a non-sensory head node never steals them
+          const downstreamModalities = new Set<string>();
+          for (let dIdx = idx + 1; dIdx < dag.nodes.length; dIdx++) {
+            for (const m of dag.nodes[dIdx]?.role?.in_modalities || []) {
+              downstreamModalities.add(m);
+            }
+          }
+
           // Envelope slicing with instruction masking and downstream metadata
           const nodeCtx = sliceEnvelopeForNode(
             node,
             runEnvelope,
             stepUpstreamOutput,
             parentRoleName,
-            currentBundle
+            currentBundle,
+            downstreamModalities
           );
 
           // 1. Prompt Assembly based on Role Responsibility & Structured Context Channel
@@ -2131,10 +2332,10 @@ export async function executeDAGStream(
             .join("|");
           const contextDigest = (
             await Promise.all(
-              inheritedSlices.map(
-                async (s) =>
-                  `${s.branch_id}:${s.commit_id || (await computeSha256Hex(s.summary || ""))}`
-              )
+              inheritedSlices.map(async (s) => {
+                const summaryHash = await computeSha256Hex(s.summary || "");
+                return `${s.branch_id}:${s.commit_id || ""}:r${s.revision ?? 0}:${summaryHash}`;
+              })
             )
           ).join("|");
           const inputDigest = JSON.stringify([nodeCtx.upstream_text, assetDigests, contextDigest]);
@@ -2471,665 +2672,898 @@ export async function executeDAGStream(
             });
           } else {
             // Cache Miss: Perform Execution
-            // 2. Fetch authorized image / audio assets from R2 bucket if required
-            let imageB64: string | null = null;
+            // 2. Fetch authorized image / audio raw bytes from R2 lazily (defer Base64 encoding until a candidate needs it)
             let imageBytes: Uint8Array | null = null;
             const imageAssets = nodeCtx.claimed_assets.filter((a) => a.modality === "image");
             const imageAsset = imageAssets[0];
-            const extraImages: Array<{ b64: string; mimeType: string }> = [];
+            const extraImageRaws: Array<{ bytes: Uint8Array; mimeType: string }> = [];
+            let nodeHeldMediaBytes = 0;
             let totalImageBytes = 0;
-
-            for (let imgIdx = 0; imgIdx < imageAssets.length; imgIdx++) {
-              const curImgAsset = imageAssets[imgIdx];
-              const fetchedImg = await fetchAuthorizedR2MediaBytes(
-                curImgAsset,
-                "图像",
-                15 * 1024 * 1024
-              );
-              if (fetchedImg) {
-                totalImageBytes += fetchedImg.byteLength;
-                const b64Str = `data:${curImgAsset.mime_type || "image/jpeg"};base64,${arrayBufferToBase64(fetchedImg.buffer as ArrayBuffer)}`;
-                if (!imageB64) {
-                  imageBytes = fetchedImg;
-                  imageB64 = b64Str;
-                } else {
-                  extraImages.push({
-                    b64: b64Str,
-                    mimeType: curImgAsset.mime_type || "image/jpeg"
-                  });
-                }
-              }
-            }
-
-            // 2b. Fetch audio from R2 bucket if required
-            const audioAsset = nodeCtx.claimed_assets.find((a) => a.modality === "audio");
-            const audioBytes = audioAsset
-              ? await fetchAuthorizedR2MediaBytes(audioAsset, "音频", 25 * 1024 * 1024)
-              : null;
-            const audioB64 = audioBytes
-              ? `data:${audioAsset?.mime_type || "audio/wav"};base64,${arrayBufferToBase64(audioBytes.buffer as ArrayBuffer)}`
-              : null;
-
-            // 2c. Worker heap safety guard: Combined multimodal payload limit
-            const combinedAssetsBytes = totalImageBytes + (audioBytes ? audioBytes.byteLength : 0);
-            if (combinedAssetsBytes > 25 * 1024 * 1024) {
-              throw new Error(
-                "当前节点认领的多模态资产合并体积超过 25MB 内存安全上限，已拒绝加载以防止 Worker 内存溢出。"
-              );
-            }
-
-            // 3. Fail-fast check: only require image/audio when the role requires it, media was claimed,
-            // or the selected model is purely sensory (cannot accept text). Multimodal ["image","text"] models
-            // serving a text-only role with no claimed media must execute in text mode without throwing.
-            const selectedModelIn =
-              node.selected_model.in_modalities ?? node.selected_model.modalities;
-            const modelSupportsText =
-              selectedModelIn.includes("text") || selectedModelIn.includes("text_doc");
-            const isImageNode =
-              node.role.in_modalities.includes("image") ||
-              !!imageAsset ||
-              (selectedModelIn.includes("image") && !modelSupportsText);
-            if (isImageNode && !imageB64 && !imageBytes) {
-              throw new Error(
-                `工作流执行中断：岗位【${node.role.name_zh}】强依赖图像资产输入，但未能检索到图片实体（R2 Key: ${imageAsset?.r2_key || "未指定"}）。严禁越权降级或跳过执行。`
-              );
-            }
-
-            // 3b. Fail-fast check: same sensory-necessity rule for audio assets
-            const isAudioNode =
-              node.role.in_modalities.includes("audio") ||
-              !!audioAsset ||
-              (selectedModelIn.includes("audio") && !modelSupportsText);
-            if (isAudioNode && !audioBytes) {
-              throw new Error(
-                `工作流执行中断：岗位【${node.role.name_zh}】强依赖音频资产输入，但未能检索到音频实体（R2 Key: ${audioAsset?.r2_key || "未指定"}）。严禁越权降级或跳过执行。`
-              );
-            }
-
-            // 4. Candidate Models: ordered pool composed of Primary model followed by Standby models.
-            // Top2/Top3 failover applies ONLY to automatic orchestration; switch_model / retry stays strictly pinned.
-            const candidateModels: ModelMetadata[] = (
-              options.allowStandbyFailover === false
-                ? [node.selected_model]
-                : [node.selected_model, ...node.standby_models]
-            ).filter(
-              (m, i, arr) =>
-                m && m.endpoint && arr.findIndex((x) => x.model_id === m.model_id) === i
-            );
-
-            // 5. Execute candidate pool sequentially (Primary -> Standby Failover when permitted)
             let isExecutionSuccess = false;
             let didStreamChunks = false;
-            actualExecutingModel = node.selected_model;
-            const candidateErrors: string[] = [];
-            let reservedForCurrentNode =
-              options.hasPreDeducted && node.selected_model.inference_target !== "browser"
-                ? calculateExpectedNodeCost(node.selected_model)
-                : 0;
 
-            for (let attemptIdx = 0; attemptIdx < candidateModels.length; attemptIdx++) {
-              assertBatchRunning();
-              const currentCandidate = candidateModels[attemptIdx];
-              const endpoint = currentCandidate.endpoint;
-              const candidateProducesImage = producesImage(currentCandidate);
-              let candidateDidStreamChunks = false;
-
-              // Incremental pre-deduction guard for pricier standby cloud models (prevents 1-credit failover abuse)
-              if (attemptIdx > 0 && currentCandidate.inference_target !== "browser") {
-                const candidateCost = calculateExpectedNodeCost(currentCandidate);
-                if (candidateCost > reservedForCurrentNode) {
-                  const extraCostNeeded = candidateCost - reservedForCurrentNode;
-                  if (
-                    !(await reserveAdditional(
-                      extraCostNeeded,
-                      "standby:" + nodeId + ":" + currentCandidate.model_id
-                    ))
-                  ) {
-                    candidateErrors.push(
-                      `[${currentCandidate.display_name}]: 可用积分不足（容灾升级需补足 ${extraCostNeeded} 积分）`
-                    );
-                    continue;
-                  }
-                  reservedForCurrentNode += extraCostNeeded;
-                }
-              }
-
-              assertBatchRunning();
-              // Dynamic client-side delegation protocol:
-              // If candidate is a client-side WebGPU model, dispatch via client delegation protocol
-              if (currentCandidate.inference_target === "browser") {
-                const supportsWebGPU = options.clientCapabilities?.webgpu_handover_v3 !== false;
-                const revisionUnsupported =
-                  currentCandidate.browser_revision &&
-                  !options.clientCapabilities?.browser_model_revision;
-                if (!supportsWebGPU || revisionUnsupported) {
-                  const reason = revisionUnsupported
-                    ? "请刷新页面以支持固定版本的浏览器模型"
-                    : "客户端未声明支持 WebGPU 端侧推理";
-                  candidateErrors.push(
-                    `[${currentCandidate.display_name}]: ${reason}，跳过该备用模型`
-                  );
-                  continue;
-                }
-
-                // Symmetrical Failover Event
-                const previousCandidate =
-                  attemptIdx > 0 ? candidateModels[attemptIdx - 1] : node.selected_model;
-                sendEvent("node_failover", {
-                  node_id: nodeId,
-                  role_id: node.role.role_id,
-                  role_name: node.role.name_zh,
-                  failed_model: previousCandidate.display_name,
-                  failed_model_id: previousCandidate.model_id,
-                  fallback_model: currentCandidate.display_name,
-                  fallback_model_id: currentCandidate.model_id,
-                  attempt: attemptIdx + 1,
-                  total_candidates: candidateModels.length,
-                  reason_zh: `首选云端节点【${previousCandidate.display_name}】故障，全对称自由流转至端侧 WebGPU 备用模型【${currentCandidate.display_name}】`,
-                  reason_en: `Primary cloud node [${previousCandidate.display_name}] failed, symmetric failover to client WebGPU standby model [${currentCandidate.display_name}]`
-                });
-
-                const dispatchRes = await dispatchBrowserNodeExecution(
-                  currentCandidate,
-                  true,
-                  candidateModels.slice(attemptIdx + 1).length
+            try {
+              for (let imgIdx = 0; imgIdx < imageAssets.length; imgIdx++) {
+                const curImgAsset = imageAssets[imgIdx];
+                const fetchedImg = await fetchAuthorizedR2MediaBytes(
+                  curImgAsset,
+                  "图像",
+                  15 * 1024 * 1024
                 );
-                if (isTailNode) {
-                  actualExecutingModel = currentCandidate;
-                  node.selected_model = currentCandidate;
-                  isExecutionSuccess = true;
-                  break;
-                }
-                if (dispatchRes.handedOver) {
-                  return { output: "", handedOver: true }; // Gracefully yield worker execution immediately!
-                }
-              }
-
-              if (!env.AI && !endpoint.startsWith("http")) break;
-
-              // Transparent failover notice: notify frontend explicitly when falling back to Standby models
-              if (attemptIdx > 0) {
-                const previousCandidate = candidateModels[attemptIdx - 1];
-                sendEvent("node_failover", {
-                  node_id: nodeId,
-                  role_id: node.role.role_id,
-                  role_name: node.role.name_zh,
-                  failed_model: previousCandidate.display_name,
-                  failed_model_id: previousCandidate.model_id,
-                  fallback_model: currentCandidate.display_name,
-                  fallback_model_id: currentCandidate.model_id,
-                  attempt: attemptIdx + 1,
-                  total_candidates: candidateModels.length,
-                  reason_zh: `首选算力节点【${previousCandidate.display_name}】响应超时或不可用，透明故障转移至仲裁备选节点【${currentCandidate.display_name}】`,
-                  reason_en: `Primary node [${previousCandidate.display_name}] timed out or unavailable, transparent failover to standby node [${currentCandidate.display_name}]`
-                });
-              }
-
-              try {
-                // 1. Context window guard & linear head-and-tail slice compaction
-                const candidateContextWindow = currentCandidate.context_window || 4096;
-                const { systemPrompt: guardedSysPrompt, promptContent: guardedPromptContent } =
-                  applyContextWindowGuard(
-                    systemPrompt,
-                    promptContent,
-                    candidateContextWindow,
-                    1024
-                  );
-
-                const sanitizedUpstream = sanitizeLLMOutput(
-                  upstreamOutput || nodeCtx.upstream_text
-                );
-                const compactedUpstream = applyAttentionSinkCompaction(
-                  sanitizedUpstream,
-                  Math.min(2000, Math.floor(candidateContextWindow * 1.5))
-                );
-
-                const claimedMediaGenerated =
-                  !!imageAsset &&
-                  currentBundle.generated_media.some((gm) => gm.asset_id === imageAsset.asset_id);
-
-                const downstreamParts: DownstreamPromptParts = {
-                  systemPrompt: guardedSysPrompt,
-                  initialUserDirective,
-                  sanitizedIntermediateOutput: compactedUpstream,
-                  currentTaskDirective: currentStepDirective,
-                  flatPromptContent: guardedPromptContent,
-                  attachedDocsContent: attachedDocsSection || "",
-                  refinementBackground:
-                    isIncrementalRefinement && refinementBackground
-                      ? refinementBackground
-                      : undefined,
-                  imageB64: imageB64 || undefined,
-                  imageMimeType: imageAsset?.mime_type || "image/jpeg",
-                  extraImages: extraImages.length > 0 ? extraImages : undefined,
-                  audioB64: audioB64 || undefined,
-                  audioMimeType: audioAsset?.mime_type || "audio/wav",
-                  mediaFromUpstreamGeneration: claimedMediaGenerated
-                };
-
-                const builtMessages = buildDownstreamMessages(downstreamParts, currentCandidate);
-                assertBatchRunning();
-
-                if (roleRequiresImage && !candidateProducesImage) {
-                  throw new Error("该模型未声明图像输出，无法完成生图岗位");
-                }
-                if (endpoint.startsWith("http")) {
-                  if (!isSafeExternalUrl(endpoint)) {
-                    console.warn(
-                      `[Dispatcher Security] Blocked SSRF attempt to unsafe endpoint: ${endpoint}`
-                    );
-                    candidateErrors.push(
-                      `[${currentCandidate.display_name}]: 目标地址不安全或属于受保护的私有网络`
-                    );
-                    continue;
-                  }
-
-                  // 2. Protocol Adapter: OpenAI Compatible vs Google AI Studio (Gemini)
-                  const apiFormat = currentCandidate.api_format || "openai_compat";
-                  let targetUrl = endpoint;
-                  let requestPayload: any;
-
-                  if (apiFormat === "google_ai") {
-                    const isStream = isTailNode && !candidateProducesImage;
-                    if (
-                      !targetUrl.includes(":generateContent") &&
-                      !targetUrl.includes(":streamGenerateContent")
-                    ) {
-                      const baseUrl = targetUrl.replace(/\/+$/, "");
-                      const action = isStream ? "streamGenerateContent?alt=sse" : "generateContent";
-                      targetUrl = `${baseUrl}/${currentCandidate.model_id}:${action}`;
-                    }
-                    // Google AI Studio Key is passed securely via 'x-goog-api-key' HTTP header
-
-                    requestPayload = {
-                      system_instruction: {
-                        parts: [{ text: guardedSysPrompt }]
-                      },
-                      contents: builtMessages.geminiContents,
-                      generationConfig: {
-                        temperature: 0.2,
-                        maxOutputTokens: 2048
-                      }
-                    };
-                  } else if (candidateProducesImage) {
-                    // Format OpenAI-compatible Images API payload (e.g. /v1/images/generations)
-                    requestPayload = {
-                      model: currentCandidate.model_id || "dall-e-3",
-                      prompt: guardedPromptContent,
-                      response_format: "b64_json",
-                      size: "1024x1024"
-                    };
+                if (fetchedImg) {
+                  totalImageBytes += fetchedImg.byteLength;
+                  nodeHeldMediaBytes += fetchedImg.byteLength;
+                  activeBatchMediaBytes += fetchedImg.byteLength;
+                  if (!imageBytes) {
+                    imageBytes = fetchedImg;
                   } else {
-                    requestPayload = {
-                      model: currentCandidate.model_id || "Meta-Llama-3.1-8B-Instruct",
-                      messages: builtMessages.openaiMessages,
-                      stream: isTailNode,
-                      max_tokens: 2048,
-                      temperature: 0.2
-                    };
+                    extraImageRaws.push({
+                      bytes: fetchedImg,
+                      mimeType: curImgAsset.mime_type || "image/jpeg"
+                    });
+                  }
+                }
+              }
+
+              // 2b. Fetch audio from R2 bucket if required
+              const audioAsset = nodeCtx.claimed_assets.find((a) => a.modality === "audio");
+              const audioBytes = audioAsset
+                ? await fetchAuthorizedR2MediaBytes(audioAsset, "音频", 25 * 1024 * 1024)
+                : null;
+              if (audioBytes) {
+                nodeHeldMediaBytes += audioBytes.byteLength;
+                activeBatchMediaBytes += audioBytes.byteLength;
+              }
+
+              // Lazy Base64 cache: only encoded when an HTTP or Moondream candidate actually runs
+              let cachedImageB64: string | null | undefined = undefined;
+              let cachedExtraImagesB64: Array<{ b64: string; mimeType: string }> | undefined =
+                undefined;
+              let cachedAudioB64: string | null | undefined = undefined;
+              const getLazyImageB64 = (): string | null => {
+                if (cachedImageB64 === undefined) {
+                  cachedImageB64 = imageBytes
+                    ? `data:${imageAsset?.mime_type || "image/jpeg"};base64,${arrayBufferToBase64(
+                        imageBytes.buffer.slice(
+                          imageBytes.byteOffset,
+                          imageBytes.byteOffset + imageBytes.byteLength
+                        ) as ArrayBuffer
+                      )}`
+                    : null;
+                }
+                return cachedImageB64;
+              };
+              const getLazyExtraImagesB64 = (): Array<{ b64: string; mimeType: string }> => {
+                if (cachedExtraImagesB64 === undefined) {
+                  cachedExtraImagesB64 = extraImageRaws.map((item) => ({
+                    b64: `data:${item.mimeType};base64,${arrayBufferToBase64(
+                      item.bytes.buffer.slice(
+                        item.bytes.byteOffset,
+                        item.bytes.byteOffset + item.bytes.byteLength
+                      ) as ArrayBuffer
+                    )}`,
+                    mimeType: item.mimeType
+                  }));
+                }
+                return cachedExtraImagesB64;
+              };
+              const getLazyAudioB64 = (): string | null => {
+                if (cachedAudioB64 === undefined) {
+                  cachedAudioB64 = audioBytes
+                    ? `data:${audioAsset?.mime_type || "audio/wav"};base64,${arrayBufferToBase64(
+                        audioBytes.buffer.slice(
+                          audioBytes.byteOffset,
+                          audioBytes.byteOffset + audioBytes.byteLength
+                        ) as ArrayBuffer
+                      )}`
+                    : null;
+                }
+                return cachedAudioB64;
+              };
+
+              // 2c. Worker heap safety guard: Combined multimodal payload limit
+              const combinedAssetsBytes =
+                totalImageBytes + (audioBytes ? audioBytes.byteLength : 0);
+              if (combinedAssetsBytes > 25 * 1024 * 1024) {
+                throw new Error(
+                  "当前节点认领的多模态资产合并体积超过 25MB 内存安全上限，已拒绝加载以防止 Worker 内存溢出。"
+                );
+              }
+
+              // 3. Fail-fast check: only require image/audio when the role requires it, media was claimed,
+              // or the selected model is purely sensory (cannot accept text). Multimodal ["image","text"] models
+              // serving a text-only role with no claimed media must execute in text mode without throwing.
+              const selectedModelIn =
+                node.selected_model.in_modalities ?? node.selected_model.modalities;
+              const modelSupportsText =
+                selectedModelIn.includes("text") || selectedModelIn.includes("text_doc");
+              const isImageNode =
+                node.role.in_modalities.includes("image") ||
+                !!imageAsset ||
+                (selectedModelIn.includes("image") && !modelSupportsText);
+              if (isImageNode && !imageBytes) {
+                throw new Error(
+                  `工作流执行中断：岗位【${node.role.name_zh}】强依赖图像资产输入，但未能检索到图片实体（R2 Key: ${imageAsset?.r2_key || "未指定"}）。严禁越权降级或跳过执行。`
+                );
+              }
+
+              // 3b. Fail-fast check: same sensory-necessity rule for audio assets
+              const isAudioNode =
+                node.role.in_modalities.includes("audio") ||
+                !!audioAsset ||
+                (selectedModelIn.includes("audio") && !modelSupportsText);
+              if (isAudioNode && !audioBytes) {
+                throw new Error(
+                  `工作流执行中断：岗位【${node.role.name_zh}】强依赖音频资产输入，但未能检索到音频实体（R2 Key: ${audioAsset?.r2_key || "未指定"}）。严禁越权降级或跳过执行。`
+                );
+              }
+
+              // 4. Candidate Models: ordered pool composed of Primary model followed by Standby models.
+              // Top2/Top3 failover applies ONLY to automatic orchestration; switch_model / retry stays strictly pinned.
+              const candidateModels: ModelMetadata[] = (
+                options.allowStandbyFailover === false
+                  ? [node.selected_model]
+                  : [node.selected_model, ...node.standby_models]
+              ).filter(
+                (m, i, arr) =>
+                  m && m.endpoint && arr.findIndex((x) => x.model_id === m.model_id) === i
+              );
+
+              // 5. Execute candidate pool sequentially (Primary -> Standby Failover when permitted)
+              actualExecutingModel = node.selected_model;
+              const candidateErrors: string[] = [];
+              let reservedForCurrentNode =
+                options.hasPreDeducted && node.selected_model.inference_target !== "browser"
+                  ? calculateExpectedNodeCost(node.selected_model)
+                  : 0;
+
+              for (let attemptIdx = 0; attemptIdx < candidateModels.length; attemptIdx++) {
+                assertBatchRunning();
+                if (abortController.signal.aborted) {
+                  const abortErr = new Error("Aborted");
+                  abortErr.name = "AbortError";
+                  throw abortErr;
+                }
+                const currentCandidate = candidateModels[attemptIdx];
+                const endpoint = currentCandidate.endpoint;
+                const candidateProducesImage = producesImage(currentCandidate);
+                let candidateDidStreamChunks = false;
+
+                // Incremental pre-deduction guard for pricier standby cloud models (prevents 1-credit failover abuse)
+                if (attemptIdx > 0 && currentCandidate.inference_target !== "browser") {
+                  const candidateCost = calculateExpectedNodeCost(currentCandidate);
+                  if (candidateCost > reservedForCurrentNode) {
+                    const extraCostNeeded = candidateCost - reservedForCurrentNode;
+                    if (
+                      !(await reserveAdditional(
+                        extraCostNeeded,
+                        "standby:" + nodeId + ":" + currentCandidate.model_id
+                      ))
+                    ) {
+                      candidateErrors.push(
+                        `[${currentCandidate.display_name}]: 可用积分不足（容灾升级需补足 ${extraCostNeeded} 积分）`
+                      );
+                      continue;
+                    }
+                    reservedForCurrentNode += extraCostNeeded;
+                  }
+                }
+
+                assertBatchRunning();
+                // Dynamic client-side delegation protocol:
+                // If candidate is a client-side WebGPU model, dispatch via client delegation protocol
+                if (currentCandidate.inference_target === "browser") {
+                  if (isParallelMember) {
+                    candidateErrors.push(
+                      `[${currentCandidate.display_name}]: 并行批次节点禁止中途交接至浏览器端侧，跳过该备用模型`
+                    );
+                    continue;
+                  }
+                  const supportsWebGPU = options.clientCapabilities?.webgpu_handover_v3 !== false;
+                  const revisionUnsupported =
+                    currentCandidate.browser_revision &&
+                    !options.clientCapabilities?.browser_model_revision;
+                  if (!supportsWebGPU || revisionUnsupported) {
+                    const reason = revisionUnsupported
+                      ? "请刷新页面以支持固定版本的浏览器模型"
+                      : "客户端未声明支持 WebGPU 端侧推理";
+                    candidateErrors.push(
+                      `[${currentCandidate.display_name}]: ${reason}，跳过该备用模型`
+                    );
+                    continue;
                   }
 
-                  const payloadStr = JSON.stringify(requestPayload);
-                  const reqHeaders = await buildAuthHeaders(currentCandidate, env, payloadStr, {
-                    userId: options.userId,
-                    sessionId: envelope.session_id,
-                    envelopeId: envelope.envelope_id,
-                    roleId: node.role.role_id
+                  // Symmetrical Failover Event
+                  const previousCandidate =
+                    attemptIdx > 0 ? candidateModels[attemptIdx - 1] : node.selected_model;
+                  sendEvent("node_failover", {
+                    node_id: nodeId,
+                    role_id: node.role.role_id,
+                    role_name: node.role.name_zh,
+                    failed_model: previousCandidate.display_name,
+                    failed_model_id: previousCandidate.model_id,
+                    fallback_model: currentCandidate.display_name,
+                    fallback_model_id: currentCandidate.model_id,
+                    attempt: attemptIdx + 1,
+                    total_candidates: candidateModels.length,
+                    reason_zh: `首选云端节点【${previousCandidate.display_name}】故障，全对称自由流转至端侧 WebGPU 备用模型【${currentCandidate.display_name}】`,
+                    reason_en: `Primary cloud node [${previousCandidate.display_name}] failed, symmetric failover to client WebGPU standby model [${currentCandidate.display_name}]`
                   });
 
+                  const remainingCloudStandbyCount = candidateModels
+                    .slice(attemptIdx + 1)
+                    .filter((m) => m.inference_target !== "browser").length;
+                  const dispatchRes = await dispatchBrowserNodeExecution(
+                    currentCandidate,
+                    true,
+                    remainingCloudStandbyCount
+                  );
+                  if (isTailNode) {
+                    actualExecutingModel = currentCandidate;
+                    node.selected_model = currentCandidate;
+                    isExecutionSuccess = true;
+                    break;
+                  }
+                  if (dispatchRes.handedOver) {
+                    return { output: "", handedOver: true }; // Gracefully yield worker execution immediately!
+                  }
+                }
+
+                if (!env.AI && !endpoint.startsWith("http")) break;
+
+                // Transparent failover notice: notify frontend explicitly when falling back to Standby models
+                if (attemptIdx > 0) {
+                  const previousCandidate = candidateModels[attemptIdx - 1];
+                  sendEvent("node_failover", {
+                    node_id: nodeId,
+                    role_id: node.role.role_id,
+                    role_name: node.role.name_zh,
+                    failed_model: previousCandidate.display_name,
+                    failed_model_id: previousCandidate.model_id,
+                    fallback_model: currentCandidate.display_name,
+                    fallback_model_id: currentCandidate.model_id,
+                    attempt: attemptIdx + 1,
+                    total_candidates: candidateModels.length,
+                    reason_zh: `首选算力节点【${previousCandidate.display_name}】响应超时或不可用，透明故障转移至仲裁备选节点【${currentCandidate.display_name}】`,
+                    reason_en: `Primary node [${previousCandidate.display_name}] timed out or unavailable, transparent failover to standby node [${currentCandidate.display_name}]`
+                  });
+                }
+
+                try {
+                  // 1. Unified full-request context window guard & adaptive budget allocation
+                  const candidateContextWindow = currentCandidate.context_window || 4096;
+                  const { systemPrompt: guardedSysPrompt, promptContent: guardedPromptContent } =
+                    applyContextWindowGuard(
+                      systemPrompt,
+                      promptContent,
+                      candidateContextWindow,
+                      1024
+                    );
+
+                  const sanitizedUpstream = sanitizeLLMOutput(
+                    upstreamOutput || nodeCtx.upstream_text
+                  );
+                  const maxHeavyInputChars = Math.max(
+                    2000,
+                    Math.floor((candidateContextWindow - 1024) * 3.5)
+                  );
+                  const rawRefinementBg =
+                    isIncrementalRefinement && refinementBackground ? refinementBackground : "";
+                  const fixedOverheadChars =
+                    guardedSysPrompt.length +
+                    initialUserDirective.length +
+                    currentStepDirective.length +
+                    256;
+                  const variableBudgetChars = Math.max(
+                    1200,
+                    maxHeavyInputChars - fixedOverheadChars
+                  );
+                  const rawDocsLen = (attachedDocsSection || "").length;
+                  const rawUpstreamLen = sanitizedUpstream.length;
+                  const rawBgLen = rawRefinementBg.length;
+                  const totalVariableChars = rawDocsLen + rawUpstreamLen + rawBgLen;
+
+                  let budgetedDocs = attachedDocsSection || "";
+                  let compactedUpstream = sanitizedUpstream;
+                  let budgetedRefinementBg = rawRefinementBg;
+                  if (totalVariableChars > variableBudgetChars) {
+                    const docsBudget =
+                      rawDocsLen > 0
+                        ? Math.max(
+                            400,
+                            Math.floor((variableBudgetChars * rawDocsLen) / totalVariableChars)
+                          )
+                        : 0;
+                    const bgBudget =
+                      rawBgLen > 0
+                        ? Math.max(
+                            300,
+                            Math.floor((variableBudgetChars * rawBgLen) / totalVariableChars)
+                          )
+                        : 0;
+                    const upstreamBudget = Math.max(
+                      400,
+                      variableBudgetChars - docsBudget - bgBudget
+                    );
+                    if (budgetedDocs.length > docsBudget) {
+                      budgetedDocs = applyAttentionSinkCompaction(budgetedDocs, docsBudget);
+                    }
+                    if (budgetedRefinementBg.length > bgBudget) {
+                      budgetedRefinementBg = applyAttentionSinkCompaction(
+                        budgetedRefinementBg,
+                        bgBudget
+                      );
+                    }
+                    if (compactedUpstream.length > upstreamBudget) {
+                      compactedUpstream = applyAttentionSinkCompaction(
+                        compactedUpstream,
+                        upstreamBudget
+                      );
+                    }
+                  }
+
+                  const claimedMediaGenerated =
+                    !!imageAsset &&
+                    currentBundle.generated_media.some((gm) => gm.asset_id === imageAsset.asset_id);
+
+                  const needsBase64Media =
+                    endpoint.startsWith("http") || endpoint.includes("moondream");
+                  const lazyImgB64 = needsBase64Media ? getLazyImageB64() : null;
+                  const lazyExtraB64 = needsBase64Media ? getLazyExtraImagesB64() : [];
+                  const lazyAudB64 = needsBase64Media ? getLazyAudioB64() : null;
+
+                  const downstreamParts: DownstreamPromptParts = {
+                    systemPrompt: guardedSysPrompt,
+                    initialUserDirective,
+                    sanitizedIntermediateOutput: compactedUpstream,
+                    currentTaskDirective: currentStepDirective,
+                    flatPromptContent: guardedPromptContent,
+                    attachedDocsContent: budgetedDocs,
+                    refinementBackground: budgetedRefinementBg || undefined,
+                    imageB64: lazyImgB64 || undefined,
+                    imageMimeType: imageAsset?.mime_type || "image/jpeg",
+                    extraImages: lazyExtraB64.length > 0 ? lazyExtraB64 : undefined,
+                    audioB64: lazyAudB64 || undefined,
+                    audioMimeType: audioAsset?.mime_type || "audio/wav",
+                    mediaFromUpstreamGeneration: claimedMediaGenerated
+                  };
+
+                  const builtMessages = buildDownstreamMessages(downstreamParts, currentCandidate);
                   assertBatchRunning();
-                  if (candidateProducesImage) {
+
+                  if (roleRequiresImage && !candidateProducesImage) {
+                    throw new Error("该模型未声明图像输出，无法完成生图岗位");
+                  }
+                  if (endpoint.startsWith("http")) {
+                    if (!isSafeExternalUrl(endpoint, env.ENVIRONMENT === "production")) {
+                      console.warn(
+                        `[Dispatcher Security] Blocked SSRF attempt to unsafe endpoint: ${endpoint}`
+                      );
+                      recordNodeFailedModel(nodeId, currentCandidate.model_id);
+                      candidateErrors.push(
+                        `[${currentCandidate.display_name}]: 目标地址不安全或属于受保护的私有网络`
+                      );
+                      continue;
+                    }
+
+                    // 2. Protocol Adapter: OpenAI Compatible vs Google AI Studio (Gemini)
+                    const apiFormat = currentCandidate.api_format || "openai_compat";
+                    let targetUrl = endpoint;
+                    let requestPayload: any;
+
+                    if (apiFormat === "google_ai") {
+                      const isStream = isTailNode && !candidateProducesImage;
+                      targetUrl = normalizeGoogleAiEndpoint(
+                        endpoint,
+                        currentCandidate.model_id,
+                        isStream
+                      );
+                      // Google AI Studio Key is passed securely via 'x-goog-api-key' HTTP header
+
+                      requestPayload = {
+                        system_instruction: {
+                          parts: [{ text: guardedSysPrompt }]
+                        },
+                        contents: builtMessages.geminiContents,
+                        generationConfig: {
+                          temperature: 0.2,
+                          maxOutputTokens: 2048,
+                          ...(candidateProducesImage
+                            ? { responseModalities: ["TEXT", "IMAGE"] }
+                            : {})
+                        }
+                      };
+                    } else if (candidateProducesImage) {
+                      // Format OpenAI-compatible Images API payload (e.g. /v1/images/generations)
+                      requestPayload = {
+                        model: currentCandidate.model_id || "dall-e-3",
+                        prompt: guardedPromptContent,
+                        response_format: "b64_json",
+                        size: "1024x1024"
+                      };
+                    } else {
+                      requestPayload = {
+                        model: currentCandidate.model_id || "Meta-Llama-3.1-8B-Instruct",
+                        messages: builtMessages.openaiMessages,
+                        stream: isTailNode,
+                        max_tokens: 2048,
+                        temperature: 0.2
+                      };
+                    }
+
+                    const payloadStr = JSON.stringify(requestPayload);
+                    const reqHeaders = await buildAuthHeaders(currentCandidate, env, payloadStr, {
+                      userId: options.userId,
+                      sessionId: envelope.session_id,
+                      envelopeId: envelope.envelope_id,
+                      roleId: node.role.role_id
+                    });
+
+                    assertBatchRunning();
+                    if (candidateProducesImage) {
+                      nodeOutput = await executeImageCandidate(
+                        abortController.signal,
+                        (reader) =>
+                          readCloudGeneratedImage(
+                            reader,
+                            targetUrl,
+                            { method: "POST", headers: reqHeaders, body: payloadStr },
+                            env.ENVIRONMENT === "production"
+                          ),
+                        (image, assertCandidateRunning) =>
+                          persistAndEmitGeneratedImage(
+                            image,
+                            "外部商业生图模型已存入账本",
+                            guardedPromptContent,
+                            currentCandidate,
+                            assertCandidateRunning
+                          )
+                      );
+                      if (abortController.signal.aborted) {
+                        const abortErr = new Error("Aborted");
+                        abortErr.name = "AbortError";
+                        throw abortErr;
+                      }
+                      actualExecutingModel = currentCandidate;
+                      isExecutionSuccess = true;
+                      break;
+                    }
+                    const fRes = await callWithTimeout(
+                      async (callSignal) => {
+                        const res = await fetch(targetUrl, {
+                          method: "POST",
+                          headers: reqHeaders,
+                          body: payloadStr,
+                          signal: callSignal,
+                          redirect: "manual"
+                        });
+
+                        // Defense-in-depth: Strictly block HTTP redirects to eliminate SSRF bypass
+                        if (res.status >= 300 && res.status < 400) {
+                          throw new Error(
+                            `[SECURITY_REJECTED] 算力终端禁止 HTTP 重定向 (Status ${res.status})`
+                          );
+                        }
+
+                        // Fail-fast on authentication or tampering violations (do not failover on security errors)
+                        if (res.status === 401 || res.status === 403) {
+                          const errText = await readResponseTextWithLimit(res, 16 * 1024).catch(
+                            () => ""
+                          );
+                          throw new Error(
+                            `[SECURITY_REJECTED] 算力网关鉴权拒绝 (HTTP ${res.status}): ${errText}`
+                          );
+                        }
+
+                        if (!res.ok) {
+                          const errText = await readResponseTextWithLimit(res, 16 * 1024).catch(
+                            () => ""
+                          );
+                          throw new Error(`HTTP ${res.status}: ${errText || res.statusText}`);
+                        }
+
+                        return res;
+                      },
+                      45000,
+                      fetchAbortSignal
+                    );
+
+                    const isMediaOut = currentCandidate.out_modalities?.some(
+                      (m) => m === "image" || m === "audio"
+                    );
+                    let parsed = "";
+                    if (
+                      isTailNode &&
+                      fRes.body &&
+                      !isMediaOut &&
+                      !fRes.headers.get("Content-Type")?.includes("application/json")
+                    ) {
+                      parsed = await parseAIResponse(
+                        fRes.body,
+                        (chunkText) => {
+                          if (chunkText && !abortController.signal.aborted) {
+                            candidateDidStreamChunks = true;
+                            didStreamChunks = true;
+                            hasEmittedTokens = true;
+                            hasBillableWork = true;
+                            inFlightNodeCost = Math.max(
+                              inFlightNodeCost,
+                              calculateExpectedNodeCost(currentCandidate)
+                            );
+                            sendEvent("text_chunk", {
+                              role_id: node.role.role_id,
+                              chunk: chunkText,
+                              cache_hit: false
+                            });
+                          }
+                        },
+                        {
+                          signal: abortController.signal,
+                          idleTimeoutMs: 45000,
+                          maxTotalMs: 150000
+                        }
+                      );
+                    } else {
+                      parsed = await callWithTimeout(
+                        async () => {
+                          const rawJsonText = await readResponseTextWithLimit(
+                            fRes,
+                            2 * 1024 * 1024
+                          );
+                          let jsonRes: any = {};
+                          try {
+                            jsonRes = JSON.parse(rawJsonText);
+                          } catch {}
+                          return await parseAIResponse(jsonRes);
+                        },
+                        45000,
+                        abortController.signal
+                      );
+                    }
+
+                    if (abortController.signal.aborted) {
+                      const abortErr = new Error("Aborted");
+                      abortErr.name = "AbortError";
+                      throw abortErr;
+                    }
+                    if (
+                      parsed &&
+                      (parsed.trim().length > 1 ||
+                        (candidateDidStreamChunks && parsed.trim().length > 0))
+                    ) {
+                      nodeOutput = parsed;
+                      actualExecutingModel = currentCandidate;
+                      isExecutionSuccess = true;
+                      break;
+                    } else {
+                      if (candidateDidStreamChunks) {
+                        throw new Error(
+                          `[${currentCandidate.display_name}]: 流式输出中途截断且未形成完整内容`
+                        );
+                      }
+                      recordNodeFailedModel(nodeId, currentCandidate.model_id);
+                      candidateErrors.push(
+                        `[${currentCandidate.display_name}]: 输出过短或空 (len=${parsed?.length || 0})`
+                      );
+                    }
+                  } else if (candidateProducesImage) {
                     nodeOutput = await executeImageCandidate(
                       abortController.signal,
                       (reader) =>
-                        readCloudGeneratedImage(
-                          reader,
-                          targetUrl,
-                          { method: "POST", headers: reqHeaders, body: payloadStr },
-                          env.ENVIRONMENT === "production"
+                        readEdgeGeneratedImage(reader, () =>
+                          env.AI.run(endpoint as any, { prompt: guardedPromptContent, steps: 4 })
                         ),
                       (image, assertCandidateRunning) =>
                         persistAndEmitGeneratedImage(
                           image,
-                          "外部商业生图模型已存入账本",
+                          "系统生成图像资产已存入会话账本",
                           guardedPromptContent,
                           currentCandidate,
                           assertCandidateRunning
                         )
                     );
+                    if (abortController.signal.aborted) {
+                      const abortErr = new Error("Aborted");
+                      abortErr.name = "AbortError";
+                      throw abortErr;
+                    }
                     actualExecutingModel = currentCandidate;
                     isExecutionSuccess = true;
                     break;
-                  }
-                  const fRes = await callWithTimeout(
-                    async (callSignal) => {
-                      const res = await fetch(targetUrl, {
-                        method: "POST",
-                        headers: reqHeaders,
-                        body: payloadStr,
-                        signal: callSignal,
-                        redirect: "manual"
-                      });
-
-                      // Defense-in-depth: Strictly block HTTP redirects to eliminate SSRF bypass
-                      if (res.status >= 300 && res.status < 400) {
-                        throw new Error(
-                          `[SECURITY_REJECTED] 算力终端禁止 HTTP 重定向 (Status ${res.status})`
-                        );
-                      }
-
-                      // Fail-fast on authentication or tampering violations (do not failover on security errors)
-                      if (res.status === 401 || res.status === 403) {
-                        const errText = await res.text().catch(() => "");
-                        throw new Error(
-                          `[SECURITY_REJECTED] 算力网关鉴权拒绝 (HTTP ${res.status}): ${errText}`
-                        );
-                      }
-
-                      if (!res.ok) {
-                        const errText = await res.text().catch(() => "");
-                        throw new Error(`HTTP ${res.status}: ${errText || res.statusText}`);
-                      }
-
-                      return res;
-                    },
-                    45000,
-                    abortController.signal
-                  );
-
-                  const isMediaOut = currentCandidate.out_modalities?.some(
-                    (m) => m === "image" || m === "audio"
-                  );
-                  let parsed = "";
-                  if (
-                    isTailNode &&
-                    fRes.body &&
-                    !isMediaOut &&
-                    !fRes.headers.get("Content-Type")?.includes("application/json")
+                  } else if (endpoint.includes("moondream") && lazyImgB64) {
+                    // Moondream 3.1 Vision Language Model (MoE 9B/2B active)
+                    const aiRes = await callWithTimeout(
+                      () =>
+                        env.AI.run(endpoint as any, {
+                          task: "query",
+                          question: guardedPromptContent,
+                          reasoning: false,
+                          stream: true,
+                          image: lazyImgB64
+                        }),
+                      35000,
+                      abortController.signal
+                    );
+                    if (abortController.signal.aborted) {
+                      const abortErr = new Error("Aborted");
+                      abortErr.name = "AbortError";
+                      throw abortErr;
+                    }
+                    const parsed = await parseAIResponse(aiRes, undefined, {
+                      signal: abortController.signal,
+                      idleTimeoutMs: 35000,
+                      maxTotalMs: 55000
+                    });
+                    if (abortController.signal.aborted) {
+                      const abortErr = new Error("Aborted");
+                      abortErr.name = "AbortError";
+                      throw abortErr;
+                    }
+                    if (parsed && parsed.length > 5) {
+                      nodeOutput = parsed;
+                      actualExecutingModel = currentCandidate;
+                      isExecutionSuccess = true;
+                      break;
+                    } else {
+                      recordNodeFailedModel(nodeId, currentCandidate.model_id);
+                      candidateErrors.push(
+                        `[${currentCandidate.display_name}]: 解析输出过短或空 (len=${parsed?.length || 0})`
+                      );
+                    }
+                  } else if (endpoint.includes("llava") && imageBytes) {
+                    const imgBytesRef = imageBytes;
+                    if (imgBytesRef.byteLength > MAX_WORKERS_AI_BINARY_BYTES) {
+                      recordNodeFailedModel(nodeId, currentCandidate.model_id);
+                      candidateErrors.push(
+                        `[${currentCandidate.display_name}]: 图像体积超过 Workers AI 二进制安全上限 (8MB)，尝试切换备用模型`
+                      );
+                      continue;
+                    }
+                    // LLaVA 1.5 7B Vision Model (Workers AI expects number[] image bytes)
+                    const aiRes = await callWithTimeout(
+                      () =>
+                        env.AI.run(endpoint as any, {
+                          prompt: guardedPromptContent,
+                          image: Array.isArray(imgBytesRef) ? imgBytesRef : Array.from(imgBytesRef),
+                          max_tokens: 512
+                        }),
+                      40000,
+                      abortController.signal
+                    );
+                    if (abortController.signal.aborted) {
+                      const abortErr = new Error("Aborted");
+                      abortErr.name = "AbortError";
+                      throw abortErr;
+                    }
+                    const parsed = await parseAIResponse(aiRes);
+                    if (parsed && parsed.length > 5) {
+                      nodeOutput = parsed;
+                      actualExecutingModel = currentCandidate;
+                      isExecutionSuccess = true;
+                      break;
+                    } else {
+                      recordNodeFailedModel(nodeId, currentCandidate.model_id);
+                      candidateErrors.push(
+                        `[${currentCandidate.display_name}]: 解析输出过短或空 (len=${parsed?.length || 0})`
+                      );
+                    }
+                  } else if (isImageNode && imageBytes) {
+                    const imgBytesRef = imageBytes;
+                    if (imgBytesRef.byteLength > MAX_WORKERS_AI_BINARY_BYTES) {
+                      recordNodeFailedModel(nodeId, currentCandidate.model_id);
+                      candidateErrors.push(
+                        `[${currentCandidate.display_name}]: 图像体积超过 Workers AI 二进制安全上限 (8MB)，尝试切换备用模型`
+                      );
+                      continue;
+                    }
+                    // Other Workers AI Vision models (e.g. LLaMA Vision expects number[] image bytes)
+                    const aiRes = await callWithTimeout(
+                      () =>
+                        env.AI.run(endpoint as any, {
+                          prompt: guardedPromptContent,
+                          image: Array.isArray(imgBytesRef) ? imgBytesRef : Array.from(imgBytesRef),
+                          max_tokens: 512
+                        }),
+                      40000,
+                      abortController.signal
+                    );
+                    if (abortController.signal.aborted) {
+                      const abortErr = new Error("Aborted");
+                      abortErr.name = "AbortError";
+                      throw abortErr;
+                    }
+                    const parsed = await parseAIResponse(aiRes);
+                    if (parsed && parsed.length > 5) {
+                      nodeOutput = parsed;
+                      actualExecutingModel = currentCandidate;
+                      isExecutionSuccess = true;
+                      break;
+                    } else {
+                      recordNodeFailedModel(nodeId, currentCandidate.model_id);
+                      candidateErrors.push(
+                        `[${currentCandidate.display_name}]: 解析输出过短或空 (len=${parsed?.length || 0})`
+                      );
+                    }
+                  } else if ((endpoint.includes("whisper") || isAudioNode) && audioBytes) {
+                    if (audioBytes.byteLength > MAX_WORKERS_AI_BINARY_BYTES) {
+                      recordNodeFailedModel(nodeId, currentCandidate.model_id);
+                      candidateErrors.push(
+                        `[${currentCandidate.display_name}]: 音频体积超过 Workers AI 二进制安全上限 (8MB)，尝试切换备用模型`
+                      );
+                      continue;
+                    }
+                    // Workers AI Whisper ASR Model (expects number[] audio bytes)
+                    const aiRes: any = await callWithTimeout(
+                      () =>
+                        env.AI.run(endpoint as any, {
+                          audio: Array.isArray(audioBytes) ? audioBytes : Array.from(audioBytes)
+                        }),
+                      45000,
+                      abortController.signal
+                    );
+                    if (abortController.signal.aborted) {
+                      const abortErr = new Error("Aborted");
+                      abortErr.name = "AbortError";
+                      throw abortErr;
+                    }
+                    const parsed =
+                      aiRes && typeof aiRes.text === "string"
+                        ? sanitizeLLMOutput(aiRes.text)
+                        : await parseAIResponse(aiRes);
+                    if (parsed && parsed.length > 2) {
+                      nodeOutput = parsed;
+                      actualExecutingModel = currentCandidate;
+                      isExecutionSuccess = true;
+                      break;
+                    } else {
+                      recordNodeFailedModel(nodeId, currentCandidate.model_id);
+                      candidateErrors.push(
+                        `[${currentCandidate.display_name}]: 语音转写输出过短或为空`
+                      );
+                    }
+                  } else if (
+                    currentCandidate.out_modalities?.includes("audio") &&
+                    endpoint.startsWith("@cf/")
                   ) {
-                    parsed = await parseAIResponse(
-                      fRes.body,
+                    // Explicit failover for unimplemented Workers AI audio synthesis (TTS)
+                    recordNodeFailedModel(nodeId, currentCandidate.model_id);
+                    candidateErrors.push(
+                      `[${currentCandidate.display_name}]: 当前 Workers AI 调度适配器暂不支持音频输出 (audio)，自动切换备用模型`
+                    );
+                    continue;
+                  } else if (
+                    !isImageNode &&
+                    !isAudioNode &&
+                    !currentCandidate.out_modalities?.includes("image") &&
+                    !currentCandidate.out_modalities?.includes("audio") &&
+                    endpoint.startsWith("@cf/")
+                  ) {
+                    // Text Model Execution with token-by-token streaming on tail node (guarded against context window overflow)
+                    const isLargeEdgeModel = /(?:qwen3|gemma-4|qwq|27b|32b|70b)/i.test(endpoint);
+                    const ttfbTimeoutMs = isLargeEdgeModel ? 45000 : 35000;
+                    const workersAiPayload: Record<string, any> = {
+                      messages: builtMessages.openaiMessages,
+                      stream: isTailNode,
+                      max_tokens: 2560,
+                      temperature: 0.2
+                    };
+                    if (endpoint.includes("qwen3") || endpoint.includes("gemma-4")) {
+                      workersAiPayload.chat_template_kwargs = { enable_thinking: false };
+                    }
+                    const aiRes = await callWithTimeout(
+                      () => env.AI.run(endpoint as any, workersAiPayload),
+                      ttfbTimeoutMs,
+                      abortController.signal
+                    );
+                    if (abortController.signal.aborted) {
+                      const abortErr = new Error("Aborted");
+                      abortErr.name = "AbortError";
+                      throw abortErr;
+                    }
+                    const parsed = await parseAIResponse(
+                      aiRes,
                       (chunkText) => {
-                        if (chunkText) {
-                          candidateDidStreamChunks = true;
-                          didStreamChunks = true;
-                          hasEmittedTokens = true;
+                        if (chunkText && !abortController.signal.aborted) {
                           hasBillableWork = true;
                           inFlightNodeCost = Math.max(
                             inFlightNodeCost,
                             calculateExpectedNodeCost(currentCandidate)
                           );
-                          sendEvent("text_chunk", {
-                            role_id: node.role.role_id,
-                            chunk: chunkText,
-                            cache_hit: false
-                          });
+                          if (isTailNode) {
+                            candidateDidStreamChunks = true;
+                            didStreamChunks = true;
+                            hasEmittedTokens = true;
+                            sendEvent("text_chunk", {
+                              role_id: node.role.role_id,
+                              chunk: chunkText,
+                              cache_hit: false
+                            });
+                          }
                         }
                       },
                       {
                         signal: abortController.signal,
-                        idleTimeoutMs: 45000,
-                        maxTotalMs: 150000
+                        idleTimeoutMs: 30000,
+                        maxTotalMs: 120000
                       }
                     );
-                  } else {
-                    parsed = await callWithTimeout(
-                      async () => {
-                        const jsonRes = await fRes.json().catch(() => ({}));
-                        return await parseAIResponse(jsonRes);
-                      },
-                      45000,
-                      abortController.signal
-                    );
-                  }
-
-                  if (
-                    parsed &&
-                    (parsed.trim().length > 1 ||
-                      (candidateDidStreamChunks && parsed.trim().length > 0))
-                  ) {
-                    nodeOutput = parsed;
-                    actualExecutingModel = currentCandidate;
-                    isExecutionSuccess = true;
-                    break;
-                  } else {
-                    if (candidateDidStreamChunks) {
-                      throw new Error(
-                        `[${currentCandidate.display_name}]: 流式输出中途截断且未形成完整内容`
-                      );
+                    if (abortController.signal.aborted) {
+                      const abortErr = new Error("Aborted");
+                      abortErr.name = "AbortError";
+                      throw abortErr;
                     }
-                    candidateErrors.push(
-                      `[${currentCandidate.display_name}]: 输出过短或空 (len=${parsed?.length || 0})`
-                    );
-                  }
-                } else if (candidateProducesImage) {
-                  nodeOutput = await executeImageCandidate(
-                    abortController.signal,
-                    (reader) =>
-                      readEdgeGeneratedImage(reader, () =>
-                        env.AI.run(endpoint as any, { prompt: guardedPromptContent, steps: 4 })
-                      ),
-                    (image, assertCandidateRunning) =>
-                      persistAndEmitGeneratedImage(
-                        image,
-                        "系统生成图像资产已存入会话账本",
-                        guardedPromptContent,
-                        currentCandidate,
-                        assertCandidateRunning
-                      )
-                  );
-                  actualExecutingModel = currentCandidate;
-                  isExecutionSuccess = true;
-                  break;
-                } else if (endpoint.includes("moondream") && imageB64) {
-                  // Moondream 3.1 Vision Language Model (MoE 9B/2B active)
-                  const aiRes = await callWithTimeout(
-                    () =>
-                      env.AI.run(endpoint as any, {
-                        task: "query",
-                        question: guardedPromptContent,
-                        reasoning: false,
-                        stream: true,
-                        image: imageB64
-                      }),
-                    35000,
-                    abortController.signal
-                  );
-                  const parsed = await parseAIResponse(aiRes, undefined, {
-                    signal: abortController.signal,
-                    idleTimeoutMs: 35000,
-                    maxTotalMs: 55000
-                  });
-                  if (parsed && parsed.length > 5) {
-                    nodeOutput = parsed;
-                    actualExecutingModel = currentCandidate;
-                    isExecutionSuccess = true;
-                    break;
-                  } else {
-                    candidateErrors.push(
-                      `[${currentCandidate.display_name}]: 解析输出过短或空 (len=${parsed?.length || 0})`
-                    );
-                  }
-                } else if (endpoint.includes("llava") && imageBytes) {
-                  // LLaVA 1.5 7B Vision Model
-                  const aiRes = await callWithTimeout(
-                    () =>
-                      env.AI.run(endpoint as any, {
-                        prompt: guardedPromptContent,
-                        image: Array.isArray(imageBytes) ? imageBytes : Array.from(imageBytes),
-                        max_tokens: 512
-                      }),
-                    40000,
-                    abortController.signal
-                  );
-                  const parsed = await parseAIResponse(aiRes);
-                  if (parsed && parsed.length > 5) {
-                    nodeOutput = parsed;
-                    actualExecutingModel = currentCandidate;
-                    isExecutionSuccess = true;
-                    break;
-                  } else {
-                    candidateErrors.push(
-                      `[${currentCandidate.display_name}]: 解析输出过短或空 (len=${parsed?.length || 0})`
-                    );
-                  }
-                } else if (isImageNode && imageBytes) {
-                  // Other Workers AI Vision models (e.g. LLaMA Vision)
-                  const aiRes = await callWithTimeout(
-                    () =>
-                      env.AI.run(endpoint as any, {
-                        prompt: guardedPromptContent,
-                        image: Array.isArray(imageBytes) ? imageBytes : Array.from(imageBytes),
-                        max_tokens: 512
-                      }),
-                    40000,
-                    abortController.signal
-                  );
-                  const parsed = await parseAIResponse(aiRes);
-                  if (parsed && parsed.length > 5) {
-                    nodeOutput = parsed;
-                    actualExecutingModel = currentCandidate;
-                    isExecutionSuccess = true;
-                    break;
-                  } else {
-                    candidateErrors.push(
-                      `[${currentCandidate.display_name}]: 解析输出过短或空 (len=${parsed?.length || 0})`
-                    );
-                  }
-                } else if ((endpoint.includes("whisper") || isAudioNode) && audioBytes) {
-                  // Workers AI Whisper ASR Model
-                  const aiRes: any = await callWithTimeout(
-                    () =>
-                      env.AI.run(endpoint as any, {
-                        audio: Array.isArray(audioBytes) ? audioBytes : Array.from(audioBytes)
-                      }),
-                    45000,
-                    abortController.signal
-                  );
-                  const parsed =
-                    aiRes && typeof aiRes.text === "string"
-                      ? sanitizeLLMOutput(aiRes.text)
-                      : await parseAIResponse(aiRes);
-                  if (parsed && parsed.length > 2) {
-                    nodeOutput = parsed;
-                    actualExecutingModel = currentCandidate;
-                    isExecutionSuccess = true;
-                    break;
-                  } else {
-                    candidateErrors.push(
-                      `[${currentCandidate.display_name}]: 语音转写输出过短或为空`
-                    );
-                  }
-                } else if (
-                  !isImageNode &&
-                  !isAudioNode &&
-                  !currentCandidate.out_modalities?.includes("image") &&
-                  !currentCandidate.out_modalities?.includes("audio") &&
-                  endpoint.startsWith("@cf/")
-                ) {
-                  // Text Model Execution with token-by-token streaming on tail node (guarded against context window overflow)
-                  const isLargeEdgeModel = /(?:qwen3|gemma-4|qwq|27b|32b|70b)/i.test(endpoint);
-                  const ttfbTimeoutMs = isLargeEdgeModel ? 45000 : 35000;
-                  const workersAiPayload: Record<string, any> = {
-                    messages: builtMessages.openaiMessages,
-                    stream: isTailNode,
-                    max_tokens: 2560,
-                    temperature: 0.2
-                  };
-                  if (endpoint.includes("qwen3") || endpoint.includes("gemma-4")) {
-                    workersAiPayload.chat_template_kwargs = { enable_thinking: false };
-                  }
-                  const aiRes = await callWithTimeout(
-                    () => env.AI.run(endpoint as any, workersAiPayload),
-                    ttfbTimeoutMs,
-                    abortController.signal
-                  );
-                  const parsed = await parseAIResponse(
-                    aiRes,
-                    (chunkText) => {
-                      if (chunkText) {
-                        hasBillableWork = true;
-                        inFlightNodeCost = Math.max(
-                          inFlightNodeCost,
-                          calculateExpectedNodeCost(currentCandidate)
+                    if (
+                      parsed &&
+                      (parsed.trim().length > 1 ||
+                        (candidateDidStreamChunks && parsed.trim().length > 0))
+                    ) {
+                      nodeOutput = parsed;
+                      actualExecutingModel = currentCandidate;
+                      isExecutionSuccess = true;
+                      break;
+                    } else {
+                      if (candidateDidStreamChunks) {
+                        throw new Error(
+                          `[${currentCandidate.display_name}]: 流式输出中途截断且未形成完整内容`
                         );
-                        if (isTailNode) {
-                          candidateDidStreamChunks = true;
-                          didStreamChunks = true;
-                          hasEmittedTokens = true;
-                          sendEvent("text_chunk", {
-                            role_id: node.role.role_id,
-                            chunk: chunkText,
-                            cache_hit: false
-                          });
-                        }
                       }
-                    },
-                    {
-                      signal: abortController.signal,
-                      idleTimeoutMs: 30000,
-                      maxTotalMs: 120000
-                    }
-                  );
-                  if (
-                    parsed &&
-                    (parsed.trim().length > 1 ||
-                      (candidateDidStreamChunks && parsed.trim().length > 0))
-                  ) {
-                    nodeOutput = parsed;
-                    actualExecutingModel = currentCandidate;
-                    isExecutionSuccess = true;
-                    break;
-                  } else {
-                    if (candidateDidStreamChunks) {
-                      throw new Error(
-                        `[${currentCandidate.display_name}]: 流式输出中途截断且未形成完整内容`
+                      recordNodeFailedModel(nodeId, currentCandidate.model_id);
+                      candidateErrors.push(
+                        `[${currentCandidate.display_name}]: 解析输出过短或空 (len=${parsed?.length || 0})`
                       );
                     }
-                    candidateErrors.push(
-                      `[${currentCandidate.display_name}]: 解析输出过短或空 (len=${parsed?.length || 0})`
-                    );
                   }
+                } catch (execErr: any) {
+                  assertBatchRunning();
+                  if (abortController.signal.aborted || execErr?.name === "AbortError") {
+                    throw execErr;
+                  }
+                  if (leaseLost) throw new Error("会话执行占用已失效");
+                  if (execErr.message?.includes("[SECURITY_REJECTED]")) {
+                    throw execErr;
+                  }
+                  if (candidateDidStreamChunks) {
+                    exhaustedPool = {
+                      role: node.role.name_zh,
+                      models: [currentCandidate.display_name],
+                      streamInterrupted: true
+                    };
+                    throw execErr;
+                  }
+                  recordNodeFailedModel(nodeId, currentCandidate.model_id);
+                  candidateErrors.push(`[${currentCandidate.display_name}]: ${execErr.message}`);
+                  console.warn(
+                    `Node [${node.role.name_zh}] candidate [${currentCandidate.display_name}] failed/timed out:`,
+                    execErr.message
+                  );
+                  // Failover to next candidate in this role's arbitrated pool!
                 }
-              } catch (execErr: any) {
-                assertBatchRunning();
-                if (leaseLost) throw new Error("会话执行占用已失效");
-                if (execErr.message?.includes("[SECURITY_REJECTED]")) {
-                  throw execErr;
-                }
-                if (candidateDidStreamChunks) {
-                  exhaustedPool = {
-                    role: node.role.name_zh,
-                    models: [currentCandidate.display_name],
-                    streamInterrupted: true
-                  };
-                  throw execErr;
-                }
-                candidateErrors.push(`[${currentCandidate.display_name}]: ${execErr.message}`);
-                console.warn(
-                  `Node [${node.role.name_zh}] candidate [${currentCandidate.display_name}] failed/timed out:`,
-                  execErr.message
-                );
-                // Failover to next candidate in this role's arbitrated pool!
               }
-            }
 
-            if (actualExecutingModel.inference_target === "browser") {
-              // Tail node browser execution was handed over to client; advance node loop
-              return { output: "", handedOver: false };
-            }
+              if (actualExecutingModel.inference_target === "browser") {
+                // Tail node browser execution was handed over to client; advance node loop
+                return { output: "", handedOver: false };
+              }
 
-            // 6. Fail-fast: if all top candidate models in role pool failed, terminate without arbitrary fallback
-            if (leaseLost) throw new Error("会话执行占用已失效");
-            assertBatchRunning();
-            if (!isExecutionSuccess || !nodeOutput.trim()) {
-              exhaustedPool = {
-                role: node.role.name_zh,
-                models: candidateModels.map((m) => m.display_name)
-              };
-              throw new Error(
-                `岗位【${node.role.name_zh}】的仲裁候选模型池（${candidateModels.map((m) => m.display_name).join(", ")}）全部执行失败或超时。原因：${candidateErrors.join("；")}`
-              );
+              // 6. Fail-fast: if all top candidate models in role pool failed, terminate without arbitrary fallback
+              if (abortController.signal.aborted) {
+                const abortErr = new Error("Aborted");
+                abortErr.name = "AbortError";
+                throw abortErr;
+              }
+              if (leaseLost) throw new Error("会话执行占用已失效");
+              assertBatchRunning();
+              if (!isExecutionSuccess || !nodeOutput.trim()) {
+                exhaustedPool = {
+                  role: node.role.name_zh,
+                  models: candidateModels.map((m) => m.display_name)
+                };
+                throw new Error(
+                  `岗位【${node.role.name_zh}】的仲裁候选模型池（${candidateModels.map((m) => m.display_name).join(", ")}）全部执行失败或超时。原因：${candidateErrors.join("；")}`
+                );
+              }
+            } finally {
+              activeBatchMediaBytes = Math.max(0, activeBatchMediaBytes - nodeHeldMediaBytes);
             }
 
             // Mark executing node cost in-flight BEFORE emitting text_chunk or writing deterministic cache (#8)
@@ -3277,6 +3711,7 @@ export async function executeDAGStream(
 
         // 2. Topological Loop: execute parallel_group batches with bounded concurrency (limit=2),
         // and sequential nodes cleanly in order.
+        let currentBatchAbortSignal: AbortSignal | undefined = undefined;
         const PARALLEL_BATCH_LIMIT = 2;
         for (let idx = startIdx; idx < dag.nodes.length; idx++) {
           const node = dag.nodes[idx];
@@ -3300,15 +3735,22 @@ export async function executeDAGStream(
                   });
                 }
               }
-              const results = await runWithConcurrencyLimit(
-                batch,
-                PARALLEL_BATCH_LIMIT,
-                (item) => executeSingleDagNode(item.node, item.index, true, ""),
-                () => {
-                  parallelBatchFailed = true;
-                  abortController.abort();
-                }
-              );
+              const batchAbortController = new AbortController();
+              currentBatchAbortSignal = batchAbortController.signal;
+              let results: Array<{ output: string; handedOver?: boolean }>;
+              try {
+                results = await runWithConcurrencyLimit(
+                  batch,
+                  PARALLEL_BATCH_LIMIT,
+                  (item) => executeSingleDagNode(item.node, item.index, true, ""),
+                  () => {
+                    parallelBatchFailed = true;
+                    batchAbortController.abort();
+                  }
+                );
+              } finally {
+                currentBatchAbortSignal = undefined;
+              }
               if (results.some((r) => r.handedOver)) {
                 isStreamSettledOrHandedOver = true;
                 return;

@@ -657,9 +657,14 @@ export default {
     }
     if (event.cron !== "0 3 * * *") return;
     const cutoffMs = Date.now() - 24 * 60 * 60 * 1000;
+    // Separate Worker R2 subrequest and D1 query budgets for Workers Paid maintenance cron
+    const cronBudget = {
+      r2OpsRemaining: 400,
+      d1QueriesRemaining: 400
+    };
 
     // Drain deferred R2 deletions and deleted-account prefix purges globally
-    await sweepPendingR2Cleanups(env).catch((err) => {
+    await sweepPendingR2Cleanups(env, undefined, cronBudget).catch((err) => {
       console.warn("[Cron] Global deferred R2 cleanup warning:", err);
     });
 
@@ -673,15 +678,19 @@ export default {
         let cursor: string | undefined = undefined;
         let pages = 0;
         do {
+          if (cronBudget.r2OpsRemaining <= 0 || cronBudget.d1QueriesRemaining <= 0) break;
+          cronBudget.r2OpsRemaining--;
           const listed = await env.R2.list({ prefix: "tmp/", cursor, limit: 1000 });
           const expiredKeys = (listed.objects || [])
             .filter((obj) => obj.uploaded && obj.uploaded.getTime() < cutoffMs)
             .map((obj) => obj.key);
-          // Each key is bound twice. Keep the query within D1's binding limit.
+          // Each key is bound twice (40 * 2 = 80 <= 100 D1 bind parameter limit).
           const batchSize = 40;
           for (let offset = 0; offset < expiredKeys.length; offset += batchSize) {
+            if (cronBudget.d1QueriesRemaining <= 0 || cronBudget.r2OpsRemaining <= 0) break;
             const keys = expiredKeys.slice(offset, offset + batchSize);
             const placeholders = keys.map(() => "?").join(", ");
+            cronBudget.d1QueriesRemaining--;
             const { results } = await env.DB.prepare(
               `SELECT a.r2_key, a.text_r2_key FROM session_assets a
                WHERE (a.r2_key IN (${placeholders}) OR a.text_r2_key IN (${placeholders}))
@@ -696,11 +705,14 @@ export default {
               .all<{ r2_key: string | null; text_r2_key: string | null }>();
             const protectedKeys = new Set(results.flatMap((row) => [row.r2_key, row.text_r2_key]));
             const orphanedKeys = keys.filter((key) => !protectedKeys.has(key));
-            if (orphanedKeys.length > 0) await env.R2.delete(orphanedKeys);
+            if (orphanedKeys.length > 0 && cronBudget.r2OpsRemaining > 0) {
+              cronBudget.r2OpsRemaining--;
+              await env.R2.delete(orphanedKeys);
+            }
           }
           cursor = listed.truncated ? listed.cursor : undefined;
           pages++;
-        } while (cursor && pages < 20);
+        } while (cursor && pages < 10);
       } catch (r2Err) {
         console.warn("[Cron] R2 tmp/ cleanup warning:", r2Err);
       }

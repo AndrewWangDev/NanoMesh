@@ -56,6 +56,7 @@ export interface InheritedContextSlice {
   branch_id: string;
   topic: string;
   commit_id?: string;
+  revision?: number;
   summary: string;
   relation: "active" | "recalled" | "evidence";
 }

@@ -1,6 +1,25 @@
 // src/orchestration/subsistence.ts
 import { DAGTemplate, ModelMetadata } from "./types";
 
+const CJK_CHAR_RE = /[\u3400-\u9FFF\uF900-\uFAFF\u3040-\u30FF\uAC00-\uD7AF]/g;
+
+/**
+ * Estimates LLM input token count from character strings (strictly character-based,
+ * distinguishing CJK characters from ASCII/Latin text rather than mixing UTF-8 byte lengths).
+ */
+export function estimateInputTokensFromTexts(texts: Array<string | null | undefined>): number {
+  let cjkChars = 0;
+  let otherChars = 0;
+  for (const text of texts) {
+    if (!text || typeof text !== "string" || text.length === 0) continue;
+    const cjkMatches = text.match(CJK_CHAR_RE);
+    const cjkLen = cjkMatches ? cjkMatches.length : 0;
+    cjkChars += cjkLen;
+    otherChars += text.length - cjkLen;
+  }
+  return Math.max(1, Math.ceil(cjkChars * 1.2 + otherChars / 3));
+}
+
 /**
  * Step 1: Hard Filtering for Models
  * Drops models with user rating < 1.0, status inactive, or insufficient context window
@@ -16,7 +35,7 @@ export function hardFilterModels(
     if (disableBrowser && m.inference_target === "browser") return false;
 
     // 1. Rating check: Rm >= 1.0
-    if ((m.user_rating || 5.0) < 1.0) return false;
+    if ((m.user_rating ?? 5.0) < 1.0) return false;
 
     // 2. Physical context window check: token budget must fit within model's context window
     if (m.context_window < safeEstimatedTokens) return false;

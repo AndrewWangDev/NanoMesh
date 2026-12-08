@@ -57,12 +57,12 @@ function computeHashJitter(seed: string): number {
  *
  * Parameters:
  * - μ0: Generalist prior (0.25 for generalist, 0.0 for specialist)
- * - α: 0.50 (Specialist boost)
+ * - α: 1.25 (Specialist boost baseline so high-relevance specialists can overcome generalist prior + jitter)
  * - τ: 0.65 (Gating threshold)
  * - β: 0.25 (User rating weight)
  * - ω_fit: 0.15 (Context window headroom and fit weight)
  * - Tier(m): Architecture tier affinity (Light/Browser: +0.15, Medium/Edge: +0.10, Heavy/Cloud: 0.0)
- * - δ_jitter: Stateless session-hash jitter [0.0, 0.05] for thundering-herd prevention
+ * - δ_jitter: Stateless session-hash jitter [0.0, 0.05) for thundering-herd prevention
  */
 export async function scoreAndRankRoleModels(
   env: Env,
@@ -72,7 +72,7 @@ export async function scoreAndRankRoleModels(
   sessionId?: string,
   estimatedTokens: number = 512
 ): Promise<ScoredModel[]> {
-  const ALPHA = 0.5;
+  const ALPHA = 1.25;
   const TAU = 0.65;
   const BETA = 0.25;
   const OMEGA_FIT = 0.15;
@@ -81,7 +81,7 @@ export async function scoreAndRankRoleModels(
 
   for (const model of roleModels) {
     // 1. Generalist Prior
-    const mu0 = model.is_generalist ? model.prior_score || 0.25 : 0.0;
+    const mu0 = model.is_generalist ? (model.prior_score ?? 0.25) : 0.0;
 
     // 2. Scenario Anchor Similarity (sim)
     // Strictly computed via vector cosine similarity between prompt embedding and model anchor embeddings
@@ -99,7 +99,7 @@ export async function scoreAndRankRoleModels(
     const specialistScore = ALPHA * Math.max(0, maxSim - TAU);
 
     // 4. Rating score: β * (Rm / 5)
-    const ratingScore = BETA * (Math.min(5, Math.max(0, model.user_rating || 4.5)) / 5);
+    const ratingScore = BETA * (Math.min(5, Math.max(0, model.user_rating ?? 4.5)) / 5);
 
     // 5. Serverless Context Fit Score: penalizes models near context exhaustion
     const contextWindow = model.context_window || 4096;

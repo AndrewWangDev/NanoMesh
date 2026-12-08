@@ -62,6 +62,7 @@ export interface AuthoritativeBranchSummary {
   topic: string;
   is_active: boolean;
   head_commit_id: string;
+  head_revision?: number;
   dominant_modalities: string[];
   has_summary: boolean;
   last_summary: string;
@@ -805,6 +806,7 @@ export async function restoreFrozenInputsForBaseCommit(
     branch_id: string;
     topic: string;
     commit_id?: string;
+    revision?: number;
     summary: string;
     relation: "active" | "recalled" | "evidence";
   }> = [];
@@ -816,6 +818,7 @@ export async function restoreFrozenInputsForBaseCommit(
       branch_id: baseCommit.branch_id,
       topic: snapshot.branches[baseCommit.branch_id]?.topic || "前序任务产物",
       commit_id: parentCommit.commit_id,
+      revision: parentCommit.revision,
       summary: parentCommit.output_summary,
       relation: "active"
     });
@@ -823,10 +826,12 @@ export async function restoreFrozenInputsForBaseCommit(
   for (const srcBranch of baseCommit.evidence_source_branches || []) {
     const br = snapshot.branches[srcBranch];
     if (br?.last_summary) {
+      const headCommit = br.head_commit_id ? snapshot.commits[br.head_commit_id] : undefined;
       fallbackSlices.push({
         branch_id: srcBranch,
         topic: br.topic || "历史分支",
         commit_id: br.head_commit_id || undefined,
+        revision: headCommit?.revision ?? br.head_revision,
         summary: br.last_summary,
         relation: "evidence"
       });
@@ -1009,6 +1014,11 @@ export async function loadAuthoritativeSessionState(
     commits[c.commit_id] = node;
     commitOrder.push(c.commit_id);
   }
+  for (const br of branchCatalog) {
+    if (br.head_commit_id && commits[br.head_commit_id]) {
+      br.head_revision = commits[br.head_commit_id].revision;
+    }
+  }
 
   const perceptualCache: Record<string, PerceptualCacheEntry> = {};
   const objectiveByDigest = new Map<string, PerceptualCacheEntry>();
@@ -1093,7 +1103,9 @@ export function buildPublicSessionSnapshot(snapshot: AuthoritativeSessionSnapsho
 }
 
 /**
- * Hydrates persisted Shift-Left text_doc body from R2 when missing inline on a mounted asset descriptor.
+ * Hydrates persisted Shift-Left text_doc body from R2 when missing inline on mounted asset descriptors.
+ * Uses batched D1 `IN` queries (chunked <= 80 params to stay within D1's 100-param limit)
+ * and bounded concurrent R2 fetches (max concurrency 4).
  */
 export async function hydrateDocumentTextBodies(
   env: Env,
@@ -1102,51 +1114,79 @@ export async function hydrateDocumentTextBodies(
   assets: Array<AssetDescriptor | SessionAssetLedgerItem>
 ): Promise<void> {
   if (!assets || assets.length === 0) return;
+
+  const targets: Array<AssetDescriptor | SessionAssetLedgerItem> = [];
   for (const a of assets) {
     if (a.modality !== "text_doc" && (a.modality as string) !== "text") continue;
+    if ((a.modality as string) === "text" && a.asset_id === "virtual-text-asset") continue;
     if (a.in_memory_text && a.in_memory_text.trim().length > 0) continue;
+    const bindMode = "bind_mode" in a ? a.bind_mode : undefined;
+    if (bindMode === "DROP") continue;
+    targets.push(a);
+  }
+  if (targets.length === 0) return;
 
-    const row = await env.DB.prepare(
-      "SELECT in_memory_text, text_r2_key FROM session_assets WHERE user_id = ? AND session_id = ? AND asset_id = ? AND status = 'COMMITTED'"
+  // Batched D1 lookup: 1 query per 80 assets (2 fixed params + 80 asset_id params = 82 <= 100)
+  const uniqueAssetIds = Array.from(new Set(targets.map((a) => a.asset_id).filter(Boolean)));
+  const rowByAssetId = new Map<
+    string,
+    { asset_id: string; in_memory_text: string | null; text_r2_key: string | null }
+  >();
+  const CHUNK_SIZE = 80;
+  for (let offset = 0; offset < uniqueAssetIds.length; offset += CHUNK_SIZE) {
+    const chunk = uniqueAssetIds.slice(offset, offset + CHUNK_SIZE);
+    const placeholders = chunk.map(() => "?").join(", ");
+    const res = await env.DB.prepare(
+      `SELECT asset_id, in_memory_text, text_r2_key FROM session_assets
+       WHERE user_id = ? AND session_id = ? AND status = 'COMMITTED' AND asset_id IN (${placeholders})`
     )
-      .bind(userId, sessionId, a.asset_id)
-      .first<{ in_memory_text: string | null; text_r2_key: string | null }>();
+      .bind(userId, sessionId, ...chunk)
+      .all<{ asset_id: string; in_memory_text: string | null; text_r2_key: string | null }>();
+    for (const row of res.results || []) {
+      rowByAssetId.set(row.asset_id, row);
+    }
+  }
 
+  // Fill inline DB text first, collect remaining R2 keys needing fetch
+  const r2Tasks: Array<{ asset: AssetDescriptor | SessionAssetLedgerItem; r2Key: string }> = [];
+  for (const a of targets) {
+    const row = rowByAssetId.get(a.asset_id);
     if (row?.in_memory_text && row.in_memory_text.trim().length > 0) {
       a.in_memory_text = row.in_memory_text;
       continue;
     }
-
     if (row?.text_r2_key && env.R2) {
-      const auth = await verifySessionAssetR2Access(env, userId, sessionId, {
-        asset_id: a.asset_id,
-        filename: a.filename,
-        modality: a.modality,
-        mime_type: a.mime_type || "text/plain",
-        file_size: a.file_size || 0,
-        source_digest: a.source_digest || a.asset_id,
-        consumed: false,
-        r2_key: row.text_r2_key
-      });
-      if (auth.status === "storage_unavailable") {
-        throw new StorageUnavailableError(auth.reason);
-      }
-      if (auth.status === "denied_unowned") {
+      const expectedPrefix = `tmp/${userId}/`;
+      if (
+        !row.text_r2_key.startsWith(expectedPrefix) ||
+        row.text_r2_key.includes("..") ||
+        row.text_r2_key.includes("\\")
+      ) {
         throw new Error(`安全违规：拒绝读取未授权的文档正文对象 (${a.asset_id})`);
       }
-      const r2Obj = await env.R2.get(row.text_r2_key);
-      if (r2Obj) {
-        a.in_memory_text = await r2Obj.text();
-      }
+      r2Tasks.push({ asset: a, r2Key: row.text_r2_key });
     }
+  }
 
-    const bindMode = "bind_mode" in a ? a.bind_mode : undefined;
-    if (
-      (a.modality === "text_doc" ||
-        ((a.modality as string) === "text" && a.asset_id !== "virtual-text-asset")) &&
-      bindMode !== "DROP" &&
-      !a.in_memory_text
-    ) {
+  // Bounded concurrent R2 hydration (concurrency limit = 4)
+  if (r2Tasks.length > 0 && env.R2) {
+    const CONCURRENCY = 4;
+    let nextIdx = 0;
+    const workers = Array.from({ length: Math.min(CONCURRENCY, r2Tasks.length) }, async () => {
+      while (nextIdx < r2Tasks.length) {
+        const cur = r2Tasks[nextIdx++];
+        const r2Obj = await env.R2.get(cur.r2Key);
+        if (r2Obj) {
+          cur.asset.in_memory_text = await r2Obj.text();
+        }
+      }
+    });
+    await Promise.all(workers);
+  }
+
+  for (const a of targets) {
+    if (!a.in_memory_text) {
+      const row = rowByAssetId.get(a.asset_id);
       if (row && !row.text_r2_key && !row.in_memory_text) {
         console.warn(
           `[SessionState] Skipping legacy text_doc asset without stored body (${a.asset_id}) to avoid permanent 503.`
@@ -1387,21 +1427,112 @@ export async function claimBrowserMedia(
   )
     return null;
   const object = await env.R2.get(row.r2_key);
-  if (!object || object.size !== row.file_size) return null;
-  const bytes = await object.arrayBuffer();
-  const head = new Uint8Array(bytes);
-  const png = [137, 80, 78, 71, 13, 10, 26, 10];
-  if (
-    modality === "image"
-      ? !png.every((v, i) => head[i] === v)
-      : String.fromCharCode(...head.slice(0, 4)) !== "RIFF" ||
-        String.fromCharCode(...head.slice(8, 12)) !== "WAVE"
-  )
+  if (!object || object.size !== row.file_size) {
+    try {
+      await (object as any)?.body?.cancel?.();
+    } catch {}
     return null;
-  const source_digest = Array.from(
-    new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)),
-    (v) => v.toString(16).padStart(2, "0")
-  ).join("");
+  }
+
+  const PNG_MAGIC = [137, 80, 78, 71, 13, 10, 26, 10];
+  const isMagicValid = (head: Uint8Array, len: number): boolean => {
+    if (modality === "image") {
+      return len >= 8 && PNG_MAGIC.every((v, i) => head[i] === v);
+    }
+    return (
+      len >= 12 &&
+      String.fromCharCode(head[0], head[1], head[2], head[3]) === "RIFF" &&
+      String.fromCharCode(head[8], head[9], head[10], head[11]) === "WAVE"
+    );
+  };
+
+  let source_digest: string;
+  if (object.body && typeof object.body.getReader === "function") {
+    // Single-stream 12-byte magic verification + streaming SHA-256 on the exact same R2 object version (zero TOCTOU)
+    const reader = object.body.getReader();
+    const headerBuf = new Uint8Array(12);
+    let headerLen = 0;
+    let magicChecked = false;
+    let totalBytes = 0;
+
+    const DigestStreamCtor = (crypto as any).DigestStream;
+    const digestStream =
+      typeof DigestStreamCtor === "function" ? new DigestStreamCtor("SHA-256") : null;
+    const digestWriter = digestStream ? digestStream.getWriter() : null;
+    const fallbackChunks: Uint8Array[] = [];
+
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || value.byteLength === 0) continue;
+
+        totalBytes += value.byteLength;
+        if (totalBytes > row.file_size) {
+          await reader.cancel().catch(() => {});
+          if (digestWriter) await digestWriter.abort().catch(() => {});
+          return null;
+        }
+
+        if (headerLen < 12) {
+          const take = Math.min(12 - headerLen, value.byteLength);
+          headerBuf.set(value.subarray(0, take), headerLen);
+          headerLen += take;
+          if (headerLen >= 12) {
+            magicChecked = true;
+            if (!isMagicValid(headerBuf, headerLen)) {
+              await reader.cancel().catch(() => {});
+              if (digestWriter) await digestWriter.abort().catch(() => {});
+              return null;
+            }
+          }
+        }
+
+        if (digestWriter) {
+          await digestWriter.write(value);
+        } else {
+          fallbackChunks.push(value);
+        }
+      }
+    } finally {
+      try {
+        reader.releaseLock();
+      } catch {}
+    }
+
+    if (!magicChecked && !isMagicValid(headerBuf, headerLen)) {
+      if (digestWriter) await digestWriter.abort().catch(() => {});
+      return null;
+    }
+    if (totalBytes !== row.file_size) {
+      if (digestWriter) await digestWriter.abort().catch(() => {});
+      return null;
+    }
+
+    let digestBuf: ArrayBuffer;
+    if (digestWriter && digestStream) {
+      await digestWriter.close();
+      digestBuf = await digestStream.digest;
+    } else {
+      const merged = new Uint8Array(totalBytes);
+      let off = 0;
+      for (const ch of fallbackChunks) {
+        merged.set(ch, off);
+        off += ch.byteLength;
+      }
+      digestBuf = await crypto.subtle.digest("SHA-256", merged);
+    }
+    source_digest = Array.from(new Uint8Array(digestBuf), (v) =>
+      v.toString(16).padStart(2, "0")
+    ).join("");
+  } else {
+    const bytes = await object.arrayBuffer();
+    const head = new Uint8Array(bytes);
+    if (!isMagicValid(head, head.byteLength)) return null;
+    source_digest = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)), (v) =>
+      v.toString(16).padStart(2, "0")
+    ).join("");
+  }
   const mime_type = modality === "image" ? "image/png" : "audio/wav";
   if (!replay) {
     const claim = await env.DB.prepare(
@@ -3262,9 +3393,32 @@ export async function commitAuthoritativeSessionTurn(
   }
 }
 
-export async function sweepPendingR2Cleanups(env: Env, userId?: string): Promise<void> {
+export interface R2CleanupBudget {
+  r2OpsRemaining: number;
+  d1QueriesRemaining: number;
+}
+
+export async function sweepPendingR2Cleanups(
+  env: Env,
+  userId?: string,
+  budget?: R2CleanupBudget
+): Promise<void> {
   if (!env?.DB || !env?.R2 || typeof env.R2.delete !== "function") return;
+  const consumeR2 = () => {
+    if (!budget) return true;
+    if (budget.r2OpsRemaining <= 0) return false;
+    budget.r2OpsRemaining--;
+    return true;
+  };
+  const consumeD1 = () => {
+    if (!budget) return true;
+    if (budget.d1QueriesRemaining <= 0) return false;
+    budget.d1QueriesRemaining--;
+    return true;
+  };
+
   try {
+    if (!consumeD1()) return;
     const query = userId
       ? "SELECT delete_id, r2_key FROM pending_r2_deletions WHERE user_id = ? LIMIT 100"
       : "SELECT delete_id, r2_key FROM pending_r2_deletions LIMIT 100";
@@ -3272,19 +3426,28 @@ export async function sweepPendingR2Cleanups(env: Env, userId?: string): Promise
       ? await env.DB.prepare(query).bind(userId).all<{ delete_id: string; r2_key: string }>()
       : await env.DB.prepare(query).all<{ delete_id: string; r2_key: string }>();
 
-    for (const row of rows.results || []) {
-      if (!row.r2_key) continue;
+    const validRows = (rows.results || []).filter((r) => Boolean(r.r2_key && r.delete_id));
+    // Batch R2.delete(keys) + batched D1 DELETE IN (...) strictly within D1's 100-bind-param limit
+    const BATCH_SIZE = 80;
+    for (let offset = 0; offset < validRows.length; offset += BATCH_SIZE) {
+      const chunk = validRows.slice(offset, offset + BATCH_SIZE);
+      if (!consumeR2()) break;
       try {
-        await env.R2.delete(row.r2_key);
-        await env.DB.prepare("DELETE FROM pending_r2_deletions WHERE delete_id = ?")
-          .bind(row.delete_id)
+        await env.R2.delete(chunk.map((r) => r.r2_key));
+        if (!consumeD1()) break;
+        const placeholders = chunk.map(() => "?").join(", ");
+        await env.DB.prepare(
+          `DELETE FROM pending_r2_deletions WHERE delete_id IN (${placeholders})`
+        )
+          .bind(...chunk.map((r) => r.delete_id))
           .run();
       } catch (r2Err) {
-        console.warn(`[R2Purge] Retryable delete failure for ${row.r2_key}:`, r2Err);
+        console.warn(`[R2Purge] Retryable batch delete failure for ${chunk.length} keys:`, r2Err);
       }
     }
 
     if (typeof env.R2.list === "function") {
+      if (!consumeD1()) return;
       const prefixQuery = userId
         ? "SELECT user_id, prefixes_json FROM pending_r2_prefix_purges WHERE user_id = ? LIMIT 10"
         : "SELECT user_id, prefixes_json FROM pending_r2_prefix_purges LIMIT 10";
@@ -3302,8 +3465,16 @@ export async function sweepPendingR2Cleanups(env: Env, userId?: string): Promise
             let cursor: string | undefined = undefined;
             let pages = 0;
             do {
+              if (!consumeR2()) {
+                allComplete = false;
+                break;
+              }
               const listed = await env.R2.list({ prefix, cursor, limit: 1000 });
               if (listed?.objects?.length > 0) {
+                if (!consumeR2()) {
+                  allComplete = false;
+                  break;
+                }
                 await env.R2.delete(listed.objects.map((o) => o.key));
               }
               cursor = listed?.truncated ? listed.cursor : undefined;
@@ -3315,7 +3486,7 @@ export async function sweepPendingR2Cleanups(env: Env, userId?: string): Promise
             console.warn(`[R2Purge] Prefix sweep failed for ${prefix}:`, prefixErr);
           }
         }
-        if (allComplete) {
+        if (allComplete && consumeD1()) {
           await env.DB.prepare("DELETE FROM pending_r2_prefix_purges WHERE user_id = ?")
             .bind(pr.user_id)
             .run();

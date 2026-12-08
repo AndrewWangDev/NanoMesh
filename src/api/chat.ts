@@ -15,6 +15,7 @@ import {
   calculateExpectedNodeCost
 } from "../orchestration/dispatcher";
 import { extractHandoverBundleFromStepOutputs } from "../orchestration/slicing";
+import { estimateInputTokensFromTexts } from "../orchestration/subsistence";
 import {
   AssetOrigin,
   Modality,
@@ -414,8 +415,14 @@ export async function handleChat(
     }
   }
 
-  // Clamp client-supplied estimated_input_tokens so negative, missing, or absurd values cannot bias routing/filtering (L-01)
-  const serverEstimatedTokens = Math.max(1, Math.ceil(envelope.instruction_payload.length / 3));
+  // Clamp client-supplied estimated_input_tokens incorporating BOTH user instruction and uploaded document characters
+  const manifestTexts = (envelope.assets_manifest || [])
+    .filter((a) => typeof a?.in_memory_text === "string" && a.in_memory_text.length > 0)
+    .map((a) => a.in_memory_text as string);
+  const serverEstimatedTokens = estimateInputTokensFromTexts([
+    envelope.instruction_payload,
+    ...manifestTexts
+  ]);
   if (
     !envelope.metadata ||
     typeof envelope.metadata !== "object" ||
@@ -666,12 +673,6 @@ export async function handleChat(
         session.userId,
         envelope.session_id
       );
-      await hydrateDocumentTextBodies(
-        env,
-        session.userId,
-        envelope.session_id,
-        authoritativeState.session_asset_ledger
-      );
     } catch (err: any) {
       if (err instanceof SessionDeletedError) {
         await releaseLockOnAbort({
@@ -873,7 +874,30 @@ export async function handleChat(
       candidateBudgetK: body.candidateBudgetK,
       frozenResolvedPlan: effectiveIsReRun ? restoredReRunPlan : undefined,
       disableBrowserInference:
-        !!body.disableBrowserInference || body.capabilities?.webgpu_handover_v3 === false
+        !!body.disableBrowserInference || body.capabilities?.webgpu_handover_v3 === false,
+      hydrateMountedDocuments: async (mountedAssets) => {
+        const ledgerAssetsToHydrate = mountedAssets.filter((a) => ledgerById.has(a.asset_id));
+        if (ledgerAssetsToHydrate.length === 0) return;
+        try {
+          await hydrateDocumentTextBodies(
+            env,
+            session.userId,
+            envelope.session_id,
+            ledgerAssetsToHydrate
+          );
+          for (const hydrated of ledgerAssetsToHydrate) {
+            const ledgerEntry = ledgerById.get(hydrated.asset_id);
+            if (ledgerEntry && hydrated.in_memory_text) {
+              ledgerEntry.in_memory_text = hydrated.in_memory_text;
+            }
+          }
+        } catch (hydrationErr: any) {
+          if (hydrationErr instanceof StorageUnavailableError) throw hydrationErr;
+          throw new StorageUnavailableError(
+            hydrationErr?.message || "Mounted document hydration unavailable"
+          );
+        }
+      }
     };
 
     // 3. Run Gateway 3-Step Arbitration & Instantiate DAG FIRST
@@ -882,6 +906,24 @@ export async function handleChat(
       dag = await runOrchestrationPipeline(env, envelope, orchestrationOptions);
     } catch (err: any) {
       console.error("Orchestration error:", err);
+      if (err instanceof StorageUnavailableError) {
+        await releaseLockOnAbort({
+          outcome: "FAILED",
+          failureStatus: 503,
+          failureCode: "storage_unavailable",
+          failureMessage: err.message
+        });
+        return new Response(
+          JSON.stringify({
+            error: "storage_unavailable",
+            message: err.message
+          }),
+          {
+            status: 503,
+            headers: { "Content-Type": "application/json" }
+          }
+        );
+      }
       const orchestrationStatus = err instanceof TemplateMediaError ? 422 : 500;
       const safeMsg =
         err instanceof TemplateMediaError
@@ -1655,6 +1697,10 @@ export async function handleChatContinue(
   let expectedContinueCost = 0;
   const billingRunId = planRunId || "legacy:" + claims.jti;
   const resumePhaseLabel = "resume_" + claims.jti;
+  const clientSupportsWebGPU =
+    (body as any).capabilities?.webgpu_handover_v3 ??
+    (body as any).orchestration_options?.capabilities?.webgpu_handover_v3 ??
+    true;
 
   try {
     const contRateLimit = checkRateLimit(`continue:${session.userId}`, 10);
@@ -1720,9 +1766,15 @@ export async function handleChatContinue(
         );
       }
 
+      const targetNodeId = targetNode.node_id || targetNode.role.role_id;
       const failedModelId = body.failed_model_id || targetNode.selected_model.model_id;
+      // Combine current browser failure with server-authoritative failed_model_ids_by_node (never trust client list)
+      const serverFailedForNode = new Set<string>(
+        phase1Bundle.failedModelIdsByNode?.[targetNodeId] || []
+      );
+      serverFailedForNode.add(failedModelId);
       const availableStandbys = (targetNode.standby_models || []).filter(
-        (m) => m.model_id !== failedModelId && m.inference_target !== "browser"
+        (m) => !serverFailedForNode.has(m.model_id) && m.inference_target !== "browser"
       );
 
       if (availableStandbys.length === 0) {
@@ -1881,12 +1933,10 @@ export async function handleChatContinue(
         { status: 409 }
       );
     }
-    const clientSupportsWebGPU =
-      (body as any).capabilities?.webgpu_handover_v3 ??
-      (body as any).orchestration_options?.capabilities?.webgpu_handover_v3 ??
-      true;
-
     for (const n of remainingNodes) {
+      if (n.is_reducer || n.perceptual_cache_hit) {
+        continue;
+      }
       if (n.selected_model && n.selected_model.inference_target !== "browser") {
         expectedContinueCost += calculateExpectedNodeCost(n.selected_model);
       } else if (clientSupportsWebGPU) {
@@ -2026,7 +2076,7 @@ export async function handleChatContinue(
         : undefined,
       ctx,
       clientCapabilities: {
-        webgpu_handover_v3: true,
+        webgpu_handover_v3: Boolean(clientSupportsWebGPU),
         browser_model_revision: supportsBrowserRevision
       }
     });

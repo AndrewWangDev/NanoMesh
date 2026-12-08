@@ -178,7 +178,7 @@ NanoMesh 统一抽象了标准化协议接口，支持自建算力与第三方�
 
 #### 形态 A：接入商业大模型 API（如 Google AI Studio / DeepSeek）
 1. **接口协议格式**：
-   - 接入 Google Gemini 时选择 `Google AI Studio (Gemini REST)`，填入 `https://generativelanguage.googleapis.com/v1beta/models/<model-id>`，并替换为实际可用的模型标识。NanoMesh 会追加生成方法。
+   - 接入 Google Gemini 时选择 `Google AI Studio (Gemini REST)`，填入显式模型地址 `https://generativelanguage.googleapis.com/v1beta/models/<远程模型名>`（仅当节点 `model_id` 与远程 Gemini 模型名完全一致时才可填写基础路径 `.../v1beta/models`）。NanoMesh 会按当前流式/非流式或生图模式自动规范追加 `:generateContent` 或 `:streamGenerateContent?alt=sse`，并仅通过 `x-goog-api-key` 发送密钥。
    - 若使用 DeepSeek / OpenAI 兼容接口：选择 `OpenAI 兼容协议 (/v1/chat/completions)`，终端地址填入如 `https://api.deepseek.com/v1/chat/completions`；
 2. **鉴权方式**：选择 `静态 Bearer 令牌 (API Key)`；
 3. 填入 API Key。管理页面查看节点时会遮罩已配置的密钥。
