@@ -24,6 +24,7 @@ export interface Env {
   R2_SECRET_ACCESS_KEY: string;
   Cloudflare_Account_ID?: string;
   CLOUDFLARE_ACCOUNT_ID?: string;
+  R2_BUCKET_NAME?: string;
 
   // Operational & Gateway Settings
   ADMIN_PASSWORD?: string;

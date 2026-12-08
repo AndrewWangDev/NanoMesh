@@ -70,7 +70,7 @@ npx wrangler r2 bucket create nanomesh-assets
 以 [`wrangler.toml.example`](wrangler.toml.example) 为起点。Bash 使用 `cp wrangler.toml.example wrangler.toml`，PowerShell 使用 `Copy-Item wrangler.toml.example wrangler.toml`。已有部署时，可将相关设置合并到现有配置。
 
 - 填入实际的 Worker 名称、D1 数据库名称和 ID、R2 存储桶名称。保留 `DB`、`R2`、`AI`、`ASSETS` 绑定及 `run_worker_first = true`。
-- 按站点配置 `TURNSTILE_SITE_KEY`、`RESEND_FROM_EMAIL` 和 `FRONTEND_URL`。
+- 按站点配置 `TURNSTILE_SITE_KEY`、`RESEND_FROM_EMAIL`、`FRONTEND_URL` 以及 `R2_BUCKET_NAME`（自定义存储桶名时必须与 `[[r2_buckets]].bucket_name` 保持一致，默认 `nanomesh-assets`，否则 R2 S3 预签名上传/下载会指向错误桶名）。
 - 若仅通过自定义域名提供服务，绑定域名后设置 `workers_dev = false`，并单独检查预览地址。
 
 ### 结算恢复与每日维护定时任务

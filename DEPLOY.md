@@ -70,7 +70,7 @@ npx wrangler r2 bucket create nanomesh-assets
 Use [`wrangler.toml.example`](wrangler.toml.example) as the starting configuration. Copy it to `wrangler.toml` with `cp wrangler.toml.example wrangler.toml` in Bash or `Copy-Item wrangler.toml.example wrangler.toml` in PowerShell. For an existing installation, merge the relevant settings into your configuration.
 
 - Set the Worker name, D1 database name and ID, and R2 bucket name to match your resources. Keep the `DB`, `R2`, `AI` and `ASSETS` bindings and `run_worker_first = true`.
-- Configure `TURNSTILE_SITE_KEY`, `RESEND_FROM_EMAIL` and `FRONTEND_URL` for your site.
+- Configure `TURNSTILE_SITE_KEY`, `RESEND_FROM_EMAIL`, `FRONTEND_URL`, and `R2_BUCKET_NAME` (must match `[[r2_buckets]].bucket_name` when customized, defaulting to `nanomesh-assets`, so S3 presigned upload/download URLs target the right bucket) for your site.
 - For a custom-domain-only deployment, set `workers_dev = false` after binding the domain and review preview URLs separately.
 
 ### Billing recovery and daily maintenance schedules

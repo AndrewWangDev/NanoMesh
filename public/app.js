@@ -20,7 +20,6 @@ function localToast(message, type = 'error') {
 
 let user = null;
 let selectedFiles = [];
-const MAX_TOTAL_SIZE = 20 * 1024 * 1024; // 20MB
 const MAX_FILES = 5;
 
 function formatFileSize(bytes) {
@@ -1957,7 +1956,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     window.gitState = gs;
     syncLegacyGlobalsFromGitState();
 
-    // Reconcile active branch summary, round index, and frozen baseline revision (REV-04)
+    // Reconcile active branch summary, round index, and frozen baseline revision
     const activeHeadId = gs.branches[gs.activeBranchId]?.headCommitId || gs.commitOrder[gs.commitOrder.length - 1] || null;
     const activeHeadCommit = activeHeadId ? gs.commits[activeHeadId] : null;
     const hydratedSummary =
@@ -2253,7 +2252,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     if (window.activeChatAbortController) {
       try { window.activeChatAbortController.abort(); } catch (err) {}
     }
-    // BUG-06: Explicitly terminate local worker thread and reset runner promise
+    // Explicitly terminate local worker thread and reset runner promise
     if (window._localWorker) {
       try { window._localWorker.terminate(); } catch (err) {}
       window._localWorker = null;
@@ -5695,7 +5694,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         throw new Error(errJson.message || '调度失败');
       }
 
-      // Idempotent first-submit replay (REV-02): server already completed this client_op_id
+      // Idempotent first-submit replay: server already completed this client_op_id
       const respContentType = (res.headers.get('content-type') || '').toLowerCase();
       if (respContentType.includes('application/json')) {
         const jsonRes = await res.json().catch(() => ({}));
@@ -5873,7 +5872,7 @@ document.addEventListener('DOMContentLoaded', async () => {
           }
         });
       }
-      // FINDING-NEW-03: Synchronize DAG card model names and activeDagNodes from server resumed state
+      // Synchronize DAG card model names and activeDagNodes from server resumed state
       if (Array.isArray(data.nodes)) {
         data.nodes.forEach(n => {
           const nodeKey = n.node_id || n.role_id;
@@ -6294,7 +6293,7 @@ document.addEventListener('DOMContentLoaded', async () => {
           let generationPayload;
           let retriedInWasm = false;
 
-          // 4. Dedicated Web Worker Execution & Watchdog (BUG-06)
+          // 4. Dedicated Web Worker Execution & Watchdog
           const watchdogMs = data.model_id === 'browser-janus-pro-1b' ? 120000 : 45000;
           let watchdogTimer = null;
           const resetWatchdog = () => {
@@ -8266,14 +8265,33 @@ document.addEventListener('DOMContentLoaded', async () => {
 
       if (generatePwdBtn) {
         generatePwdBtn.addEventListener('click', () => {
-          let randStr = '';
           const letters = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ';
           const numbers = '0123456789';
           const all = letters + numbers;
-          randStr += letters[Math.floor(Math.random() * letters.length)];
-          randStr += numbers[Math.floor(Math.random() * numbers.length)];
-          for(let i=0; i<10; i++) randStr += all[Math.floor(Math.random() * all.length)];
-          randStr = randStr.split('').sort(() => 0.5 - Math.random()).join('');
+          const randomIndex = (max) => {
+            const limit = Math.floor(0x100000000 / max) * max;
+            const buf = new Uint32Array(1);
+            let v;
+            do {
+              crypto.getRandomValues(buf);
+              v = buf[0];
+            } while (v >= limit);
+            return v % max;
+          };
+          const chars = [
+            letters[randomIndex(letters.length)],
+            numbers[randomIndex(numbers.length)]
+          ];
+          for (let i = 0; i < 10; i++) {
+            chars.push(all[randomIndex(all.length)]);
+          }
+          for (let i = chars.length - 1; i > 0; i--) {
+            const j = randomIndex(i + 1);
+            const tmp = chars[i];
+            chars[i] = chars[j];
+            chars[j] = tmp;
+          }
+          const randStr = chars.join('');
           if (newPwdInput) {
             newPwdInput.value = randStr;
             newPwdInput.type = 'text'; // Show it to user!
@@ -8376,11 +8394,6 @@ document.addEventListener('DOMContentLoaded', async () => {
 
 
 
-
-// Legacy user upload stubs (deprecated in favor of admin node management)
-window.loadMyModels = function() {};
-window.deleteModel = function() {};
-window.updateUploadButtonState = function() {};
 
 // --- Recharge & Redeem Modal Logic ---
 (function() {

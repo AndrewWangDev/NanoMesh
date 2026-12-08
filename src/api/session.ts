@@ -144,7 +144,7 @@ export async function computeScopedPerceptKey(params: {
 }
 
 /**
- * Computes an integrity digest for an instantiated DAG plan covering full execution semantics (NM-STATE-13).
+ * Computes an integrity digest for an instantiated DAG plan covering full execution semantics.
  */
 export async function computePlanHash(
   dag: InstantiatedDAG,
@@ -637,7 +637,7 @@ export async function finishRunWithoutCommit(
 
 /**
  * Restores server-authoritative frozen round inputs & mounted historical bindings
- * by baseCommitId before entering runOrchestrationPipeline (NM-STATE-R05).
+ * by baseCommitId before entering runOrchestrationPipeline.
  */
 export async function restoreFrozenInputsForBaseCommit(
   env: Env,
@@ -1681,7 +1681,7 @@ export async function stageOversizedUploadedDocumentText(
 }
 
 /**
- * Computes canonical request digest for first-submit idempotency verification (REV-02).
+ * Computes canonical request digest for first-submit idempotency verification.
  */
 export async function computeClientOpRequestDigest(params: {
   instructionPayload: string;
@@ -1717,7 +1717,7 @@ export async function computeClientOpRequestDigest(params: {
 }
 
 /**
- * Atomically registers client_op_id & persists the frozen DAG plan BEFORE pre-deduction & dispatch (REV-02).
+ * Atomically registers client_op_id & persists the frozen DAG plan BEFORE pre-deduction & dispatch.
  * Throws StorageUnavailableError on D1 error (fail-closed, never silently continues!).
  */
 function stripDagSecretsForPersistence(dag: InstantiatedDAG): InstantiatedDAG {
@@ -2658,7 +2658,7 @@ export async function saveCloudTailResult(
 }
 
 /**
- * Atomic per-attempt CAS commit into D1 session Git DAG (REV-01, PLAN-02, NM-STATE-07).
+ * Atomic per-attempt CAS commit into D1 session Git DAG.
  * Zero side effects across every table if Statement 0 fails (conflict, takeover, or deleted session).
  */
 export async function commitAuthoritativeSessionTurn(
@@ -3501,7 +3501,7 @@ export async function sweepPendingR2Cleanups(
 /**
  * Atomically tombstones a session (keeping 1 minimal row in chat_session_states),
  * enqueues both r2_key and text_r2_key from ALL asset statuses into pending_r2_deletions,
- * clears every business/cache table including dag_execution_cache, and asynchronously deletes R2 objects (REV-06).
+ * clears every business/cache table including dag_execution_cache, and asynchronously deletes R2 objects.
  */
 export async function tombstoneAndPurgeSession(
   env: Env,
@@ -3527,16 +3527,7 @@ export async function tombstoneAndPurgeSession(
     targetSessionId = matched.session_id;
   }
 
-  const tombstoneGate = `EXISTS (
-    SELECT 1 FROM chat_session_states s
-    WHERE s.user_id = ? AND s.session_id = ? AND s.deleted_at IS NULL
-      AND (
-        s.occupancy_phase IS NULL
-        OR (s.lock_expires_at IS NOT NULL AND datetime(s.lock_expires_at) <= datetime('now'))
-      )
-  )`;
-  // Note: subsequent statements check deleted_at IS NOT NULL after Stmt 0 atomically marks tombstones
-  void tombstoneGate;
+  // Subsequent statements check deleted_at IS NOT NULL after Stmt 0 atomically marks tombstones
   const deletedGate = `EXISTS (
     SELECT 1 FROM chat_session_states s
     WHERE s.user_id = ? AND s.session_id = ? AND s.deleted_at IS NOT NULL
@@ -3870,10 +3861,14 @@ export async function handleGetSessionState(
         headers: { "Content-Type": "application/json" }
       });
     }
+    console.error("[SessionState] handleGetSessionState failed:", err);
     return new Response(
       JSON.stringify({
         error: "storage_unavailable",
-        message: err?.message || "Storage unavailable"
+        message:
+          env.ENVIRONMENT === "development"
+            ? err?.message || "Storage unavailable"
+            : "Storage unavailable"
       }),
       {
         status: 503,
@@ -4055,12 +4050,16 @@ export async function handleCommitSessionTurn(
       runId,
       clientCommitToken
     );
+    console.error("[SessionState] handleCommitSessionTurn failed:", err);
     return new Response(
       JSON.stringify({
         error: "storage_error",
         can_retry_commit: true,
         awaiting_commit: awaitingCommit,
-        message: err?.message || "Commit storage failure"
+        message:
+          env.ENVIRONMENT === "development"
+            ? err?.message || "Commit storage failure"
+            : "Commit storage failure"
       }),
       {
         status: 503,
@@ -4200,12 +4199,16 @@ export async function handleCommitRetrySessionTurn(
       headers: { "Content-Type": "application/json" }
     });
   } catch (err: any) {
+    console.error("[SessionState] handleCommitRetrySessionTurn failed:", err);
     return new Response(
       JSON.stringify({
         error: "storage_error",
         can_retry_commit: true,
         awaiting_commit: false,
-        message: err?.message || "Commit retry failed"
+        message:
+          env.ENVIRONMENT === "development"
+            ? err?.message || "Commit retry failed"
+            : "Commit retry failed"
       }),
       {
         status: 503,
@@ -4471,10 +4474,12 @@ export async function handleAbandonSessionRun(
         headers: { "Content-Type": "application/json" }
       });
     }
+    console.error("[SessionState] handleAbandonSessionTurn failed:", err);
     return new Response(
       JSON.stringify({
         error: "storage_unavailable",
-        message: err?.message || "Abandon failed"
+        message:
+          env.ENVIRONMENT === "development" ? err?.message || "Abandon failed" : "Abandon failed"
       }),
       {
         status: 503,

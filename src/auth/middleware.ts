@@ -61,7 +61,7 @@ export async function getSession(request: Request, env: Env): Promise<SessionPay
   const payload = await verifyJWT(token, env.JWT_SECRET);
   if (!payload || !payload.userId) return null;
 
-  // Enforce strict token purpose isolation (NM-AUD-01 / NM-AUD-17):
+  // Enforce strict token purpose isolation:
   // Reject OAuth state tokens, continuation tokens, heavy node tokens, or admin tokens.
   if (payload.typ !== undefined && payload.typ !== "session") {
     return null;

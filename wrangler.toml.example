@@ -54,6 +54,8 @@ ENVIRONMENT = "production"
 TURNSTILE_SITE_KEY = "your-turnstile-site-key-here"
 RESEND_FROM_EMAIL = "noreply@yourdomain.com"
 FRONTEND_URL = "https://nano.yourdomain.com"
+# Must match [[r2_buckets]].bucket_name when using a custom R2 bucket name (required for S3 presigned URLs):
+R2_BUCKET_NAME = "nanomesh-assets"
 # Persistent data salt for long-term hashes (gift cards & account tombstones) - MUST be configured in production:
 # wrangler secret put PERSISTENT_DATA_SALT
 # Heavy Node JWT ephemeral authentication secret should be set via wrangler secret:

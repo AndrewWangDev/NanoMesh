@@ -16,7 +16,7 @@ import {
 } from "./api/auth";
 import { getSession } from "./auth/middleware";
 import { retryPendingBillingSettlements, sweepPendingR2Cleanups } from "./api/session";
-import { isExactJsonContentType } from "./lib/utils";
+import { isExactJsonContentType, safeDecodeURIComponent } from "./lib/utils";
 
 function getCorsHeaders(env: Env) {
   return {
@@ -274,13 +274,21 @@ export default {
           const { handleSaveHistory } = await import("./api/history");
           res = await handleSaveHistory(request, env);
         } else if (cleanPath.startsWith("/api/history/") && request.method === "PATCH") {
-          const sessionId = cleanPath.slice("/api/history/".length);
-          const { handleUpdateHistoryItem } = await import("./api/history");
-          res = await handleUpdateHistoryItem(request, env, sessionId);
+          const decodedSessionId = safeDecodeURIComponent(cleanPath.slice("/api/history/".length));
+          if (decodedSessionId === null || !decodedSessionId.trim()) {
+            res = Response.json({ error: "invalid_session_id" }, { status: 400 });
+          } else {
+            const { handleUpdateHistoryItem } = await import("./api/history");
+            res = await handleUpdateHistoryItem(request, env, decodedSessionId);
+          }
         } else if (cleanPath.startsWith("/api/history/") && request.method === "DELETE") {
-          const sessionId = cleanPath.slice("/api/history/".length);
-          const { handleDeleteHistoryItem } = await import("./api/history");
-          res = await handleDeleteHistoryItem(request, env, sessionId, ctx);
+          const decodedSessionId = safeDecodeURIComponent(cleanPath.slice("/api/history/".length));
+          if (decodedSessionId === null || !decodedSessionId.trim()) {
+            res = Response.json({ error: "invalid_session_id" }, { status: 400 });
+          } else {
+            const { handleDeleteHistoryItem } = await import("./api/history");
+            res = await handleDeleteHistoryItem(request, env, decodedSessionId, ctx);
+          }
         } else if (cleanPath.startsWith("/api/auth/passkey")) {
           const passkey = await import("./api/passkey");
           if (cleanPath === "/api/auth/passkey/register/options" && request.method === "POST") {

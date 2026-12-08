@@ -146,7 +146,7 @@ export async function handleUpdateAvatar(req: Request, env: Env, ctx?: Execution
     }
   }
 
-  // Enforce streaming byte ceiling BEFORE buffering multipart FormData into Worker memory (NM-AUD-02)
+  // Enforce streaming byte ceiling BEFORE buffering multipart FormData into Worker memory
   const parsedMultipart = await parseMultipartWithLimit(req, 5 * 1024 * 1024 + 65536);
   if (!parsedMultipart.ok) {
     return parsedMultipart.status === 413
@@ -175,7 +175,7 @@ export async function handleUpdateAvatar(req: Request, env: Env, ctx?: Execution
     return Response.json({ error: "error.unsupportedFile" }, { status: 400 });
   }
 
-  // Magic bytes verification to prevent disguised HTML/SVG/binary uploads (NM-AUD-12)
+  // Magic bytes verification to prevent disguised HTML/SVG/binary uploads
   const headerBytes = new Uint8Array(await file.slice(0, 16).arrayBuffer());
   const isPng =
     headerBytes.length >= 4 &&
@@ -224,7 +224,7 @@ export async function handleUpdateAvatar(req: Request, env: Env, ctx?: Execution
 
   const avatarUrl = `/storage/${objectKey}`;
 
-  // Atomic CAS cooldown guard to eliminate concurrent 24h TOCTOU orphan uploads (NM-AUD-12)
+  // Atomic CAS cooldown guard to eliminate concurrent 24h TOCTOU orphan uploads
   const casUpdate = await env.DB.prepare(
     "UPDATE users SET avatar_url = ?, avatar_updated_at = datetime('now') WHERE user_id = ? AND (avatar_updated_at IS NULL OR avatar_updated_at <= datetime('now', '-24 hours'))"
   )
@@ -407,7 +407,7 @@ export async function handleDeleteAccount(req: Request, env: Env) {
     }
   }
 
-  // 5. Full multi-tenant session/cache erasure (GDPR & PLAN-07/REV-06)
+  // 5. Full multi-tenant session/cache erasure (GDPR)
   const r2Prefixes = [`tmp/${session.userId}/`, `avatars/${session.userId}_`];
   await env.DB.batch([
     env.DB.prepare(

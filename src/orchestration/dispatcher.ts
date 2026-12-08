@@ -728,7 +728,7 @@ const LLM_META_MARKER_RE =
 
 export function sanitizeLLMOutput(text: string): string {
   if (!text) return "";
-  // Strictly O(N) line-by-line scan avoids quadratic regex backtracking on pathological \n / * inputs (H-03)
+  // Strictly O(N) line-by-line scan avoids quadratic regex backtracking on pathological \n / * inputs
   let pos = text.indexOf("\n");
   while (pos !== -1) {
     let p = pos + 1;
@@ -851,7 +851,7 @@ function stripDataUrlPrefix(raw: string): string {
 
 /**
  * Blast Radius Aware Prompt Assembler:
- * - Browser (Level 0) & Workers AI (Level 1): Zero tags, zero meta-prompts, pure natural text concatenation!
+ * - Browser (Level 0) & Workers AI (Level 1): Flat single-user-message prompt assembly with lightweight section labels and constraint directive.
  * - Heavy VPS / External API (Level 2A): Native Roles structured physical tokenizer boundary isolation!
  */
 export function buildDownstreamMessages(
@@ -2362,7 +2362,7 @@ export async function executeDAGStream(
             cacheConstraintCtx
           );
 
-          // Verify claimed asset ownership BEFORE any cache lookup or R2 read (PLAN-03)
+          // Verify claimed asset ownership BEFORE any cache lookup or R2 read
           for (const claimedAsset of nodeCtx.claimed_assets) {
             await assertAssetAuthorized(claimedAsset);
           }
@@ -2571,7 +2571,7 @@ export async function executeDAGStream(
               // Intermediate Browser Node!
               const supportsHandover = options.clientCapabilities?.webgpu_handover_v3 ?? true;
               if (!supportsHandover) {
-                // AC-08: Legacy client without webgpu_handover_v3 fallback
+                // Legacy client without webgpu_handover_v3 fallback
                 const cloudStandby =
                   options.allowStandbyFailover !== false
                     ? node.standby_models.find((m) => m.inference_target !== "browser")

@@ -598,7 +598,7 @@ export async function handleSendCode(req: Request, env: Env, ctx?: ExecutionCont
   }
 
   if (existingUser || inCooldown) {
-    // Write unguessable notice token to verification_codes so the 60s per-email cooldown applies (NM-AUD-05)
+    // Write unguessable notice token to verification_codes so the 60s per-email cooldown applies
     const noticeToken = `NOTICE_REGISTERED_${crypto.randomUUID()}`;
     await env.DB.prepare(
       "INSERT INTO verification_codes (email, code, expires_at) VALUES (?, ?, datetime('now', '+10 minutes'))"
@@ -980,7 +980,7 @@ async function handleOAuthCallback(
             profile.username || profile.name,
             profile.email
           );
-          // Atomic user initialization batch (NM-AUD-03)
+          // Atomic user initialization batch
           await env.DB.batch([
             env.DB.prepare(
               `

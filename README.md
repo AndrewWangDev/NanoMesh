@@ -116,7 +116,7 @@ npm run format:check
 | Unit test suites | 27 / 27 |
 | Worker integration scenarios | 28 / 28 |
 | Real D1 SQLite migrations | 39 applied successfully |
-| Browser dependency inventory | 15 entries verified |
+| Browser dependency inventory | 20 entries verified |
 | Typecheck, lint, formatting and dependency gate | Passed |
 
 [CI results for `726a13bd` (2026-12-04)](https://github.com/AndrewWangDev/NanoMesh/actions/runs/47332644109)

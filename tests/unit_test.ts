@@ -6715,8 +6715,196 @@ async function runUnitTests() {
     "  ✓ Suite 30 (Wave 4 Frontend Billing Cache, 413 History Sync & UI Closure): PASSED"
   );
 
+  // =========================================================================
+  // Suite 31: Wave 5 Build Hygiene, Dead-Code Cleanup, Error Redaction & Privacy Disclosures
+  // =========================================================================
+  console.log("\n[Suite 31] Wave 5 Build Hygiene, Error Redaction & Privacy Disclosures...");
+
+  // 31.1 .gitattributes protects public/vendor/** from CRLF corruption
+  const gitattributes = fs.readFileSync(path.resolve(process.cwd(), ".gitattributes"), "utf8");
+  assert.ok(
+    gitattributes.includes("/public/vendor/** -text"),
+    ".gitattributes must mark /public/vendor/** as -text to preserve LF SHA-256 hashes"
+  );
+
+  // 31.2 Zero internal audit IDs across src/, public/, and README*.md
+  const auditIdRe =
+    /(?:NM-[A-Z0-9-]+|FINDING-|PLAN-[0-9]|REV-[0-9]|AC-[0-9]|DEFECT-|BUG-[0-9]|ISSUE-[0-9]|AUDIT-|\b[NHML]-0[0-9]\b|\bR0[1-9]\b|\bF0[1-9]\b|\bB0[1-9]\b)/;
+  const scanFilesForAuditIds = (targetPath: string, hits: string[]) => {
+    const stat = fs.statSync(targetPath);
+    if (stat.isDirectory()) {
+      for (const entry of fs.readdirSync(targetPath)) {
+        if (entry === "vendor") continue;
+        scanFilesForAuditIds(path.join(targetPath, entry), hits);
+      }
+      return;
+    }
+    const ext = path.extname(targetPath);
+    if (
+      ![".ts", ".js", ".html", ".css", ".md", ""].includes(ext) &&
+      path.basename(targetPath) !== "_headers"
+    ) {
+      return;
+    }
+    const content = fs.readFileSync(targetPath, "utf8");
+    const lines = content.split(/\r?\n/);
+    for (let i = 0; i < lines.length; i++) {
+      if (auditIdRe.test(lines[i])) {
+        hits.push(`${path.relative(process.cwd(), targetPath)}:${i + 1}: ${lines[i].trim()}`);
+      }
+    }
+  };
+  const residualAuditHits: string[] = [];
+  scanFilesForAuditIds(path.resolve(process.cwd(), "src"), residualAuditHits);
+  scanFilesForAuditIds(path.resolve(process.cwd(), "public"), residualAuditHits);
+  scanFilesForAuditIds(path.resolve(process.cwd(), "README.md"), residualAuditHits);
+  scanFilesForAuditIds(path.resolve(process.cwd(), "README_zh.md"), residualAuditHits);
+  assert.deepEqual(
+    residualAuditHits,
+    [],
+    `No internal audit IDs may remain in src/, public/, or README*.md: ${residualAuditHits.join("; ")}`
+  );
+
+  // 31.3 Dead S3 XML functions removed and typed env.R2_BUCKET_NAME used
+  const r2s3Src = fs.readFileSync(path.resolve(process.cwd(), "src/lib/r2s3.ts"), "utf8");
+  for (const deadFn of [
+    "createMultipartUpload",
+    "completeMultipartUpload",
+    "abortMultipartUpload",
+    "deleteObject"
+  ]) {
+    assert.equal(r2s3Src.includes(deadFn), false, `Dead S3 helper ${deadFn} must be removed`);
+  }
+  assert.equal(
+    r2s3Src.includes("(env as any).R2_BUCKET_NAME"),
+    false,
+    "r2s3.ts must read typed env.R2_BUCKET_NAME without any-cast"
+  );
+
+  // 31.4 Malformed percent-encoding on /api/history/:sessionId returns 400 invalid_session_id (never 500)
+  const historyEnv = {
+    FRONTEND_URL: "https://nano.example.com",
+    JWT_SECRET: "test-secret-0123456789abcdef0123456789abcdef",
+    ENVIRONMENT: "production"
+  } as any;
+  for (const method of ["PATCH", "DELETE"]) {
+    const badReq = new Request("https://nano.example.com/api/history/%E0%A4%A", {
+      method,
+      headers: {
+        Origin: "https://nano.example.com",
+        ...(method === "PATCH" ? { "Content-Type": "application/json" } : {})
+      },
+      body: method === "PATCH" ? JSON.stringify({ title: "x" }) : undefined
+    });
+    const badRes = await worker.fetch(badReq, historyEnv, { waitUntil() {} } as any);
+    assert.equal(badRes.status, 400, `${method} malformed /api/history/:id must return HTTP 400`);
+    const badJson: any = await badRes.json();
+    assert.equal(badJson.error, "invalid_session_id");
+  }
+
+  // 31.5 Production error redaction in session.ts & passkey.ts, and real timing in local-runner.js
+  const sessionSrc = fs.readFileSync(path.resolve(process.cwd(), "src/api/session.ts"), "utf8");
+  assert.equal(
+    sessionSrc.includes("void tombstoneGate"),
+    false,
+    "Dead tombstoneGate variable must be removed from src/api/session.ts"
+  );
+  assert.ok(
+    sessionSrc.includes('env.ENVIRONMENT === "development"') &&
+      !sessionSrc.includes('message: err?.message || "Storage unavailable"'),
+    "src/api/session.ts must gate raw err.message behind development mode"
+  );
+  const passkeySrc = fs.readFileSync(path.resolve(process.cwd(), "src/api/passkey.ts"), "utf8");
+  assert.ok(
+    passkeySrc.includes('env.ENVIRONMENT === "development"') &&
+      !passkeySrc.includes('{ error: err.message || "error.passkeyAttestationFailed" }'),
+    "src/api/passkey.ts must gate raw err.message behind development mode"
+  );
+  const localRunnerSrc = fs.readFileSync(
+    path.resolve(process.cwd(), "public/local-runner.js"),
+    "utf8"
+  );
+  assert.equal(
+    localRunnerSrc.includes("duration_ms: 32"),
+    false,
+    "local-runner.js must not hardcode duration_ms: 32"
+  );
+  assert.equal(
+    localRunnerSrc.includes("setTimeout(r, 80)"),
+    false,
+    "local-runner.js must not include fake 80ms sleep"
+  );
+
+  // 31.6 CSPRNG password generator, dead frontend stub removal, clean i18n & index.html, privacy disclosures
+  assert.ok(
+    w4AppJs.includes("crypto.getRandomValues") && !w4AppJs.includes("0.5 - Math.random()"),
+    "Password generator in public/app.js must use crypto.getRandomValues + unbiased shuffle"
+  );
+  assert.equal(w4AppJs.includes("MAX_TOTAL_SIZE"), false, "Dead MAX_TOTAL_SIZE must be removed");
+  assert.equal(
+    w4AppJs.includes("window.loadMyModels = function()"),
+    false,
+    "Dead legacy upload stubs must be removed"
+  );
+  const indexHtml = fs.readFileSync(path.resolve(process.cwd(), "public/index.html"), "utf8");
+  assert.equal(
+    indexHtml.includes("+1240 ⚡"),
+    false,
+    "public/index.html must not hardcode +1240 ⚡ placeholder"
+  );
+  const i18nSrc = fs.readFileSync(path.resolve(process.cwd(), "public/i18n.js"), "utf8");
+  const i18nLines = i18nSrc.split(/\r?\n/);
+  const seenI18n: Record<"zh" | "en", Set<string>> = {
+    zh: new Set<string>(),
+    en: new Set<string>()
+  };
+  let activeLangSet: Set<string> | null = null;
+  let activeLangLabel = "";
+  for (const line of i18nLines) {
+    if (/^\s*zh:\s*\{/.test(line)) {
+      activeLangSet = seenI18n.zh;
+      activeLangLabel = "zh";
+    } else if (/^\s*en:\s*\{/.test(line)) {
+      activeLangSet = seenI18n.en;
+      activeLangLabel = "en";
+    } else if (activeLangSet) {
+      const m = line.match(/^\s*'([^']+)'\s*:/);
+      if (m) {
+        assert.equal(
+          activeLangSet.has(m[1]),
+          false,
+          `Duplicate i18n key in ${activeLangLabel}: ${m[1]}`
+        );
+        activeLangSet.add(m[1]);
+      }
+    }
+  }
+  assert.ok(seenI18n.zh.has("settings.account.unbind"), "zh must define settings.account.unbind");
+  const privacyHtml = fs.readFileSync(path.resolve(process.cwd(), "public/privacy.html"), "utf8");
+  for (const requiredTerm of [
+    "Google Fonts",
+    "jsDelivr",
+    "Hugging Face",
+    "90",
+    "30",
+    "24",
+    "03:00 UTC"
+  ]) {
+    assert.ok(
+      privacyHtml.includes(requiredTerm) && i18nSrc.includes(requiredTerm),
+      `Privacy disclosures must include "${requiredTerm}" in both privacy.html and i18n.js`
+    );
+  }
+  assert.equal(
+    privacyHtml.includes("hf-mirror.com"),
+    false,
+    "Privacy policy must not falsely claim active hf-mirror.com requests"
+  );
+
+  console.log("  ✓ Suite 31 (Wave 5 Build Hygiene, Error Redaction & Privacy Disclosures): PASSED");
+
   console.log("\n==================================================");
-  console.log("   🎉 ALL 30 UNIT TEST SUITES PASSED (100%)!      ");
+  console.log("   🎉 ALL 31 UNIT TEST SUITES PASSED (100%)!      ");
   console.log("==================================================");
 }
 

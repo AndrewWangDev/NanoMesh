@@ -218,7 +218,7 @@ export interface InstantiatedDAGNode {
   prompt_digest?: string;
   role: DAGRole;
   selected_model: ModelMetadata;
-  standby_models: ModelMetadata[]; // Top 2 & Top 3 for user switching & failover
+  standby_models: ModelMetadata[]; // Ranked standby candidates (up to 6) for user switching & failover
   score_details: ScoredModel;
   downgraded: boolean;
   compensation_prompt?: string;

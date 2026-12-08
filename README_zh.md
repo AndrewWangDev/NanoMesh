@@ -116,7 +116,7 @@ npm run format:check
 | 单元测试套件 | 27 / 27 |
 | Worker 集成场景 | 28 / 28 |
 | SQLite 真实 D1 迁移 | 39 份成功应用 |
-| 浏览器依赖清单 | 15 项验证通过 |
+| 浏览器依赖清单 | 20 项验证通过 |
 | 类型、Lint、格式与依赖安全门禁 | 通过 |
 
 [2026-12-04 · `726a13bd` 的 CI 记录](https://github.com/AndrewWangDev/NanoMesh/actions/runs/47332644109)

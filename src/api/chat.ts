@@ -449,7 +449,7 @@ export async function handleChat(
   }
   envelope.session_id = rawSessionId;
 
-  // Always mint authoritative server run_id (NM-STATE-01) and track client_op_id idempotency (REV-02)
+  // Always mint authoritative server run_id and track client_op_id idempotency
   const runId = crypto.randomUUID();
   const isReRun = !!(body as any).isReRun;
   const requestedBaseCommitId =
@@ -476,7 +476,7 @@ export async function handleChat(
     resolvedClarificationTargetBranchId: body.resolvedClarificationTargetBranchId
   });
 
-  // Fail-closed session state + client_op_id pre-check BEFORE session lock acquisition, credit reservation, or upload claim (REV-02, PLAN-04, R04)
+  // Fail-closed session state + client_op_id pre-check BEFORE session lock acquisition, credit reservation, or upload claim
   try {
     await ensureActiveSessionState(env, session.userId, envelope.session_id);
     const existingOp = await env.DB.prepare(
@@ -568,7 +568,7 @@ export async function handleChat(
     );
   }
 
-  // Acquire authoritative per-session execution occupancy lock BEFORE arbitration, orchestration, or asset claim (NM-STATE-R01 ~ R04)
+  // Acquire authoritative per-session execution occupancy lock BEFORE arbitration, orchestration, or asset claim
   let hasSessionLock = false;
   const releaseLockOnAbort = async (abortInfo: {
     outcome: "FAILED" | "ABORTED";
@@ -780,7 +780,7 @@ export async function handleChat(
       expectedBaseRevision = Number(baseCommit.revision ?? 1);
       expectedParentCommitId = null;
 
-      // Server-authoritative frozen input & recalled asset restoration BEFORE orchestration (NM-STATE-R05)
+      // Server-authoritative frozen input & recalled asset restoration BEFORE orchestration
       const restored = await restoreFrozenInputsForBaseCommit(env, {
         userId: session.userId,
         sessionId: envelope.session_id,

@@ -569,7 +569,7 @@ function updateBrowserRevisionField(clear = false) {
 
 document.getElementById('node-target-select')?.addEventListener('change', () => updateBrowserRevisionField(true));
 
-// Node Endpoint Plaintext HTTP Warning (NM-INFO-03)
+// Node Endpoint Plaintext HTTP Warning
 document.getElementById('node-endpoint-input')?.addEventListener('input', (e) => {
   updateBrowserRevisionField(true);
   const warn = document.getElementById('endpoint-http-warning');

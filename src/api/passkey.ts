@@ -183,8 +183,14 @@ export async function handlePasskeyRegisterVerify(request: Request, env: Env): P
   try {
     parsedAttestation = await parseAttestationObject(base64UrlToBuffer(response.attestationObject));
   } catch (err: any) {
+    console.error("[Passkey] Attestation parsing failed:", err);
     return Response.json(
-      { error: err.message || "error.passkeyAttestationFailed" },
+      {
+        error:
+          env.ENVIRONMENT === "development"
+            ? err?.message || "error.passkeyAttestationFailed"
+            : "error.passkeyAttestationFailed"
+      },
       { status: 400 }
     );
   }

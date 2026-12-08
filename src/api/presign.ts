@@ -270,7 +270,7 @@ export async function handleChatPresign(
     );
   }
 
-  // 1b. Per-user daily upload quota check to prevent unmetered tmp/ R2 exhaustion (NM-AUD-02)
+  // 1b. Per-user daily upload quota check to prevent unmetered tmp/ R2 exhaustion
   const quota = await checkDailyUploadQuota(env, session.userId, ctx);
   if (!quota.allowed) {
     return new Response(

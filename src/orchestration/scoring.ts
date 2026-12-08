@@ -31,13 +31,13 @@ export async function generatePromptEmbedding(env: Env, text: string): Promise<n
       }
     }
   } catch (err) {
-    console.warn("bge-m3 embedding failed, falling back to keyword heuristics:", err);
+    console.warn("bge-m3 embedding failed, skipping semantic similarity scoring:", err);
   }
   return null;
 }
 
 /**
- * Computes deterministic hash jitter in range [0, 0.05] (up to 5% bonus)
+ * Computes deterministic hash jitter in range [0, 0.05) (up to 4.9% bonus)
  * Provides stateless tie-breaking and spreads concurrent traffic evenly across identical candidates
  * without centralized locks or DB write contention.
  */

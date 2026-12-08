@@ -34,7 +34,7 @@ function generateCrockfordCode(): { raw: string; formatted: string } {
 
 async function timingSafeEqual(a: Uint8Array, b: Uint8Array): Promise<boolean> {
   // Normalize arbitrary-length secrets via SHA-256 digests so comparison is fixed 32 bytes
-  // with zero password-length timing side channel (NM-AUD-06).
+  // with zero password-length timing side channel.
   const [hashA, hashB] = await Promise.all([
     crypto.subtle.digest("SHA-256", a as BufferSource),
     crypto.subtle.digest("SHA-256", b as BufferSource)
@@ -1796,7 +1796,7 @@ export async function handleAdminDownload(request: Request, env: Env): Promise<R
     service: "s3",
     region: "auto"
   });
-  const bucket = (env as any).R2_BUCKET_NAME || "nanomesh-assets";
+  const bucket = env.R2_BUCKET_NAME || "nanomesh-assets";
   const accountId = getCloudflareAccountId(env);
   const encodedKey = key
     .split("/")

@@ -265,17 +265,14 @@ self.onmessage = async (e) => {
       const { gen, TextStreamer, usedDevice } = await getGenerator(targetEndpoint, revision, onProgress, forceDevice);
       onModelReady();
 
-      // Download complete, flash compiling pipeline
+      // Report actual model load/init duration before starting token generation
       self.postMessage({
         type: 'COMPILING_PIPELINE',
         role_id,
         model_id,
         device: usedDevice,
-        duration_ms: 32
+        duration_ms: Math.round(performance.now() - startTime)
       });
-
-      // Brief pause to allow WebGPU compile flash to be visible to user
-      await new Promise(r => setTimeout(r, 80));
 
       // Sanitize verbose system prompt for lightweight in-browser model while preserving explicit language constraints
       let cleanSystemPrompt = (system_prompt || '').trim();

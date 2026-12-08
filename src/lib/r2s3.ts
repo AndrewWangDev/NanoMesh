@@ -27,7 +27,7 @@ function getClient(env: Env) {
  * Resolves the Cloudflare Account ID from environment bindings.
  */
 export function getCloudflareAccountId(env: Env): string {
-  const accountId = env.Cloudflare_Account_ID || (env as any).CLOUDFLARE_ACCOUNT_ID || "";
+  const accountId = env.Cloudflare_Account_ID || env.CLOUDFLARE_ACCOUNT_ID || "";
   if (env.ENVIRONMENT === "production" && !accountId) {
     throw new Error("[FATAL_R2_CONFIG] Cloudflare_Account_ID is required in production.");
   }
@@ -38,101 +38,8 @@ export function getCloudflareAccountId(env: Env): string {
  * Derives the S3-compatible REST endpoint for the configured R2 bucket.
  */
 function getEndpoint(env: Env) {
-  const bucket = (env as any).R2_BUCKET_NAME || "nanomesh-assets";
+  const bucket = env.R2_BUCKET_NAME || "nanomesh-assets";
   return `https://${getCloudflareAccountId(env)}.r2.cloudflarestorage.com/${bucket}`;
-}
-
-/**
- * Initiates an S3 multipart upload session on Cloudflare R2.
- */
-export async function createMultipartUpload(
-  env: Env,
-  objectKey: string,
-  contentType: string = "application/octet-stream"
-): Promise<string> {
-  const aws = getClient(env);
-  const url = `${getEndpoint(env)}/${objectKey}?uploads`;
-  const response = await aws.fetch(url, {
-    method: "POST",
-    headers: {
-      "Content-Type": contentType
-    }
-  });
-
-  if (!response.ok) {
-    throw new Error(`Failed to create multipart upload: ${await response.text()}`);
-  }
-
-  const text = await response.text();
-  const match = text.match(/<UploadId>(.*?)<\/UploadId>/);
-  if (!match) throw new Error("UploadId not found in S3 response");
-  return match[1];
-}
-
-/**
- * Completes a multipart upload by assembling uploaded parts with their ETags.
- */
-export async function completeMultipartUpload(
-  env: Env,
-  objectKey: string,
-  uploadId: string,
-  parts: { PartNumber: number; ETag: string }[]
-): Promise<void> {
-  const aws = getClient(env);
-  const url = `${getEndpoint(env)}/${objectKey}?uploadId=${uploadId}`;
-
-  parts.sort((a, b) => a.PartNumber - b.PartNumber);
-
-  const body = `
-    <CompleteMultipartUpload>
-      ${parts.map((p) => `<Part><PartNumber>${p.PartNumber}</PartNumber><ETag>${p.ETag}</ETag></Part>`).join("")}
-    </CompleteMultipartUpload>
-  `;
-
-  const response = await aws.fetch(url, {
-    method: "POST",
-    body
-  });
-
-  if (!response.ok) {
-    throw new Error(`Failed to complete multipart upload: ${await response.text()}`);
-  }
-}
-
-/**
- * Aborts an active S3 multipart upload session and purges incomplete parts.
- */
-export async function abortMultipartUpload(
-  env: Env,
-  objectKey: string,
-  uploadId: string
-): Promise<void> {
-  const aws = getClient(env);
-  const url = `${getEndpoint(env)}/${objectKey}?uploadId=${uploadId}`;
-
-  const response = await aws.fetch(url, {
-    method: "DELETE"
-  });
-
-  if (!response.ok) {
-    throw new Error(`Failed to abort multipart upload: ${await response.text()}`);
-  }
-}
-
-/**
- * Deletes a single object from Cloudflare R2 via S3-compatible REST API.
- */
-export async function deleteObject(env: Env, objectKey: string): Promise<void> {
-  const aws = getClient(env);
-  const url = `${getEndpoint(env)}/${objectKey}`;
-
-  const response = await aws.fetch(url, {
-    method: "DELETE"
-  });
-
-  if (!response.ok) {
-    throw new Error(`Failed to delete object: ${await response.text()}`);
-  }
 }
 
 /**

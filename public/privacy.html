@@ -41,7 +41,7 @@
   <main class="legal-main">
     <header class="legal-hero">
       <h1 class="legal-title" data-i18n="privacy.title">NanoMesh 隐私政策</h1>
-      <div class="legal-meta" data-i18n="privacy.updated">文案修订日期：2026-12-05</div>
+      <div class="legal-meta" data-i18n="privacy.updated">文案修订日期：2026-12-09</div>
     </header>
 
     <!-- Section 1 -->
@@ -75,9 +75,13 @@
       <p class="legal-p" data-i18n="privacy.sec2.inference.desc">
         浏览器模型在设备上运行，并与 Worker 交换任务输入和结果。云端编排及推理可将当前任务所需的提示词、附件或历史内容发送给 Cloudflare Workers AI，或发送给该岗位选用的远程推理服务，例如配置后的 Gemini 或兼容 API。
       </p>
-      <h3 class="legal-section-h3" data-i18n="privacy.sec2.storage.title">服务端存储与浏览器副本</h3>
+      <h3 class="legal-section-h3" data-i18n="privacy.sec2.browserResources.title">浏览器直连的第三方资源</h3>
+      <p class="legal-p" data-i18n="privacy.sec2.browserResources.desc">
+        加载页面或运行端侧模型时，你的浏览器会直接向以下第三方服务发起请求（对方可能接收你的 IP 地址与请求头等常规网络元数据）：Google Fonts（字体样式与字体文件）、jsDelivr（前端渲染与安全过滤脚本库），以及 Hugging Face（按需直接向你的设备下载浏览器端模型权重）。
+      </p>
+      <h3 class="legal-section-h3" data-i18n="privacy.sec2.storage.title">服务端存储、保留期限与浏览器副本</h3>
       <p class="legal-p" data-i18n="privacy.sec2.storage.desc">
-        服务使用 Cloudflare D1 保存账号、历史和运行记录，并使用 R2 保存附件、头像和生成的媒体。浏览器也会保存本地历史和待同步记录。你可以通过浏览器设置清除本站数据，这也会清除仍未同步的本地记录。
+        服务使用 Cloudflare D1 保存账号、历史和运行记录，并使用 R2 保存附件、头像和生成的媒体。常规保留与清理周期如下：未绑定已提交资产且无活跃锁的临时上传文件（tmp/）超过 24 小时后由每日定时任务清理；不活跃会话状态按 30 天保留窗口管理；延迟 R2 对象与注销前缀清理队列在每日 03:00 UTC 定时巡检重试；账号注销后的防滥用哈希墓碑保留 90 天。浏览器也会保存本地历史和待同步记录。你可以通过浏览器设置清除本站数据，这也会清除仍未同步的本地记录。
       </p>
     </section>
 
@@ -100,9 +104,9 @@
       <p class="legal-p" data-i18n="privacy.sec3.item3.desc">
         可在「设置 → 账号信息」申请注销。如有尚待结算的积分预占，需等待结算。注销会停用账号、清空剩余积分、移除服务端会话历史，并启动附件和头像清理。注销后，部分云端文件可能仍待清理。可通过下方邮箱查询处理状态。
       </p>
-      <h3 class="legal-section-h3" data-i18n="privacy.sec3.retained.title">注销后的记录</h3>
+      <h3 class="legal-section-h3" data-i18n="privacy.sec3.retained.title">注销后的记录与保留期</h3>
       <p class="legal-p" data-i18n="privacy.sec3.retained.desc">
-        服务保留部分记账记录，以及用于限制原邮箱或第三方账号短期重新注册的哈希记录。浏览器中的本地副本由你通过本站数据设置清除。关于某类数据的处理状态或保留情况，可使用下方邮箱联系。
+        服务保留必要的账务幂等与流水记录，以及保留 90 天用于限制原邮箱或第三方账号短期重新注册的哈希墓碑记录；未能即时删除的云端 R2 对象将进入延迟清理队列并在每日 03:00 UTC 自动重试清空。浏览器中的本地副本由你通过本站数据设置清除。关于某类数据的处理状态或保留情况，可使用下方邮箱联系。
       </p>
     </section>
 
