@@ -3981,7 +3981,7 @@ async function runUnitTests() {
           ok: true,
           json: async () => ({ success: true, sessionId: body.sessionId, runId: body.round.runId })
         }
-      : { ok: false, status: 413 };
+      : { ok: false, status: 503 };
   };
   const historyWrite = { ...syncedRecord, round: { runId: "run413", assistantOutput: "Original" } };
   assert.equal(await vmApi.syncSaveHistoryToCloud(historyWrite), false);
@@ -6521,8 +6521,202 @@ async function runUnitTests() {
 
   console.log("  ✓ Suite 29 (Wave 3 AI Protocol, Routing, Safety, Streaming & Timeout): PASSED");
 
+  // ----------------------------------------------------
+  // SUITE 30: Wave 4 Frontend Billing Cache, 413 History Sync & UI Closure Regressions
+  // ----------------------------------------------------
+  console.log("\n[Suite 30] Frontend Billing Cache, 413 History Sync & UI Closure Regressions");
+
+  const w4AppJs = fs.readFileSync(path.join(process.cwd(), "public", "app.js"), "utf8");
+
+  // 30.1 Billing ledger cache & redeem hardening (NM-011)
+  assert.equal(
+    w4AppJs.includes("window.ledgerCache = null"),
+    false,
+    "public/app.js must NEVER set window.ledgerCache = null"
+  );
+  assert.equal(
+    /\bwindow\.showToast\b/.test(w4AppJs),
+    false,
+    "public/app.js must not call undefined window.showToast"
+  );
+  assert.equal(
+    /typeof showToast === 'function'/.test(w4AppJs),
+    false,
+    "public/app.js must not guard undefined showToast instead of localToast"
+  );
+  assert.ok(
+    w4AppJs.includes("ledgerRequestEpoch") && w4AppJs.includes("window.resetLedgerCache"),
+    "public/app.js must isolate async ledger cache writes with request epoch & reset helper"
+  );
+
+  // Execute real loadBillingLedger + resetLedgerCache in Node VM to prove stale async response after logout/switch is discarded
+  const ledgerStart = w4AppJs.indexOf("window.ledgerCache = {};");
+  const ledgerEnd = w4AppJs.indexOf("window.showInviteBubble = function");
+  assert.ok(ledgerStart > 0 && ledgerEnd > ledgerStart);
+  const ledgerSnippet = w4AppJs.slice(ledgerStart, ledgerEnd);
+  let resolveSlowLedger!: (val: any) => void;
+  const tbodyMock = {
+    innerHTML: "",
+    children: [] as any[],
+    appendChild(el: any) {
+      this.children.push(el);
+    }
+  };
+  const ledgerVm: any = {
+    window: { currentUser: { user_id: "user_A" }, fetchUserData: () => {} },
+    user: { user_id: "user_A" },
+    document: {
+      getElementById: (id: string) => (id === "billing-tbody" ? tbodyMock : null),
+      querySelector: () => null,
+      createElement: () => ({ className: "", innerHTML: "" })
+    },
+    t: (k: string) => k,
+    escapeHtml: (s: string) => s,
+    fetch: () =>
+      new Promise((resolve) => {
+        resolveSlowLedger = resolve;
+      })
+  };
+  vm.runInNewContext(ledgerSnippet, ledgerVm);
+  const slowLedgerPromise = ledgerVm.window.loadBillingLedger("all", 1);
+  // Switch account & reset ledger cache while user_A ledger request is still in-flight
+  ledgerVm.user = { user_id: "user_B" };
+  ledgerVm.window.currentUser = { user_id: "user_B" };
+  ledgerVm.window.resetLedgerCache();
+  resolveSlowLedger({
+    ok: true,
+    json: async () => ({
+      gasEarnedTotal: 99,
+      items: [
+        {
+          amount: 50,
+          category: "topup",
+          title: "User A Secret",
+          detail: "A",
+          created_at: "2026-01-01 00:00:00"
+        }
+      ]
+    })
+  });
+  const slowLedgerApplied = await slowLedgerPromise;
+  assert.equal(
+    slowLedgerApplied,
+    false,
+    "Stale ledger response after account switch must be discarded"
+  );
+  assert.equal(
+    ledgerVm.window.ledgerCache["all_1"],
+    undefined,
+    "Stale response from user_A must NOT pollute user_B's window.ledgerCache"
+  );
+
+  // 30.2 HTTP 413 history sync permanent non-retryable state + full local preservation (NM-017)
+  assert.ok(
+    w4AppJs.includes("permanent_413") &&
+      w4AppJs.includes("history-unsynced-413-banner") &&
+      w4AppJs.includes("Export Full Copy (JSON)") &&
+      w4AppJs.includes("Export Markdown"),
+    "public/app.js must mark 413 as permanent_413, preserve full local copy, and provide export + user-confirmed clear"
+  );
+  // Test syncSaveHistoryToCloud directly via VM snippet: 413 marks permanent_413, preserves full text, second call sends 0 POSTs
+  const histStart = w4AppJs.indexOf("const historySavesInFlight = new Map();");
+  const histEnd = w4AppJs.indexOf("async function fetchHistoryPage(");
+  assert.ok(histStart > 0 && histEnd > histStart);
+  const histSnippet = w4AppJs.slice(histStart, histEnd);
+  const lsStore = new Map<string, string>();
+  let histPostCount = 0;
+  const histToasts: string[] = [];
+  const histVm: any = {
+    window: { historyAccountId: "acct_413" },
+    localStorage: {
+      getItem: (k: string) => (lsStore.has(k) ? lsStore.get(k)! : null),
+      setItem: (k: string, v: string) => lsStore.set(k, v),
+      removeItem: (k: string) => lsStore.delete(k)
+    },
+    historyRunPrefix: (acct: string, sid: string) => `pending_${acct}_${sid}_`,
+    historyHeaders: () => ({}),
+    getLocale: () => "en",
+    localToast: (msg: string) => histToasts.push(msg),
+    fetch: async () => {
+      histPostCount++;
+      return { ok: false, status: 413, json: async () => ({ error: "payload_too_large" }) };
+    },
+    console
+  };
+  vm.runInNewContext(histSnippet, histVm);
+  const fullBigOutput = "FULL_UNTRUNCATED_RESULT_" + "Z".repeat(60000);
+  const bigRecord = {
+    sessionId: "sess_413",
+    id: "sess_413",
+    title: "Big Turn",
+    cost: 1,
+    duration: 500,
+    nodesCount: 1,
+    cached: false,
+    round: { runId: "run_413_1", roundIndex: 1, userPrompt: "hi", assistantOutput: fullBigOutput }
+  };
+  const first413Res = await histVm.syncSaveHistoryToCloud(bigRecord, "acct_413");
+  assert.equal(first413Res, false, "413 must NOT report synced=true");
+  assert.equal(histPostCount, 1);
+  const storedRaw = lsStore.get("pending_acct_413_sess_413_run_413_1");
+  assert.ok(storedRaw, "413 outbox record must NOT be silently deleted");
+  const storedParsed = JSON.parse(storedRaw!);
+  assert.equal(storedParsed.syncState, "permanent_413");
+  assert.equal(
+    storedParsed.round.assistantOutput,
+    fullBigOutput,
+    "413 must preserve complete local assistantOutput without any auto-truncation"
+  );
+  // Second attempt must make ZERO HTTP POSTs and ZERO duplicate toasts
+  const toastsBeforeRetry = histToasts.length;
+  await histVm.syncSaveHistoryToCloud(bigRecord, "acct_413");
+  assert.equal(histPostCount, 1, "permanent_413 must never auto-retry POST /api/history");
+  assert.equal(histToasts.length, toastsBeforeRetry, "permanent_413 must not emit repeat toasts");
+
+  // 30.3 Copy selector, browser failure lock release, MIME alignment, notification trigger, and DAG card selector
+  assert.ok(
+    w4AppJs.includes(
+      '.copy-btn, .chat-bubble-copy-btn, .chat-action-btn[data-copy-action="true"]'
+    ) ||
+      w4AppJs.includes(
+        ".copy-btn, .chat-bubble-copy-btn, .chat-action-btn[data-copy-action='true']"
+      ) ||
+      w4AppJs.includes(
+        "'.copy-btn, .chat-bubble-copy-btn, .chat-action-btn[data-copy-action=\"true\"]'"
+      ),
+    "initMessageCopyHandler must narrow selector so non-copy .chat-action-btn never overwrites clipboard"
+  );
+  assert.ok(
+    w4AppJs.includes("releaseServerLockOnBrowserFailure") &&
+      w4AppJs.includes("sessionUrl + '/abandon'") &&
+      w4AppJs.includes("keepalive: true"),
+    "Browser failure path must release server lock with real run credentials"
+  );
+  assert.equal(
+    w4AppJs.includes(".dag-card-model-name"),
+    false,
+    "Dead selector .dag-card-model-name must be replaced with real node-model-label selector"
+  );
+  assert.ok(
+    w4AppJs.includes("effectiveMimeType") && w4AppJs.includes("effectiveFileName"),
+    "Image upload must keep downsampled Blob MIME type and filename extension aligned"
+  );
+  assert.ok(
+    w4AppJs.includes(
+      "if (typeof fetchCloudHistory === 'function') {\r\n        fetchCloudHistory();\r\n      }\r\n      if (typeof window.fetchNotifications === 'function') {\r\n        window.fetchNotifications();\r\n      }"
+    ) ||
+      w4AppJs.includes(
+        "if (typeof fetchCloudHistory === 'function') {\n        fetchCloudHistory();\n      }\n      if (typeof window.fetchNotifications === 'function') {\n        window.fetchNotifications();\n      }"
+      ),
+    "Must trigger immediate window.fetchNotifications() right after /api/auth/me assigns user"
+  );
+
+  console.log(
+    "  ✓ Suite 30 (Wave 4 Frontend Billing Cache, 413 History Sync & UI Closure): PASSED"
+  );
+
   console.log("\n==================================================");
-  console.log("   🎉 ALL 29 UNIT TEST SUITES PASSED (100%)!      ");
+  console.log("   🎉 ALL 30 UNIT TEST SUITES PASSED (100%)!      ");
   console.log("==================================================");
 }
 

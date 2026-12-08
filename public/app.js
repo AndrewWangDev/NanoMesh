@@ -568,6 +568,11 @@ document.addEventListener('DOMContentLoaded', async () => {
   
   
   window.ledgerCache = {};
+  let ledgerRequestEpoch = 0;
+  window.resetLedgerCache = function() {
+    window.ledgerCache = {};
+    ledgerRequestEpoch++;
+  };
 
   function formatLocalDateTime(utcStr) {
     if (!utcStr) return '';
@@ -637,27 +642,46 @@ document.addEventListener('DOMContentLoaded', async () => {
       window.fetchUserData();
     }
     const tbody = document.getElementById('billing-tbody');
-    if (!tbody) return;
-    
+    if (!tbody) return false;
+
+    const reqUserId = user?.user_id || window.currentUser?.user_id || null;
+    const reqEpoch = ++ledgerRequestEpoch;
     const cacheKey = category + '_' + page;
-    
-    if (!window.ledgerCache[cacheKey]) {
-      tbody.innerHTML = '<tr><td colspan="4" style="text-align: center; font-size: 0.85rem; color: var(--text-secondary); padding: 2.5rem 0;">' + t('dag.processing') + '</td></tr>';
-    } else {
-      renderLedger(window.ledgerCache[cacheKey]);
-    }
-    
+
     try {
-      const res = await fetch('/api/user/ledger?category=' + category + '&page=' + page);
+      if (!window.ledgerCache || typeof window.ledgerCache !== 'object') {
+        window.ledgerCache = {};
+      }
+      if (!window.ledgerCache[cacheKey]) {
+        tbody.innerHTML = '<tr><td colspan="4" style="text-align: center; font-size: 0.85rem; color: var(--text-secondary); padding: 2.5rem 0;">' + t('dag.processing') + '</td></tr>';
+      } else {
+        renderLedger(window.ledgerCache[cacheKey]);
+      }
+
+      const res = await fetch('/api/user/ledger?category=' + encodeURIComponent(category) + '&page=' + encodeURIComponent(page));
       if (!res.ok) throw new Error('Failed to load ledger');
       const data = await res.json();
-      
+
+      // Guard against stale async responses landing after logout or account switch
+      const currentUserId = user?.user_id || window.currentUser?.user_id || null;
+      if (currentUserId !== reqUserId || ledgerRequestEpoch !== reqEpoch) {
+        return false;
+      }
+
+      if (!window.ledgerCache || typeof window.ledgerCache !== 'object') {
+        window.ledgerCache = {};
+      }
       window.ledgerCache[cacheKey] = data;
       renderLedger(data);
+      return true;
     } catch (e) {
-      if (!window.ledgerCache[cacheKey]) {
-        tbody.innerHTML = '<tr><td colspan="4" style="text-align: center; font-size: 0.85rem; color: var(--error-color); padding: 2.5rem 0;">Error loading data</td></tr>';
+      const currentUserId = user?.user_id || window.currentUser?.user_id || null;
+      if (currentUserId === reqUserId && ledgerRequestEpoch === reqEpoch) {
+        if (!window.ledgerCache || !window.ledgerCache[cacheKey]) {
+          tbody.innerHTML = '<tr><td colspan="4" style="text-align: center; font-size: 0.85rem; color: var(--error-color); padding: 2.5rem 0;">Error loading data</td></tr>';
+        }
       }
+      return false;
     }
   };
 
@@ -853,6 +877,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             const data = await res.json();
             if (window.historyAccountId !== data.user_id) {
               window.historyAccountId = null;
+              if (typeof window.resetLedgerCache === 'function') window.resetLedgerCache();
               renderHistoryList();
               window.location.reload();
               return;
@@ -880,9 +905,12 @@ document.addEventListener('DOMContentLoaded', async () => {
         window.refreshPasskeys();
       }
 
-      // Restore persistent chat history from cloud D1
+      // Restore persistent chat history from cloud D1 and trigger immediate notification fetch
       if (typeof fetchCloudHistory === 'function') {
         fetchCloudHistory();
+      }
+      if (typeof window.fetchNotifications === 'function') {
+        window.fetchNotifications();
       }
       
     } else {
@@ -911,6 +939,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   document.getElementById('logout-btn')?.addEventListener('click', async () => {
     window.historyAccountId = null;
+    if (typeof window.resetLedgerCache === 'function') window.resetLedgerCache();
     renderHistoryList();
     await fetch('/api/auth/logout', { method: 'POST' });
     window.location.href = '/login.html';
@@ -939,6 +968,8 @@ document.addEventListener('DOMContentLoaded', async () => {
         localToast(t(data.error || 'error.networkError'));
       }
     } else {
+      window.historyAccountId = null;
+      if (typeof window.resetLedgerCache === 'function') window.resetLedgerCache();
       window.location.href = '/login.html';
     }
   }
@@ -1123,7 +1154,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     }, 1000);
   };
 
-  // Helper: Canvas Downsampling for Images (Max 2048px, JPEG 0.85)
+  // Helper: Canvas Downsampling for Images (Max 2048px, preserves PNG within threshold, JPEG 0.85 when re-encoding)
   function downsampleImage(file, maxDimension = 2048) {
     return new Promise((resolve) => {
       const reader = new FileReader();
@@ -1131,6 +1162,11 @@ document.addEventListener('DOMContentLoaded', async () => {
         const img = new Image();
         img.onload = () => {
           let { width, height } = img;
+          const withinBounds = width <= maxDimension && height <= maxDimension;
+          if (withinBounds && file.type === 'image/png' && (file.size || 0) <= 4 * 1024 * 1024) {
+            resolve(file);
+            return;
+          }
           if (width > maxDimension || height > maxDimension) {
             if (width > height) {
               height = Math.round((height * maxDimension) / width);
@@ -1419,16 +1455,25 @@ document.addEventListener('DOMContentLoaded', async () => {
         } catch (e) {}
       }
 
+      const uploadBlob = processedBlob || file;
+      const effectiveMimeType = (uploadBlob && uploadBlob.type) ? uploadBlob.type : (file.type || 'application/octet-stream');
+      let effectiveFileName = file.name || 'attachment';
+      if (modality === 'image' && effectiveMimeType === 'image/jpeg' && !/\.jpe?g$/i.test(effectiveFileName)) {
+        effectiveFileName = /\.[a-z0-9]+$/i.test(effectiveFileName)
+          ? effectiveFileName.replace(/\.[a-z0-9]+$/i, '.jpg')
+          : `${effectiveFileName}.jpg`;
+      }
+
       const fileDesc = {
-        name: file.name,
-        size: processedBlob.size || file.size,
-        type: file.type,
+        name: effectiveFileName,
+        size: uploadBlob.size || file.size,
+        type: effectiveMimeType,
         modality,
         previewUrl,
         assetId: crypto.randomUUID(),
         r2Key: null,
         inMemoryText,
-        rawFile: processedBlob || file,
+        rawFile: uploadBlob,
         uploadStatus: inMemoryText ? 'ready' : 'uploading'
       };
 
@@ -1443,7 +1488,6 @@ document.addEventListener('DOMContentLoaded', async () => {
       }
 
       try {
-        const uploadBlob = processedBlob || file;
         if (uploadBlob.size > 25 * 1024 * 1024) {
           localToast(isEn ? 'File exceeds maximum 25MB limit.' : '单文件超出 25MB 大小限制，请精简后重试。', 'error');
           selectedFiles = selectedFiles.filter(f => f.assetId !== fileDesc.assetId);
@@ -1461,9 +1505,9 @@ document.addEventListener('DOMContentLoaded', async () => {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({
-                file_name: file.name,
+                file_name: effectiveFileName,
                 file_size: uploadBlob.size,
-                mime_type: file.type || 'application/octet-stream',
+                mime_type: effectiveMimeType,
                 modality
               })
             });
@@ -1480,7 +1524,7 @@ document.addEventListener('DOMContentLoaded', async () => {
               const putRes = await fetch(presignData.uploadUrl, {
                 method: 'PUT',
                 body: uploadBlob,
-                headers: { 'Content-Type': file.type || 'application/octet-stream' }
+                headers: { 'Content-Type': effectiveMimeType }
               });
 
               if (putRes.ok) {
@@ -1506,7 +1550,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         if (!uploadedDirectly) {
           // Tier A: Native same-origin direct upload (<= 25MB or fallback from failed S3 upload)
           const formData = new FormData();
-          formData.append('file', uploadBlob, file.name);
+          formData.append('file', uploadBlob, effectiveFileName);
           formData.append('modality', modality);
 
           const uploadRes = await fetch('/api/upload/file', {
@@ -2504,6 +2548,73 @@ document.addEventListener('DOMContentLoaded', async () => {
       };
       document.getElementById('messages-flow')?.prepend(button);
     }
+    for (const item of pending.filter(entry => entry.syncState === 'permanent_413')) {
+      const isEn = getLocale() === 'en';
+      const pendingKey = historyRunPrefix(accountId, sessionId) + encodeURIComponent(item.round.runId);
+      const banner = document.createElement('div');
+      banner.className = 'history-unsynced-413-banner';
+      banner.style.cssText = 'display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:10px 12px;margin-bottom:10px;border-radius:8px;border:1px solid rgba(245,158,11,0.45);background:rgba(245,158,11,0.1);font-size:0.85rem;';
+      const label = document.createElement('span');
+      label.textContent = isEn
+        ? `Round ${item.round.roundIndex || ''} not synced to cloud (size limit exceeded). Full local result is preserved.`
+        : `第 ${item.round.roundIndex || ''} 轮未云端同步（体积超限），完整结果已保留在本地。`;
+      const exportJsonBtn = document.createElement('button');
+      exportJsonBtn.type = 'button';
+      exportJsonBtn.className = 'top-action-btn';
+      exportJsonBtn.textContent = isEn ? 'Export Full Copy (JSON)' : '导出完整记录 (JSON)';
+      exportJsonBtn.onclick = () => {
+        if (accountId !== window.historyAccountId || sessionId !== window.chatSessionId) return;
+        const url = URL.createObjectURL(new Blob([JSON.stringify(item.round, null, 2)], { type: 'application/json' }));
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = (item.round.runId || 'round') + '.json';
+        link.click();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+      };
+      const exportMdBtn = document.createElement('button');
+      exportMdBtn.type = 'button';
+      exportMdBtn.className = 'top-action-btn';
+      exportMdBtn.textContent = isEn ? 'Export Markdown' : '导出 Markdown';
+      exportMdBtn.onclick = () => {
+        if (accountId !== window.historyAccountId || sessionId !== window.chatSessionId) return;
+        const mdText = `# ${item.title || 'NanoMesh Round'}\n\n## User\n\n${item.round.userPrompt || ''}\n\n## Assistant\n\n${item.round.assistantOutput || ''}\n`;
+        const url = URL.createObjectURL(new Blob([mdText], { type: 'text/markdown;charset=utf-8' }));
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = (item.round.runId || 'round') + '.md';
+        link.click();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+      };
+      const clearBtn = document.createElement('button');
+      clearBtn.type = 'button';
+      clearBtn.className = 'top-action-btn';
+      clearBtn.textContent = isEn ? 'Dismiss unsynced notice' : '已备份，清除未同步提示';
+      clearBtn.onclick = () => {
+        if (accountId !== window.historyAccountId || sessionId !== window.chatSessionId) return;
+        const doClear = () => {
+          try { localStorage.removeItem(pendingKey); } catch {}
+          banner.remove();
+        };
+        if (typeof window.showModal === 'function') {
+          window.showModal(
+            isEn ? 'Dismiss Unsynced Notice' : '确认清除未同步提示',
+            `<p style="color:var(--text-secondary);font-size:0.9rem;line-height:1.6;">${isEn ? 'This round is not stored on the server. Confirm you have exported or no longer need the unsynced reminder.' : '本轮内容未保存在云端。请确认已完成本地导出或不再需要该未同步提示。'}</p>`,
+            isEn ? 'Confirm' : '确认清除',
+            () => {
+              if (typeof window.hideModal === 'function') window.hideModal();
+              doClear();
+            }
+          );
+        } else {
+          doClear();
+        }
+      };
+      banner.appendChild(label);
+      banner.appendChild(exportJsonBtn);
+      banner.appendChild(exportMdBtn);
+      banner.appendChild(clearBtn);
+      document.getElementById('messages-flow')?.prepend(banner);
+    }
   }
 
   function setHistoryPageButton(container, record, snapshot, before) {
@@ -2563,6 +2674,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       renderHistoryList();
 
       for (const record of readPendingHistoryRuns(accountId)) {
+        if (record.syncState === 'permanent_413') continue;
         void syncSaveHistoryToCloud(record, accountId);
       }
       // Upgrade runs still queued by the old client. Keep its complete local copy,
@@ -2640,6 +2752,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       }
       try {
         const queued = JSON.parse(pending);
+        if (queued.syncState === 'permanent_413') return false;
         if (queued.conflictingCloudRound) return false;
         if (queued.historyConflict) return await reconcileHistoryConflict(accountId, pendingKey, queued);
         const res = await fetch('/api/history', {
@@ -2647,6 +2760,28 @@ document.addEventListener('DOMContentLoaded', async () => {
           headers: { ...historyHeaders(accountId), 'Content-Type': 'application/json' },
           body: pending
         });
+        if (res.status === 413 && accountId === window.historyAccountId) {
+          const marked413 = { ...queued, syncState: 'permanent_413' };
+          let stored413 = false;
+          try {
+            localStorage.setItem(pendingKey, JSON.stringify(marked413));
+            stored413 = true;
+          } catch (quotaErr) {
+            console.warn('Local storage quota exceeded while preserving 413 round:', quotaErr);
+          }
+          const isEn = getLocale() === 'en';
+          localToast(
+            stored413
+              ? (isEn
+                ? 'This round exceeds the cloud sync size limit (not synced). The full result is preserved locally and can be exported from history.'
+                : '本轮内容超出云端单条体积限制（未云端同步），完整结果已保留在本地，可打开历史导出备份。')
+              : (isEn
+                ? 'This round exceeds both cloud and local storage limits. Copy or download this response now.'
+                : '本轮内容超出云端及本地存储限制，请立即复制或导出当前回复。'),
+            'warning'
+          );
+          return false;
+        }
         const ack = res.ok || res.status === 409 ? await res.json().catch(() => null) : null;
         if (res.status === 409 && accountId === window.historyAccountId) {
           if (ack?.error === 'history_run_conflict' && ack.sessionId === sessionId && ack.runId === round.runId) {
@@ -5744,7 +5879,9 @@ document.addEventListener('DOMContentLoaded', async () => {
           const nodeKey = n.node_id || n.role_id;
           const card = document.getElementById('dag-node-' + nodeKey);
           if (card && n.selected_model) {
-            const modelNameEl = card.querySelector('.dag-card-model-name');
+            const modelNameEl =
+              document.getElementById('node-model-label-' + nodeKey) ||
+              card.querySelector('.node-card-model, .dag-node-model, .node-model');
             if (modelNameEl) {
               modelNameEl.textContent = n.selected_model.display_name;
             }
@@ -6260,6 +6397,46 @@ document.addEventListener('DOMContentLoaded', async () => {
             };
           }
 
+          let lockReleasedOnFailure = false;
+          const releaseServerLockOnBrowserFailure = async () => {
+            if (lockReleasedOnFailure || !leaseSessionId || !leaseRunId) return;
+            lockReleasedOnFailure = true;
+            try {
+              const sessionUrl = '/api/session/' + encodeURIComponent(leaseSessionId);
+              if (isTailNode && data.client_commit_token) {
+                const res = await fetch(sessionUrl + '/abandon', {
+                  method: 'POST',
+                  keepalive: true,
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({
+                    run_id: leaseRunId,
+                    client_commit_token: data.client_commit_token
+                  })
+                });
+                const body = res.ok ? await res.json().catch(() => null) : null;
+                if (body?.authoritative_git_state && window.chatSessionId === leaseSessionId) {
+                  hydrateGitStateFromServer(body.authoritative_git_state);
+                }
+              } else if (cancelCredential) {
+                const res = await fetch(sessionUrl + '/cancel-browser-download', {
+                  method: 'POST',
+                  keepalive: true,
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({
+                    run_id: leaseRunId,
+                    ...cancelCredential
+                  })
+                });
+                const body = res.ok ? await res.json().catch(() => null) : null;
+                if (body?.authoritative_git_state && window.chatSessionId === leaseSessionId) {
+                  hydrateGitStateFromServer(body.authoritative_git_state);
+                }
+              }
+            } catch (relErr) {
+              console.warn('[LocalRunner] Failed to release server lock after browser failure:', relErr);
+            }
+          };
+
           worker.onerror = (err) => {
             if (workerCrashed || (err.currentTarget && err.currentTarget !== worker)) return;
             workerCrashed = true;
@@ -6299,6 +6476,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                     return;
                   }
                 } catch (fErr) {}
+                await releaseServerLockOnBrowserFailure();
                 window._isCurrentTurnRolledBack = true;
                 setWorkflowExecutionLocked(false);
                 const sendBtn = document.getElementById('send-btn');
@@ -6306,11 +6484,14 @@ document.addEventListener('DOMContentLoaded', async () => {
                 reject(new Error(err.message || 'Local worker crashed'));
               })();
             } else {
-              window._isCurrentTurnRolledBack = true;
-              setWorkflowExecutionLocked(false);
-              const sendBtn = document.getElementById('send-btn');
-              if (sendBtn) sendBtn.disabled = false;
-              reject(new Error(err.message || 'Local worker crashed'));
+              (async () => {
+                await releaseServerLockOnBrowserFailure();
+                window._isCurrentTurnRolledBack = true;
+                setWorkflowExecutionLocked(false);
+                const sendBtn = document.getElementById('send-btn');
+                if (sendBtn) sendBtn.disabled = false;
+                reject(new Error(err.message || 'Local worker crashed'));
+              })();
             }
           };
 
@@ -6781,6 +6962,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                       return;
                     }
                   } catch (fErr) {}
+                  await releaseServerLockOnBrowserFailure();
                   window._isCurrentTurnRolledBack = true;
                   setWorkflowExecutionLocked(false);
                   const sendBtn = document.getElementById('send-btn');
@@ -6788,6 +6970,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                   reject(new Error(msg.error || 'Local execution failed'));
                 })();
               } else {
+                await releaseServerLockOnBrowserFailure();
                 window._isCurrentTurnRolledBack = true;
                 // Clear partially streamed text buffer if error occurred during generation
                 if (respEl) {
@@ -7033,9 +7216,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         failoverBadge.innerHTML = `<span>⚠️</span> <span>${escapeHtml(fromLabel ? `${fromLabel} → ${toLabel}` : toLabel)}</span>`;
         failoverStepsContainer.appendChild(failoverBadge);
       }
-      if (typeof showToast === 'function') {
-        showToast(isEn ? (data.reason_en || 'Failover to standby node') : (data.reason_zh || '故障转移至备选节点'), 'warning');
-      }
+      localToast(isEn ? (data.reason_en || 'Failover to standby node') : (data.reason_zh || '故障转移至备选节点'), 'warning');
     } else if (event === 'security_blocked') {
       if (streamingRafMap.has(assistantId)) {
         cancelAnimationFrame(streamingRafMap.get(assistantId));
@@ -7777,7 +7958,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     if (!messagesFlow) return;
 
     messagesFlow.addEventListener('click', (e) => {
-      const copyBtn = e.target.closest('.copy-btn, .chat-bubble-copy-btn, .chat-action-btn');
+      const copyBtn = e.target.closest('.copy-btn, .chat-bubble-copy-btn, .chat-action-btn[data-copy-action="true"]');
       if (!copyBtn) return;
       e.stopPropagation();
 
@@ -8350,10 +8531,8 @@ window.updateUploadButtonState = function() {};
       const successMsg = typeof t === 'function' 
         ? t('recharge.success', { amount: data.amount }) 
         : ('🎉 Redeemed +' + data.amount + ' ⚡!');
-      
-      if (typeof window.showToast === 'function') {
-        window.showToast(successMsg, 'success');
-      }
+
+      localToast(successMsg, 'success');
 
       // Update credit numbers across UI
       const newBal = data.newBalance;
@@ -8364,12 +8543,36 @@ window.updateUploadButtonState = function() {};
       const el3 = document.getElementById('settings-points-display');
       if (el3) el3.textContent = newBal;
 
-      // Refresh ledger list if it exists
-      if (typeof window.loadBillingLedger === 'function') {
-        window.ledgerCache = null;
-        window.loadBillingLedger('all', 1);
-      } else if (typeof window.loadLedger === 'function') {
-        window.loadLedger('all', 1);
+      // Refresh ledger list in an isolated try/catch so ledger refresh failure NEVER masks redeem success
+      try {
+        if (typeof window.resetLedgerCache === 'function') {
+          window.resetLedgerCache();
+        } else {
+          window.ledgerCache = {};
+        }
+        if (typeof window.loadBillingLedger === 'function') {
+          const refreshed = await window.loadBillingLedger('all', 1);
+          if (refreshed === false) {
+            const isEn = typeof getLocale === 'function' && getLocale() === 'en';
+            localToast(
+              isEn
+                ? 'Redeemed successfully, but the ledger failed to refresh. Please refresh manually later.'
+                : '兑换成功，但账单列表刷新失败，请稍后手动刷新。',
+              'warning'
+            );
+          }
+        } else if (typeof window.loadLedger === 'function') {
+          await window.loadLedger('all', 1);
+        }
+      } catch (refreshErr) {
+        console.warn('Post-redeem ledger refresh error:', refreshErr);
+        const isEn = typeof getLocale === 'function' && getLocale() === 'en';
+        localToast(
+          isEn
+            ? 'Redeemed successfully, but the ledger failed to refresh. Please refresh manually later.'
+            : '兑换成功，但账单列表刷新失败，请稍后手动刷新。',
+          'warning'
+        );
       }
 
       setTimeout(() => {
