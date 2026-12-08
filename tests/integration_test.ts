@@ -1034,7 +1034,8 @@ function createMockD1(store: TableStore) {
               handshakeId,
               takeoverSession,
               resumeSession,
-              resumeExpiry
+              resumeExpiry,
+              handshakeClaimToken
             ] = boundArgs;
             const rows = (store.phase_reservations ??= []);
             if (
@@ -1053,6 +1054,10 @@ function createMockD1(store: TableStore) {
                 h.handshake_id === handshakeId &&
                 h.user_id === user_id &&
                 h.status === "ISSUED" &&
+                Boolean(handshakeClaimToken) &&
+                h.claim_token === handshakeClaimToken &&
+                Boolean(h.claim_expires_at) &&
+                new Date(h.claim_expires_at) > new Date() &&
                 new Date(h.expires_at) > new Date()
             );
             const plan = store.dag_run_plans?.find(
@@ -1095,7 +1100,11 @@ function createMockD1(store: TableStore) {
               resumeState.occupancy_phase = "EXECUTING";
               resumeState.lock_expires_at = resumeExpiry;
             }
-            if (handshake) handshake.status = "CONSUMED";
+            if (handshake) {
+              handshake.status = "CONSUMED";
+              handshake.claim_token = null;
+              handshake.claim_expires_at = null;
+            }
             if (plan) {
               plan.exec_owner = "CLOUD_FAILOVER";
               plan.client_commit_nonce_hash = null;
@@ -1105,21 +1114,106 @@ function createMockD1(store: TableStore) {
             return { meta: { changes: 1 } };
           }
 
-          // UPDATE dag_handshakes SET status = 'CONSUMED'
-          if (
-            cleanSql.startsWith("UPDATE dag_handshakes") &&
-            cleanSql.includes("status = 'CONSUMED'")
-          ) {
-            const [handshakeId, userId] = boundArgs;
+          // UPDATE dag_handshakes (claim / renew / release / abort / consume)
+          if (cleanSql.startsWith("UPDATE dag_handshakes")) {
             store.dag_handshakes = store.dag_handshakes || [];
-            const item = store.dag_handshakes.find(
-              (h) => h.handshake_id === handshakeId && h.user_id === userId && h.status === "ISSUED"
-            );
-            if (item) {
-              item.status = "CONSUMED";
-              return { meta: { changes: 1 } };
+            if (cleanSql.includes("SET claim_token = ?") && cleanSql.includes("claim_attempts")) {
+              const [claimToken, claimExpiresAt, handshakeId, userId, sessionId, maxAttempts] =
+                boundArgs;
+              const nowMs = Date.now();
+              const item = store.dag_handshakes.find(
+                (h) =>
+                  h.handshake_id === handshakeId &&
+                  h.user_id === userId &&
+                  h.session_id === sessionId &&
+                  h.status === "ISSUED" &&
+                  new Date(h.expires_at).getTime() > nowMs &&
+                  Number(h.claim_attempts || 0) < Number(maxAttempts) &&
+                  (!h.claim_expires_at || new Date(h.claim_expires_at).getTime() <= nowMs)
+              );
+              if (item) {
+                item.claim_token = claimToken;
+                item.claim_expires_at = claimExpiresAt;
+                item.claim_attempts = Number(item.claim_attempts || 0) + 1;
+                return { meta: { changes: 1 } };
+              }
+              return { meta: { changes: 0 } };
             }
-            return { meta: { changes: 0 } };
+            if (
+              cleanSql.includes("SET claim_expires_at = ?") &&
+              cleanSql.includes("claim_token = ?")
+            ) {
+              const [claimExpiresAt, handshakeId, userId, claimToken] = boundArgs;
+              const nowMs = Date.now();
+              const item = store.dag_handshakes.find(
+                (h) =>
+                  h.handshake_id === handshakeId &&
+                  h.user_id === userId &&
+                  h.status === "ISSUED" &&
+                  h.claim_token === claimToken &&
+                  h.claim_expires_at &&
+                  new Date(h.claim_expires_at).getTime() > nowMs &&
+                  new Date(h.expires_at).getTime() > nowMs
+              );
+              if (item) {
+                item.claim_expires_at = claimExpiresAt;
+                return { meta: { changes: 1 } };
+              }
+              return { meta: { changes: 0 } };
+            }
+            if (
+              cleanSql.includes("SET claim_token = NULL") &&
+              !cleanSql.includes("status = 'ABORTED'")
+            ) {
+              const [handshakeId, userId, claimToken] = boundArgs;
+              const item = store.dag_handshakes.find(
+                (h) =>
+                  h.handshake_id === handshakeId &&
+                  h.user_id === userId &&
+                  h.status === "ISSUED" &&
+                  h.claim_token === claimToken
+              );
+              if (item) {
+                item.claim_token = null;
+                item.claim_expires_at = null;
+                return { meta: { changes: 1 } };
+              }
+              return { meta: { changes: 0 } };
+            }
+            if (cleanSql.includes("status = 'ABORTED'")) {
+              const [handshakeId, userId, sessionId, claimToken] = boundArgs;
+              const nowMs = Date.now();
+              const item = store.dag_handshakes.find(
+                (h) =>
+                  h.handshake_id === handshakeId &&
+                  h.user_id === userId &&
+                  h.session_id === sessionId &&
+                  h.status === "ISSUED" &&
+                  (!cleanSql.includes("claim_token = ?") ||
+                    (h.claim_token === claimToken &&
+                      h.claim_expires_at &&
+                      new Date(h.claim_expires_at).getTime() > nowMs))
+              );
+              if (item) {
+                item.status = "ABORTED";
+                item.claim_token = null;
+                item.claim_expires_at = null;
+                return { meta: { changes: 1 } };
+              }
+              return { meta: { changes: 0 } };
+            }
+            if (cleanSql.includes("status = 'CONSUMED'")) {
+              const [handshakeId, userId] = boundArgs;
+              const item = store.dag_handshakes.find(
+                (h) =>
+                  h.handshake_id === handshakeId && h.user_id === userId && h.status === "ISSUED"
+              );
+              if (item) {
+                item.status = "CONSUMED";
+                return { meta: { changes: 1 } };
+              }
+              return { meta: { changes: 0 } };
+            }
           }
 
           // DELETE FROM dag_handshakes
@@ -2139,7 +2233,7 @@ function createMockD1(store: TableStore) {
                 status: "UPLOADED",
                 summary_snippet: ""
               };
-            } else if (cleanSql.includes("'STAGING'")) {
+            } else if (cleanSql.includes("'STAGING'") && !cleanSql.includes("'COMMITTED'")) {
               const [
                 assetId,
                 sessionId,

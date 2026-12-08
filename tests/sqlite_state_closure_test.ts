@@ -13,10 +13,13 @@ import {
 import { handleChat, handleChatContinue } from "../src/api/chat";
 import worker from "../src/index";
 import {
+  abortClaimedContinuationHandshake,
   acquireBrowserTailCredential,
   acquireSessionExecutionLock,
   claimCloudFailoverOwnership,
   claimBrowserMedia,
+  claimContinuationHandshake,
+  claimSessionUploads,
   commitAuthoritativeSessionTurn,
   computeClientOpRequestDigest,
   computePlanHash,
@@ -25,6 +28,7 @@ import {
   handleAbandonSessionRun,
   handleCommitRetrySessionTurn,
   handleCommitSessionTurn,
+  handleGetSessionRunResult,
   handleGetSessionState,
   loadAuthoritativeSessionState,
   persistDagStepOutputs,
@@ -33,11 +37,13 @@ import {
   registerAndFreezeDagRunPlan,
   registerPresignedAssetTicket,
   registerStagingGeneratedAsset,
+  releaseContinuationHandshakeClaim,
   saveCloudTailResult,
   settleRunBillingPhase,
   settleOrQueueBillingPhase,
   retryPendingBillingSettlements,
   reservePhaseCredits,
+  stageOversizedUploadedDocumentText,
   sweepPendingR2Cleanups,
   tombstoneAndPurgeSession,
   verifySessionAssetR2Access
@@ -55,7 +61,11 @@ import {
 import { executeDAGStream } from "../src/orchestration/dispatcher";
 import { runOrchestrationPipeline } from "../src/orchestration/orchestrator";
 import type { Env } from "../src/types";
-import type { InstantiatedDAG, UnifiedProtocolEnvelope } from "../src/orchestration/types";
+import type {
+  InstantiatedDAG,
+  MediaArtifact,
+  UnifiedProtocolEnvelope
+} from "../src/orchestration/types";
 
 function createRealSqliteD1(
   db: DatabaseSync,
@@ -1308,6 +1318,12 @@ async function runRealSqliteClosureSuite() {
   const envB = buildEnvelope(sharedSessId, userB, "User B prompt");
   const planHash = await computePlanHash(dagA);
 
+  await acquireSessionExecutionLock(env, {
+    userId: userA,
+    sessionId: sharedSessId,
+    runId: "run_ten_a",
+    clientOpId: "op_ten_a"
+  });
   await registerAndFreezeDagRunPlan(env, {
     runId: "run_ten_a",
     userId: userA,
@@ -1321,6 +1337,12 @@ async function runRealSqliteClosureSuite() {
     isReRun: false,
     expectedParentCommitId: null,
     expectedBaseRevision: null
+  });
+  await acquireSessionExecutionLock(env, {
+    userId: userB,
+    sessionId: sharedSessId,
+    runId: "run_ten_b",
+    clientOpId: "op_ten_b"
   });
   await registerAndFreezeDagRunPlan(env, {
     runId: "run_ten_b",
@@ -1420,6 +1442,12 @@ async function runRealSqliteClosureSuite() {
   const revRun1 = "run_rev_base";
   const revEnv1 = buildEnvelope("sess_rev_race", userA, "Base甲");
   const revDag = buildSampleDag();
+  await acquireSessionExecutionLock(env, {
+    userId: userA,
+    sessionId: "sess_rev_race",
+    runId: revRun1,
+    clientOpId: "op_rev_base"
+  });
   await registerAndFreezeDagRunPlan(env, {
     runId: revRun1,
     userId: userA,
@@ -1450,6 +1478,12 @@ async function runRealSqliteClosureSuite() {
   // Start micro-tuning run R targeting rev=1 -> rev=2
   const raceRunId = "run_rev_concurrent_R";
   const raceEnv = buildEnvelope("sess_rev_race", userA, "Base甲");
+  await acquireSessionExecutionLock(env, {
+    userId: userA,
+    sessionId: "sess_rev_race",
+    runId: raceRunId,
+    clientOpId: "op_rev_race"
+  });
   await registerAndFreezeDagRunPlan(env, {
     runId: raceRunId,
     userId: userA,
@@ -1522,6 +1556,12 @@ async function runRealSqliteClosureSuite() {
   // 2b. Interleaving #2: Browser validated token, Cloud Failover steals ownership before browser commit
   const takeoverRunId = "run_browser_takeover";
   const takeoverEnv = buildEnvelope("sess_rev_race", userA, "Browser then cloud takeover");
+  await acquireSessionExecutionLock(env, {
+    userId: userA,
+    sessionId: "sess_rev_race",
+    runId: takeoverRunId,
+    clientOpId: "op_takeover"
+  });
   await registerAndFreezeDagRunPlan(env, {
     runId: takeoverRunId,
     userId: userA,
@@ -1821,6 +1861,21 @@ async function runRealSqliteClosureSuite() {
     reservedCredits: 5,
     templateNameZh: "计费测试"
   };
+  assert.equal(
+    await reservePhaseCredits(
+      env,
+      userA,
+      phase.runId,
+      phase.phase,
+      "initial",
+      phase.reservedCredits
+    ),
+    "reserved"
+  );
+  const creditsAfterReserve = (
+    db.prepare("SELECT credits FROM users WHERE user_id = ?").get(userA) as any
+  ).credits;
+  assert.equal(creditsAfterReserve, creditsBeforePhase - 5);
   const count = (table: "credit_ledger" | "run_billing_settlements") =>
     Number(
       (db.prepare(`SELECT COUNT(*) AS count FROM ${table} WHERE user_id = ?`).get(userA) as any)
@@ -1834,7 +1889,7 @@ async function runRealSqliteClosureSuite() {
   );
   assert.equal(
     (db.prepare("SELECT credits FROM users WHERE user_id = ?").get(userA) as any).credits,
-    creditsBeforePhase + 2
+    creditsAfterReserve + 2
   );
   assert.equal(count("credit_ledger"), ledgerBefore + 1);
   assert.equal(count("run_billing_settlements"), markersBefore + 1);
@@ -1845,6 +1900,17 @@ async function runRealSqliteClosureSuite() {
     actualCost: 5,
     reservedCredits: 3
   };
+  assert.equal(
+    await reservePhaseCredits(
+      env,
+      userA,
+      retryPhase.runId,
+      retryPhase.phase,
+      "initial",
+      retryPhase.reservedCredits
+    ),
+    "reserved"
+  );
   const failBillingEnv = {
     ...env,
     DB: {
@@ -1861,7 +1927,7 @@ async function runRealSqliteClosureSuite() {
   assert.equal(count("run_billing_settlements"), markersBefore + 2);
   assert.equal(
     (db.prepare("SELECT credits FROM users WHERE user_id = ?").get(userA) as any).credits,
-    creditsBeforePhase
+    creditsBeforePhase - phase.actualCost - retryPhase.actualCost
   );
   assert.equal(
     (db.prepare("SELECT COUNT(*) AS count FROM pending_billing_settlements").get() as any).count,
@@ -1872,6 +1938,12 @@ async function runRealSqliteClosureSuite() {
   const retryRunId = "run_cloud_retry_rev05";
   const retrySessId = "sess_retry_rev05";
   const retryEnv = buildEnvelope(retrySessId, userA, "Cloud retry prompt");
+  await acquireSessionExecutionLock(env, {
+    userId: userA,
+    sessionId: retrySessId,
+    runId: retryRunId,
+    clientOpId: "op_cloud_retry"
+  });
   await registerAndFreezeDagRunPlan(env, {
     runId: retryRunId,
     userId: userA,
@@ -1886,6 +1958,7 @@ async function runRealSqliteClosureSuite() {
     expectedParentCommitId: null,
     expectedBaseRevision: null
   });
+  assert.equal(await markSessionAwaitingCommit(env, userA, retrySessId, retryRunId), true);
   const stagedCloud = await saveCloudTailResult(env, {
     userId: userA,
     sessionId: retrySessId,
@@ -1930,6 +2003,12 @@ async function runRealSqliteClosureSuite() {
         is_new: true
       }
     ]
+  });
+  await acquireSessionExecutionLock(env, {
+    userId: userA,
+    sessionId: largeDocSess,
+    runId: "run_large_doc",
+    clientOpId: "op_large_doc"
   });
   await registerAndFreezeDagRunPlan(env, {
     runId: "run_large_doc",
@@ -3738,6 +3817,13 @@ async function runRealSqliteClosureSuite() {
         throw new Error(`Delayed continuation exited early: ${response.status}`);
       })
     ]);
+    // While the first request holds a live exclusive claim, a concurrent duplicate is blocked with 409 before R2/AI work
+    const liveDuplicate = await handleChatContinue(continuationRequest(), resumedEnv);
+    assert.equal(liveDuplicate.status, 409);
+    // Once the stalled request's claim lease expires, a retry acquires a fresh claim and completes while the late stale request fails with 409
+    db.prepare(
+      "UPDATE dag_handshakes SET claim_expires_at = datetime('now', '-1 second') WHERE user_id = ? AND session_id = ?"
+    ).run(billingUser, mediaSession);
     const continued = await handleChatContinue(continuationRequest(), resumedEnv);
     assert.equal(continued.status, 200);
     const continuationSse = await continued.text();
@@ -4140,8 +4226,14 @@ async function runRealSqliteClosureSuite() {
         {} as ExecutionContext
       );
     const cancel = () => post("cancel-browser-download", { run_id: runId, ...credential });
-    const resume = () =>
-      reservePhaseCredits(
+    const resume = async () => {
+      const claim = await claimContinuationHandshake(env, {
+        userId: billingUser,
+        sessionId,
+        handshakeId
+      });
+      if (!claim.ok) return "conflict" as const;
+      return reservePhaseCredits(
         env,
         billingUser,
         runId,
@@ -4150,8 +4242,10 @@ async function runRealSqliteClosureSuite() {
         0,
         handshakeId,
         undefined,
-        sessionId
+        sessionId,
+        claim.claimToken
       );
+    };
     const commit = () =>
       post("commit", { run_id: runId, final_output: "Committed result", ...credential });
     const occupancy = () =>
@@ -5026,9 +5120,925 @@ async function runRealSqliteClosureSuite() {
   );
   await verifyUploadModalities(db, env);
   await verifyConcurrentProfileRename(db, env);
+  await verifyWave1ClosureRegressions(db, env, r2);
   console.log("\n==================================================");
   console.log("   🎉 REAL SQLITE STATE CLOSURE SUITE PASSED!     ");
   console.log("==================================================");
+}
+
+async function verifyWave1ClosureRegressions(
+  db: DatabaseSync,
+  env: Env,
+  r2: { objects: Map<string, any> }
+) {
+  const w1User = "usr_wave1_closure";
+  const w1ZeroUser = "usr_wave1_zero";
+  db.prepare(
+    "INSERT OR REPLACE INTO users (user_id, email, username, credits, token_version) VALUES (?, ?, ?, 50, 1)"
+  ).run(w1User, "wave1@example.com", "wave1user");
+  db.prepare(
+    "INSERT OR REPLACE INTO users (user_id, email, username, credits, token_version) VALUES (?, ?, ?, 0, 1)"
+  ).run(w1ZeroUser, "wave1zero@example.com", "wave1zerouser");
+  const w1Token = await signJWT(
+    { userId: w1User, email: "wave1@example.com", username: "wave1user", tokenVersion: 1 },
+    env.JWT_SECRET,
+    3600
+  );
+  const w1ZeroToken = await signJWT(
+    {
+      userId: w1ZeroUser,
+      email: "wave1zero@example.com",
+      username: "wave1zerouser",
+      tokenVersion: 1
+    },
+    env.JWT_SECRET,
+    3600
+  );
+  const getCredits = (uid: string) =>
+    Number((db.prepare("SELECT credits FROM users WHERE user_id = ?").get(uid) as any)?.credits);
+
+  // 1. Billing idempotency retained across session deletion + bidirectional reservation trigger + busy delete block
+  const sessBill = "sess_w1_billing";
+  const runBill = "run_w1_bill_1";
+  const billDag = buildSampleDag();
+  const billEnv = buildEnvelope(sessBill, w1User, "Billing test");
+  await acquireSessionExecutionLock(env, {
+    userId: w1User,
+    sessionId: sessBill,
+    runId: runBill,
+    clientOpId: "op_w1_bill_1"
+  });
+  await registerAndFreezeDagRunPlan(env, {
+    runId: runBill,
+    userId: w1User,
+    sessionId: sessBill,
+    clientOpId: "op_w1_bill_1",
+    requestDigest: "dig_w1_bill_1",
+    planHash: await computePlanHash(billDag),
+    dag: billDag,
+    originalEnvelope: billEnv,
+    resolvedEnvelope: billEnv,
+    isReRun: false,
+    expectedParentCommitId: null,
+    expectedBaseRevision: null
+  });
+  assert.equal(
+    await reservePhaseCredits(env, w1User, runBill, "initial_stream", "initial", 4),
+    "reserved"
+  );
+  db.prepare(
+    "UPDATE chat_session_states SET lock_expires_at = datetime('now', '-5 minutes') WHERE user_id = ? AND session_id = ?"
+  ).run(w1User, sessBill);
+  const blockedDel = await tombstoneAndPurgeSession(env, w1User, sessBill);
+  assert.equal(blockedDel.deleted, false);
+  assert.equal(blockedDel.busy, true);
+  assert.equal(
+    db.prepare("SELECT COUNT(*) AS cnt FROM dag_run_plans WHERE run_id = ?").get(runBill)?.cnt,
+    1,
+    "Unsettled reservation must prevent dag_run_plans deletion"
+  );
+  assert.equal(
+    await settleRunBillingPhase(env, {
+      userId: w1User,
+      runId: runBill,
+      phase: "initial_stream",
+      actualCost: 0,
+      reservedCredits: 0,
+      templateNameZh: "测试"
+    }),
+    false,
+    "Reverse reservation mismatch (real=4, claimed=0) must be rejected"
+  );
+  assert.equal(
+    await settleRunBillingPhase(env, {
+      userId: w1User,
+      runId: runBill,
+      phase: "initial_stream",
+      actualCost: 1,
+      reservedCredits: 4,
+      templateNameZh: "测试"
+    }),
+    true
+  );
+  const creditsAfterSettle = getCredits(w1User);
+  const allowedDel = await tombstoneAndPurgeSession(env, w1User, sessBill);
+  assert.equal(allowedDel.deleted, true);
+  assert.equal(
+    db.prepare("SELECT COUNT(*) AS cnt FROM run_billing_settlements WHERE run_id = ?").get(runBill)
+      ?.cnt,
+    1,
+    "run_billing_settlements must survive session deletion"
+  );
+  await settleRunBillingPhase(env, {
+    userId: w1User,
+    runId: runBill,
+    phase: "initial_stream",
+    actualCost: 1,
+    reservedCredits: 4,
+    templateNameZh: "测试"
+  });
+  assert.equal(getCredits(w1User), creditsAfterSettle, "Late replay must never double-refund");
+  assert.equal(
+    await settleRunBillingPhase(env, {
+      userId: w1User,
+      runId: "run_w1_empty_res",
+      phase: "initial_stream",
+      actualCost: 0,
+      reservedCredits: 2,
+      templateNameZh: "测试"
+    }),
+    false,
+    "Empty reservation with claimed reserved_credits>0 must be rejected"
+  );
+  assert.equal(
+    await settleRunBillingPhase(env, {
+      userId: w1User,
+      runId: "run_w1_zero_res",
+      phase: "initial_stream",
+      actualCost: 0,
+      reservedCredits: 0,
+      templateNameZh: "测试"
+    }),
+    true
+  );
+
+  // 2. Oversized (>16KB) document staging: CAS failure, same-run retry, different-params & cross-run replay, committed conflict, concurrent delete
+  const docSess = "sess_w1_doc_staging";
+  const docRun1 = "run_w1_doc_1";
+  const bigBody1 = "DOC1_" + "A".repeat(19 * 1024);
+  const bigBody2 = "DOC2_" + "B".repeat(19 * 1024);
+  const docAssetId = "doc_w1_asset_1";
+  const docEnv1 = buildEnvelope(docSess, w1User, "Analyze doc 1", {
+    assets_manifest: [
+      {
+        asset_id: docAssetId,
+        filename: "report.pdf",
+        modality: "text_doc",
+        mime_type: "application/pdf",
+        file_size: bigBody1.length,
+        in_memory_text: bigBody1,
+        source_digest: "dig_doc1",
+        consumed: false,
+        is_new: true
+      }
+    ]
+  });
+  await acquireSessionExecutionLock(env, {
+    userId: w1User,
+    sessionId: docSess,
+    runId: docRun1,
+    clientOpId: "op_w1_doc_1"
+  });
+  await registerAndFreezeDagRunPlan(env, {
+    runId: docRun1,
+    userId: w1User,
+    sessionId: docSess,
+    clientOpId: "op_w1_doc_1",
+    requestDigest: "dig_op_doc1",
+    planHash: await computePlanHash(billDag),
+    dag: billDag,
+    originalEnvelope: docEnv1,
+    resolvedEnvelope: docEnv1,
+    isReRun: false,
+    expectedParentCommitId: null,
+    expectedBaseRevision: null
+  });
+  const failBatchEnv: Env = {
+    ...env,
+    DB: {
+      prepare: env.DB.prepare.bind(env.DB),
+      batch: async () => {
+        throw new Error("Simulated D1 CAS batch outage");
+      }
+    } as unknown as D1Database
+  };
+  const failedFirst = await commitAuthoritativeSessionTurn(failBatchEnv, {
+    userId: w1User,
+    sessionId: docSess,
+    runId: docRun1,
+    envelope: docEnv1,
+    dag: billDag,
+    finalOutput: "Doc 1 summary",
+    generatedMedia: [],
+    perceptualCacheUpdates: [],
+    authMode: "cloud"
+  });
+  assert.equal(failedFirst.ok, false);
+  assert.equal(failedFirst.retryable, true);
+  const stagedRow = db
+    .prepare(
+      "SELECT origin, filename, introduced_round, status, text_r2_key, source_digest FROM session_assets WHERE user_id = ? AND asset_id = ?"
+    )
+    .get(w1User, docAssetId) as any;
+  assert.equal(stagedRow.origin, "upload");
+  assert.equal(stagedRow.filename, "report.pdf");
+  assert.equal(stagedRow.introduced_round, 1);
+  assert.equal(stagedRow.status, "STAGING");
+  assert.ok(stagedRow.text_r2_key.includes(docRun1), "R2 key must include full runId");
+
+  const r2ObjectsBeforeCrossRun = r2.objects.size;
+  let crossRunErr: any = null;
+  try {
+    await stageOversizedUploadedDocumentText(env, {
+      userId: w1User,
+      sessionId: docSess,
+      assetId: docAssetId,
+      filename: "report.pdf",
+      mimeType: "application/pdf",
+      textR2Key: `tmp/${w1User}/docs/${docSess}/${docAssetId}_run_w1_doc_other_${stagedRow.source_digest}.txt`,
+      sourceDigest: stagedRow.source_digest,
+      fileSize: bigBody1.length,
+      introducedRound: 1
+    });
+  } catch (e) {
+    crossRunErr = e;
+  }
+  assert.ok(crossRunErr, "Different run with same asset_id & digest must be rejected");
+  assert.equal(r2.objects.size, r2ObjectsBeforeCrossRun);
+
+  let diffParamErr: any = null;
+  try {
+    await stageOversizedUploadedDocumentText(env, {
+      userId: w1User,
+      sessionId: docSess,
+      assetId: docAssetId,
+      filename: "evil.pdf",
+      mimeType: "application/pdf",
+      textR2Key: stagedRow.text_r2_key,
+      sourceDigest: "different_digest_hex",
+      fileSize: bigBody2.length,
+      introducedRound: 1
+    });
+  } catch (e) {
+    diffParamErr = e;
+  }
+  assert.ok(diffParamErr, "Different-params replay must be rejected");
+
+  assert.equal(await markSessionAwaitingCommit(env, w1User, docSess, docRun1), true);
+  await saveCloudTailResult(env, {
+    userId: w1User,
+    sessionId: docSess,
+    runId: docRun1,
+    finalOutput: "Doc 1 summary",
+    generatedMedia: [],
+    perceptualCacheUpdates: []
+  });
+  const retryDocRes = await handleCommitRetrySessionTurn(
+    new Request(`https://nanomesh.local/api/session/${docSess}/commit-retry`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: `session=${w1Token}` },
+      body: JSON.stringify({ run_id: docRun1 })
+    }),
+    env,
+    docSess
+  );
+  assert.equal(retryDocRes.status, 200, "Same-run >16KB doc /commit-retry must succeed");
+  const committedDocRow = db
+    .prepare(
+      "SELECT origin, filename, introduced_round, status FROM session_assets WHERE user_id = ? AND asset_id = ?"
+    )
+    .get(w1User, docAssetId) as any;
+  assert.equal(committedDocRow.origin, "upload");
+  assert.equal(committedDocRow.filename, "report.pdf");
+  assert.equal(committedDocRow.introduced_round, 1);
+  assert.equal(committedDocRow.status, "COMMITTED");
+
+  const docRunConflict = "run_w1_doc_conflict";
+  const docEnvConflict = buildEnvelope(docSess, w1User, "Overwrite attempt", {
+    round_index: 2,
+    assets_manifest: [
+      {
+        asset_id: docAssetId,
+        filename: "tampered.pdf",
+        modality: "text_doc",
+        mime_type: "application/pdf",
+        file_size: bigBody2.length,
+        in_memory_text: bigBody2,
+        source_digest: "dig_tampered",
+        consumed: false,
+        is_new: true
+      }
+    ]
+  });
+  await acquireSessionExecutionLock(env, {
+    userId: w1User,
+    sessionId: docSess,
+    runId: docRunConflict,
+    clientOpId: "op_w1_doc_conflict"
+  });
+  await registerAndFreezeDagRunPlan(env, {
+    runId: docRunConflict,
+    userId: w1User,
+    sessionId: docSess,
+    clientOpId: "op_w1_doc_conflict",
+    requestDigest: "dig_op_conflict",
+    planHash: await computePlanHash(billDag),
+    dag: billDag,
+    originalEnvelope: docEnvConflict,
+    resolvedEnvelope: docEnvConflict,
+    isReRun: false,
+    expectedParentCommitId: docRun1,
+    expectedBaseRevision: null
+  });
+  const r2SizeBeforeConflict = r2.objects.size;
+  const conflictCommit = await commitAuthoritativeSessionTurn(env, {
+    userId: w1User,
+    sessionId: docSess,
+    runId: docRunConflict,
+    envelope: docEnvConflict,
+    dag: billDag,
+    finalOutput: "Should not commit",
+    generatedMedia: [],
+    perceptualCacheUpdates: [],
+    authMode: "cloud",
+    expectedParentCommitId: docRun1
+  });
+  assert.equal(conflictCommit.ok, false);
+  assert.equal(conflictCommit.retryable, false);
+  assert.equal(
+    r2.objects.size,
+    r2SizeBeforeConflict,
+    "Conflicting commit must write ZERO R2 objects"
+  );
+  await finishRunWithoutCommit(env, {
+    userId: w1User,
+    sessionId: docSess,
+    runId: docRunConflict,
+    outcome: "ABORTED"
+  });
+
+  const delDocSess = "sess_w1_del_doc";
+  await ensureActiveSessionState(env, w1User, delDocSess);
+  await tombstoneAndPurgeSession(env, w1User, delDocSess);
+  let delStageErr: any = null;
+  try {
+    await stageOversizedUploadedDocumentText(env, {
+      userId: w1User,
+      sessionId: delDocSess,
+      assetId: "doc_w1_after_del",
+      filename: "gone.txt",
+      mimeType: "text/plain",
+      textR2Key: `tmp/${w1User}/docs/${delDocSess}/doc_w1_after_del_r1_d1.txt`,
+      sourceDigest: "d1",
+      fileSize: 20000,
+      introducedRound: 1
+    });
+  } catch (e) {
+    delStageErr = e;
+  }
+  assert.equal(delStageErr?.name, "SessionDeletedError");
+
+  // 3. Empty text_doc rejected at /api/chat with 400 + legacy NULL/NULL text_doc gracefully skipped in hydration
+  const emptyDocRes = await handleChat(
+    new Request("https://nanomesh.local/api/chat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: `session=${w1Token}` },
+      body: JSON.stringify({
+        envelope: buildEnvelope("sess_w1_empty_doc", w1User, "Read docx", {
+          assets_manifest: [
+            {
+              asset_id: "docx_no_body",
+              filename: "slides.pptx",
+              modality: "text_doc",
+              mime_type:
+                "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+              file_size: 1024,
+              in_memory_text: null as unknown as string,
+              source_digest: "pptx_dig",
+              consumed: false,
+              is_new: true
+            }
+          ]
+        })
+      })
+    }),
+    env
+  );
+  assert.equal(emptyDocRes.status, 400);
+  assert.equal(((await emptyDocRes.json()) as any).error, "invalid_document_payload");
+
+  db.prepare(
+    `INSERT INTO session_assets
+     (asset_id, session_id, user_id, branch_id, commit_id, filename, modality, mime_type, file_size, r2_key, source_digest, origin, introduced_round, status, summary_snippet, in_memory_text, text_r2_key)
+     VALUES ('legacy_null_doc', ?, ?, 'main', ?, 'old.docx', 'text_doc', 'application/octet-stream', 100, '', 'old_dig', 'upload', 1, 'COMMITTED', '', NULL, NULL)`
+  ).run(docSess, w1User, docRun1);
+  await hydrateDocumentTextBodies(env, w1User, docSess, [
+    {
+      asset_id: "legacy_null_doc",
+      filename: "old.docx",
+      modality: "text_doc",
+      mime_type: "application/octet-stream",
+      file_size: 100,
+      source_digest: "old_dig",
+      consumed: false
+    }
+  ]);
+
+  // 4. Handshake bounded exclusive claim + zero-bypass reserve_phase + zero-amount continuation trigger + expired claimer blocked
+  const hsSess = "sess_w1_hs";
+  const hsRun = "run_w1_hs";
+  const hsId = "hs_w1_strict_1";
+  await acquireSessionExecutionLock(env, {
+    userId: w1User,
+    sessionId: hsSess,
+    runId: hsRun,
+    clientOpId: "op_w1_hs"
+  });
+  await registerAndFreezeDagRunPlan(env, {
+    runId: hsRun,
+    userId: w1User,
+    sessionId: hsSess,
+    clientOpId: "op_w1_hs",
+    requestDigest: "dig_w1_hs",
+    planHash: await computePlanHash(billDag),
+    dag: billDag,
+    originalEnvelope: buildEnvelope(hsSess, w1User, "HS test"),
+    resolvedEnvelope: buildEnvelope(hsSess, w1User, "HS test"),
+    isReRun: false,
+    expectedParentCommitId: null,
+    expectedBaseRevision: null
+  });
+  db.prepare(
+    "INSERT INTO dag_handshakes (handshake_id, user_id, session_id, template_id, next_step, status, expires_at) VALUES (?, ?, ?, ?, 1, 'ISSUED', datetime('now', '+5 minutes'))"
+  ).run(hsId, w1User, hsSess, billDag.template.template_id);
+  assert.equal(
+    await reservePhaseCredits(
+      env,
+      w1User,
+      hsRun,
+      "resume_" + hsId,
+      "resume",
+      0,
+      hsId,
+      undefined,
+      hsSess
+    ),
+    "conflict",
+    "Continuation reserve without claim_token must be rejected"
+  );
+  const claim1 = await claimContinuationHandshake(env, {
+    userId: w1User,
+    sessionId: hsSess,
+    handshakeId: hsId
+  });
+  assert.equal(claim1.ok, true);
+  if (claim1.ok) {
+    const claimConcurrent = await claimContinuationHandshake(env, {
+      userId: w1User,
+      sessionId: hsSess,
+      handshakeId: hsId
+    });
+    assert.equal(claimConcurrent.ok, false);
+    if (!claimConcurrent.ok) assert.equal(claimConcurrent.reason, "in_progress");
+
+    assert.equal(
+      await releaseContinuationHandshakeClaim(env, {
+        userId: w1User,
+        handshakeId: hsId,
+        claimToken: "wrong-token"
+      }),
+      false
+    );
+    assert.equal(
+      await reservePhaseCredits(
+        env,
+        w1User,
+        hsRun,
+        "resume_" + hsId,
+        "resume",
+        0,
+        hsId,
+        undefined,
+        hsSess,
+        "wrong-token"
+      ),
+      "conflict"
+    );
+    db.prepare(
+      "UPDATE dag_handshakes SET claim_expires_at = datetime('now', '-5 seconds') WHERE handshake_id = ?"
+    ).run(hsId);
+    assert.equal(
+      await abortClaimedContinuationHandshake(env, {
+        userId: w1User,
+        sessionId: hsSess,
+        runId: hsRun,
+        handshakeId: hsId,
+        claimToken: claim1.claimToken,
+        outcome: "ABORTED",
+        failureStatus: 403,
+        failureCode: "security_policy_violation",
+        failureMessage: "stale abort"
+      }),
+      false,
+      "Expired claimer must not abort handshake or run"
+    );
+    const claim2 = await claimContinuationHandshake(env, {
+      userId: w1User,
+      sessionId: hsSess,
+      handshakeId: hsId
+    });
+    assert.equal(claim2.ok, true);
+    if (claim2.ok) {
+      assert.equal(
+        await reservePhaseCredits(
+          env,
+          w1User,
+          hsRun,
+          "resume_" + hsId,
+          "resume",
+          0,
+          hsId,
+          undefined,
+          hsSess,
+          claim2.claimToken
+        ),
+        "reserved"
+      );
+      assert.equal(
+        db.prepare("SELECT status FROM dag_handshakes WHERE handshake_id = ?").get(hsId)?.status,
+        "CONSUMED"
+      );
+    }
+  }
+  await finishRunWithoutCommit(env, {
+    userId: w1User,
+    sessionId: hsSess,
+    runId: hsRun,
+    outcome: "ABORTED"
+  });
+
+  // 5. Session lock validity fence & same-session COMMITTED asset_id collision re-minting
+  const lockSess = "sess_w1_lock_fence";
+  const lockRun1 = "run_w1_lock_1";
+  const lockEnv1 = buildEnvelope(lockSess, w1User, "Lock test");
+  await acquireSessionExecutionLock(env, {
+    userId: w1User,
+    sessionId: lockSess,
+    runId: lockRun1,
+    clientOpId: "op_w1_lock_1"
+  });
+  await registerAndFreezeDagRunPlan(env, {
+    runId: lockRun1,
+    userId: w1User,
+    sessionId: lockSess,
+    clientOpId: "op_w1_lock_1",
+    requestDigest: "dig_w1_lock_1",
+    planHash: await computePlanHash(billDag),
+    dag: billDag,
+    originalEnvelope: lockEnv1,
+    resolvedEnvelope: lockEnv1,
+    isReRun: false,
+    expectedParentCommitId: null,
+    expectedBaseRevision: null
+  });
+  const busyLock = await acquireSessionExecutionLock(env, {
+    userId: w1User,
+    sessionId: lockSess,
+    runId: "run_w1_intruder",
+    clientOpId: "op_w1_intruder"
+  });
+  assert.equal(busyLock.ok, false);
+  assert.equal(
+    db.prepare("SELECT commit_state FROM dag_run_plans WHERE run_id = ?").get(lockRun1)
+      ?.commit_state,
+    "PENDING"
+  );
+  db.prepare(
+    "UPDATE chat_session_states SET lock_expires_at = datetime('now', '-5 seconds') WHERE user_id = ? AND session_id = ?"
+  ).run(w1User, lockSess);
+  assert.equal(await markSessionAwaitingCommit(env, w1User, lockSess, lockRun1), false);
+  const expiredCommit = await commitAuthoritativeSessionTurn(env, {
+    userId: w1User,
+    sessionId: lockSess,
+    runId: lockRun1,
+    envelope: lockEnv1,
+    dag: billDag,
+    finalOutput: "Expired exec output",
+    generatedMedia: [],
+    perceptualCacheUpdates: [],
+    authMode: "cloud"
+  });
+  assert.equal(expiredCommit.ok, false, "Expired EXECUTING lease must not commit");
+  const remintManifest = [
+    {
+      asset_id: docAssetId,
+      filename: "new_note.txt",
+      modality: "text_doc" as const,
+      mime_type: "text/plain",
+      file_size: 20,
+      in_memory_text: "fresh note content",
+      source_digest: "fresh_dig",
+      consumed: false,
+      is_new: true
+    }
+  ];
+  const claimRes = await claimSessionUploads(env, w1User, docSess, remintManifest, 2);
+  assert.equal(claimRes.ok, true);
+  assert.notEqual(
+    remintManifest[0].asset_id,
+    docAssetId,
+    "Same-session COMMITTED asset_id collision must mint a new UUID"
+  );
+  await finishRunWithoutCommit(env, {
+    userId: w1User,
+    sessionId: lockSess,
+    runId: lockRun1,
+    outcome: "ABORTED"
+  });
+
+  // 6. Rerun generated media 3-layer semantics + .bin STAGING promotion to .wav + zero-credit signed browser upload
+  const rerunSess = "sess_w1_rerun_media";
+  const rerunBaseId = "run_w1_rerun_base";
+  const rerunRev2Id = "run_w1_rerun_rev2";
+  const mediaV1: MediaArtifact = {
+    asset_id: "gen_audio_v1",
+    modality: "audio",
+    mime_type: "audio/wav",
+    file_size: 64,
+    r2_key: `tmp/${w1User}/${rerunSess}/gen_audio_v1.wav`,
+    source_digest: "dig_audio_v1"
+  };
+  const mediaV2: MediaArtifact = {
+    asset_id: "gen_img_v2",
+    modality: "image",
+    mime_type: "image/png",
+    file_size: 68,
+    r2_key: `tmp/${w1User}/${rerunSess}/gen_img_v2.png`,
+    source_digest: "dig_img_v2"
+  };
+  await acquireSessionExecutionLock(env, {
+    userId: w1User,
+    sessionId: rerunSess,
+    runId: rerunBaseId,
+    clientOpId: "op_rr_1"
+  });
+  db.prepare(
+    `INSERT INTO session_assets
+     (asset_id, session_id, user_id, filename, modality, mime_type, file_size, r2_key, origin, introduced_round, status, summary_snippet)
+     VALUES (?, ?, ?, ?, 'audio', 'audio/wav', 64, ?, 'generated', 0, 'STAGING', '')`
+  ).run(mediaV1.asset_id, rerunSess, w1User, `${mediaV1.asset_id}.bin`, mediaV1.r2_key);
+  await registerAndFreezeDagRunPlan(env, {
+    runId: rerunBaseId,
+    userId: w1User,
+    sessionId: rerunSess,
+    clientOpId: "op_rr_1",
+    requestDigest: "dig_rr_1",
+    planHash: await computePlanHash(billDag),
+    dag: billDag,
+    originalEnvelope: buildEnvelope(rerunSess, w1User, "Gen media"),
+    resolvedEnvelope: buildEnvelope(rerunSess, w1User, "Gen media"),
+    isReRun: false,
+    expectedParentCommitId: null,
+    expectedBaseRevision: null
+  });
+  const baseMediaCommit = await commitAuthoritativeSessionTurn(env, {
+    userId: w1User,
+    sessionId: rerunSess,
+    runId: rerunBaseId,
+    envelope: buildEnvelope(rerunSess, w1User, "Gen media"),
+    dag: billDag,
+    finalOutput: "Rev 1 audio",
+    generatedMedia: [mediaV1],
+    perceptualCacheUpdates: [],
+    authMode: "cloud"
+  });
+  assert.equal(baseMediaCommit.ok, true);
+  assert.equal(
+    (
+      db
+        .prepare("SELECT filename FROM session_assets WHERE user_id = ? AND asset_id = ?")
+        .get(w1User, mediaV1.asset_id) as any
+    )?.filename,
+    `${mediaV1.asset_id}.wav`,
+    "Promoting .bin STAGING audio asset must update filename to .wav"
+  );
+  await acquireSessionExecutionLock(env, {
+    userId: w1User,
+    sessionId: rerunSess,
+    runId: rerunRev2Id,
+    clientOpId: "op_rr_2"
+  });
+  await registerAndFreezeDagRunPlan(env, {
+    runId: rerunRev2Id,
+    userId: w1User,
+    sessionId: rerunSess,
+    clientOpId: "op_rr_2",
+    requestDigest: "dig_rr_2",
+    planHash: await computePlanHash(billDag),
+    dag: billDag,
+    originalEnvelope: buildEnvelope(rerunSess, w1User, "Gen media"),
+    resolvedEnvelope: buildEnvelope(rerunSess, w1User, "Gen media"),
+    isReRun: true,
+    baseCommitId: rerunBaseId,
+    expectedParentCommitId: null,
+    expectedBaseRevision: 1
+  });
+  const rev2MediaCommit = await commitAuthoritativeSessionTurn(env, {
+    userId: w1User,
+    sessionId: rerunSess,
+    runId: rerunRev2Id,
+    envelope: buildEnvelope(rerunSess, w1User, "Gen media"),
+    dag: billDag,
+    finalOutput: "Rev 2 image",
+    generatedMedia: [mediaV2],
+    perceptualCacheUpdates: [],
+    authMode: "cloud",
+    isReRun: true,
+    baseCommitId: rerunBaseId,
+    expectedBaseRevision: 1
+  });
+  assert.equal(rev2MediaCommit.ok, true);
+  const rerunSnap = await loadAuthoritativeSessionState(env, w1User, rerunSess);
+  assert.deepEqual(
+    rerunSnap.commits[rerunBaseId].generated_asset_ids,
+    [mediaV2.asset_id],
+    "Commit generated_asset_ids must reflect current revision"
+  );
+  assert.ok(
+    rerunSnap.branches.main.lineage_asset_ids.includes(mediaV1.asset_id) &&
+      rerunSnap.branches.main.lineage_asset_ids.includes(mediaV2.asset_id),
+    "Branch lineage_asset_ids must retain union across revisions"
+  );
+  const run1Result = (await (
+    await handleGetSessionRunResult(
+      new Request(
+        `https://nanomesh.local/api/session/${rerunSess}/run-result?runId=${rerunBaseId}`,
+        { headers: { Cookie: `session=${w1Token}` } }
+      ),
+      env,
+      rerunSess
+    )
+  ).json()) as any;
+  const run2Result = (await (
+    await handleGetSessionRunResult(
+      new Request(
+        `https://nanomesh.local/api/session/${rerunSess}/run-result?runId=${rerunRev2Id}`,
+        { headers: { Cookie: `session=${w1Token}` } }
+      ),
+      env,
+      rerunSess
+    )
+  ).json()) as any;
+  assert.deepEqual(
+    run1Result.generated_media.map((m: any) => m.asset_id),
+    [mediaV1.asset_id]
+  );
+  assert.deepEqual(
+    run2Result.generated_media.map((m: any) => m.asset_id),
+    [mediaV2.asset_id]
+  );
+
+  // Zero-credit browser image upload authorized strictly by client_commit_token / continuation_token
+  const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);
+  const zeroImgDag: InstantiatedDAG = {
+    ...billDag,
+    nodes: [
+      {
+        ...billDag.nodes[0],
+        role: { ...billDag.nodes[0].role, out_modalities: ["image"] },
+        selected_model: { ...billDag.nodes[0].selected_model, inference_target: "browser" }
+      }
+    ]
+  };
+  const zeroSess = "sess_w1_zero_img";
+  const zeroRun = "run_w1_zero_img";
+  await acquireSessionExecutionLock(env, {
+    userId: w1ZeroUser,
+    sessionId: zeroSess,
+    runId: zeroRun,
+    clientOpId: "op_zero_img"
+  });
+  await registerAndFreezeDagRunPlan(env, {
+    runId: zeroRun,
+    userId: w1ZeroUser,
+    sessionId: zeroSess,
+    clientOpId: "op_zero_img",
+    requestDigest: "dig_zero_img",
+    planHash: await computePlanHash(zeroImgDag),
+    dag: zeroImgDag,
+    originalEnvelope: buildEnvelope(zeroSess, w1ZeroUser, "Draw a cat"),
+    resolvedEnvelope: buildEnvelope(zeroSess, w1ZeroUser, "Draw a cat"),
+    isReRun: false,
+    expectedParentCommitId: null,
+    expectedBaseRevision: null
+  });
+  const zeroTailToken = await acquireBrowserTailCredential(env, w1ZeroUser, zeroSess, zeroRun);
+  const uploadZero = async (
+    fields: Record<string, string>,
+    bytes = pngBytes,
+    mime = "image/png"
+  ) => {
+    const fd = new FormData();
+    fd.append("file", new File([bytes], "result.png", { type: mime }));
+    fd.append("modality", "image");
+    for (const [k, v] of Object.entries(fields)) fd.append(k, v);
+    return worker.fetch(
+      new Request("https://nanomesh.local/api/upload/file", {
+        method: "POST",
+        headers: { Cookie: `session=${w1ZeroToken}` },
+        body: fd
+      }),
+      env,
+      {} as ExecutionContext
+    );
+  };
+  assert.equal(
+    (await uploadZero({})).status,
+    403,
+    "Zero-credit upload without credential must 403"
+  );
+  assert.equal(
+    (await uploadZero({ run_id: zeroRun, client_commit_token: "forged-token" })).status,
+    403,
+    "Zero-credit upload with forged token must 403"
+  );
+  assert.equal(
+    (
+      await uploadZero(
+        { run_id: zeroRun, client_commit_token: zeroTailToken },
+        new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8])
+      )
+    ).status,
+    403,
+    "Zero-credit upload with invalid PNG magic bytes must 403"
+  );
+  assert.equal(
+    (await uploadZero({ run_id: zeroRun, client_commit_token: zeroTailToken })).status,
+    200,
+    "Zero-credit browser tail PNG upload with valid credential must succeed"
+  );
+  await finishRunWithoutCommit(env, {
+    userId: w1ZeroUser,
+    sessionId: zeroSess,
+    runId: zeroRun,
+    outcome: "ABORTED"
+  });
+
+  // 7. Atomic single-batch overage ledger math + presign 413 + unauthenticated redeem zero DB writes
+  const ovUser = "usr_w1_overage";
+  db.prepare(
+    "INSERT OR REPLACE INTO users (user_id, email, username, credits, token_version) VALUES (?, ?, ?, 2, 1)"
+  ).run(ovUser, "overage@example.com", "overageuser");
+  const ovRun = "run_w1_overage_1";
+  assert.equal(
+    await reservePhaseCredits(env, ovUser, ovRun, "initial_stream", "initial", 1),
+    "reserved"
+  );
+  assert.equal(
+    await settleRunBillingPhase(env, {
+      userId: ovUser,
+      runId: ovRun,
+      phase: "initial_stream",
+      actualCost: 5,
+      reservedCredits: 1,
+      templateNameZh: "超额测试"
+    }),
+    true
+  );
+  assert.equal(getCredits(ovUser), 0);
+  const ovLedger = db
+    .prepare(
+      "SELECT amount, balance, related_id FROM credit_ledger WHERE user_id = ? AND related_id = ?"
+    )
+    .get(ovUser, ovRun) as any;
+  assert.equal(
+    ovLedger.amount,
+    -2,
+    "Ledger must record actual charged delta -(R + min(actual-R, B))"
+  );
+  assert.equal(ovLedger.balance, 0);
+  assert.equal(ovLedger.related_id, ovRun);
+
+  const bigPresignRes = await worker.fetch(
+    new Request("https://nanomesh.local/api/upload/presign", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: `session=${w1Token}` },
+      body: JSON.stringify({ file_name: "a.png", file_size: 100, pad: "x".repeat(20 * 1024) })
+    }),
+    env,
+    {} as ExecutionContext
+  );
+  assert.equal(bigPresignRes.status, 413);
+
+  let unauthRedeemWrites = 0;
+  const spyDb = createRealSqliteD1(db, async (sql) => {
+    if (/^\s*(INSERT|UPDATE|DELETE)\b/i.test(sql)) unauthRedeemWrites++;
+  });
+  const unauthRedeemRes = await worker.fetch(
+    new Request("https://nanomesh.local/api/billing/redeem", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ code: "TEST-CODE" })
+    }),
+    { ...env, DB: spyDb },
+    {} as ExecutionContext
+  );
+  assert.equal(unauthRedeemRes.status, 401);
+  assert.equal(unauthRedeemWrites, 0, "Unauthenticated redeem must perform zero D1 writes");
+
+  console.log(
+    "  ✓ Wave 1 Closure Regressions (Billing, Doc Staging, Handshake Claim, Lock, Rerun/0-Credit, Overage): PASSED"
+  );
 }
 
 runRealSqliteClosureSuite().catch((err) => {

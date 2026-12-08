@@ -22,10 +22,12 @@ import {
   UnifiedProtocolEnvelope
 } from "../orchestration/types";
 import {
+  abortClaimedContinuationHandshake,
   acquireBrowserTailCredential,
   acquireSessionExecutionLock,
   buildPublicSessionSnapshot,
   reservePhaseCredits,
+  claimContinuationHandshake,
   claimSessionUploads,
   claimBrowserMedia,
   commitAuthoritativeSessionTurn,
@@ -40,7 +42,9 @@ import {
   persistDagStepOutputs,
   registerAndFreezeDagRunPlan,
   registerStagingGeneratedAsset,
+  releaseContinuationHandshakeClaim,
   renewActiveRunLease,
+  renewContinuationHandshakeClaim,
   restoreFrozenInputsForBaseCommit,
   saveCloudTailResult,
   SessionDeletedError,
@@ -85,12 +89,15 @@ const RATE_LIMIT_CAPACITY = 3;
 const REFILL_INTERVAL_MS = 5000;
 const rateLimitMap = new Map<string, RateLimitBucket>();
 
-function checkRateLimit(userId: string): { allowed: boolean; retryAfter: number } {
+function checkRateLimit(
+  userId: string,
+  capacity: number = RATE_LIMIT_CAPACITY
+): { allowed: boolean; retryAfter: number } {
   const now = Date.now();
   let bucket = rateLimitMap.get(userId);
 
   if (!bucket) {
-    bucket = { tokens: RATE_LIMIT_CAPACITY, lastRefill: now };
+    bucket = { tokens: capacity, lastRefill: now };
     rateLimitMap.set(userId, bucket);
   }
 
@@ -98,7 +105,7 @@ function checkRateLimit(userId: string): { allowed: boolean; retryAfter: number 
   const elapsed = now - bucket.lastRefill;
   if (elapsed >= REFILL_INTERVAL_MS) {
     const tokensToAdd = Math.floor(elapsed / REFILL_INTERVAL_MS);
-    bucket.tokens = Math.min(RATE_LIMIT_CAPACITY, bucket.tokens + tokensToAdd);
+    bucket.tokens = Math.min(capacity, bucket.tokens + tokensToAdd);
     bucket.lastRefill = now - (elapsed % REFILL_INTERVAL_MS);
   }
 
@@ -314,6 +321,23 @@ export async function handleChat(
           }
         );
       }
+    }
+    if (
+      item.is_new === true &&
+      item.modality === "text_doc" &&
+      item.asset_id !== "virtual-text-asset" &&
+      (typeof item.in_memory_text !== "string" || item.in_memory_text.trim().length === 0)
+    ) {
+      return new Response(
+        JSON.stringify({
+          error: "invalid_document_payload",
+          message: "文档附件缺少可提取的文本正文，仅支持 .pdf/.csv/.txt/.json/.md 且内容非空。"
+        }),
+        {
+          status: 400,
+          headers: { "Content-Type": "application/json" }
+        }
+      );
     }
     delete item.cached_perceptual_text;
     delete item.bind_mode;
@@ -1386,6 +1410,23 @@ export async function handleChatContinue(
   // 1. Verify continuation JWT token
   const claims = await verifyJWT(body.continuation_token, env.JWT_SECRET);
   if (!claims || !claims.jti || !claims.sub || claims.nxt === undefined) {
+    const badTokenRate = checkRateLimit(`continue_invalid:${session.userId}`);
+    if (!badTokenRate.allowed) {
+      return new Response(
+        JSON.stringify({
+          error: "rate_limited",
+          retry_after: badTokenRate.retryAfter,
+          message: `请求过于频繁，请稍候 ${badTokenRate.retryAfter} 秒后再试。`
+        }),
+        {
+          status: 429,
+          headers: {
+            "Content-Type": "application/json; charset=utf-8",
+            "Retry-After": String(badTokenRate.retryAfter)
+          }
+        }
+      );
+    }
     return new Response(
       JSON.stringify({
         error: "invalid_or_expired_token",
@@ -1553,159 +1594,20 @@ export async function handleChatContinue(
   const allowStandbyFailover =
     phase1Bundle.allowStandbyFailover !== undefined ? phase1Bundle.allowStandbyFailover : true;
 
-  if (body.status === "candidate_failed") {
-    // Standby Failover: The node that failed was step (claims.nxt - 1)
-    const failedStepIdx = Math.max(0, startStepIndex - 1);
-    const targetNode = dag.nodes[failedStepIdx];
-    if (!targetNode) {
-      return new Response(
-        JSON.stringify({ error: "invalid_step_index", message: "续接步骤索引越界" }),
-        { status: 400 }
-      );
-    }
-
-    if (!allowStandbyFailover) {
-      const lockedFailMsg = `岗位【${targetNode.role.name_zh}】当前处于锁定模型重跑模式且端侧执行失败，禁止越权切换备用模型。`;
-      if (planRunId) {
-        await finishRunWithoutCommit(env, {
-          userId: session.userId,
-          sessionId: effectiveEnvelope.session_id,
-          runId: planRunId,
-          outcome: "FAILED",
-          failureStatus: 409,
-          failureCode: "locked_model_failed",
-          failureMessage: lockedFailMsg
-        });
-      }
-      return new Response(
-        JSON.stringify({
-          error: "locked_model_failed",
-          message: lockedFailMsg
-        }),
-        {
-          status: 409,
-          headers: { "Content-Type": "application/json" }
-        }
-      );
-    }
-
-    const failedModelId = body.failed_model_id || targetNode.selected_model.model_id;
-    const availableStandbys = (targetNode.standby_models || []).filter(
-      (m) => m.model_id !== failedModelId && m.inference_target !== "browser"
-    );
-
-    if (availableStandbys.length === 0) {
-      const noStandbyMsg = `岗位【${targetNode.role.name_zh}】首选端侧模型异常，且无可用云端备选模型。任务无法容灾。`;
-      if (planRunId) {
-        await finishRunWithoutCommit(env, {
-          userId: session.userId,
-          sessionId: effectiveEnvelope.session_id,
-          runId: planRunId,
-          outcome: "FAILED",
-          failureStatus: 500,
-          failureCode: "no_standby_models_available",
-          failureMessage: noStandbyMsg
-        });
-      }
-      return new Response(
-        JSON.stringify({
-          error: "no_standby_models_available",
-          message: noStandbyMsg
-        }),
-        {
-          status: 500,
-          headers: { "Content-Type": "application/json" }
-        }
-      );
-    }
-
-    // Transparently advance to Top Standby cloud model
-    targetNode.selected_model = availableStandbys[0];
-    targetNode.standby_models = availableStandbys.slice(1);
-    targetNode.downgraded = true;
-    startStepIndex = failedStepIdx;
-    const prevNode = failedStepIdx > 0 ? dag.nodes[failedStepIdx - 1] : undefined;
-    const prevNodeId = prevNode ? prevNode.node_id || prevNode.role.role_id : "";
-    const serverPrevOutput = prevNodeId ? phase1Bundle.nodeTextOutputs[prevNodeId] : undefined;
-    // Never accept client-supplied upstream_context when Step-0 itself failed (there is no prior step output)
-    if (failedStepIdx === 0) {
-      injectedUpstreamText = "";
-    } else if (serverPrevOutput) {
-      injectedUpstreamText = serverPrevOutput;
-    } else {
-      injectedUpstreamText = sanitizeClientStepOutput(body.upstream_context || "");
-      hasClientSuppliedContinuationText = !!injectedUpstreamText.trim();
-    }
-  } else {
-    // Success path: Sanitize client step output before feeding downstream and record it in stepOutputs for reducer_merge
-    injectedUpstreamText = sanitizeClientStepOutput(body.client_step_output || "");
-    hasClientSuppliedContinuationText = !!injectedUpstreamText.trim();
-    const completedIdx = startStepIndex - 1;
-    if (completedIdx >= 0 && dag.nodes[completedIdx]) {
-      const completedNodeId =
-        dag.nodes[completedIdx].node_id || dag.nodes[completedIdx].role.role_id;
-      const expected = dag.nodes[completedIdx].role.out_modalities.find(
-        (m) => m === "image" || m === "audio"
-      );
-      if (planRunId && expected && (body.output_asset_id || dag.browser_media_version)) {
-        const media = await claimBrowserMedia(
-          env,
-          session.userId,
-          effectiveEnvelope.session_id,
-          planRunId,
-          completedIdx,
-          body.output_asset_id,
-          expected
-        );
-        if (!media) return Response.json({ error: "invalid_browser_media" }, { status: 422 });
-        phase1Bundle.generatedMedia.push(media);
-      }
-      storedStepOutputs[completedNodeId] = injectedUpstreamText;
-    }
-  }
-
-  if (hasClientSuppliedContinuationText) {
-    const contAudit = await performBoundedGatewaySafetyAudit(env, injectedUpstreamText);
-    if (!contAudit.isSafe) {
-      if (planRunId) {
-        await finishRunWithoutCommit(env, {
-          userId: session.userId,
-          sessionId: effectiveEnvelope.session_id,
-          runId: planRunId,
-          outcome: "ABORTED",
-          failureStatus: 403,
-          failureCode: "security_policy_violation",
-          failureMessage: "续跑提交内容违反安全策略，已被边界网关拦截。"
-        });
-      }
-      return new Response(
-        JSON.stringify({
-          error: "security_policy_violation",
-          reason: contAudit.reason || "SECURITY_POLICY_VIOLATION",
-          message: "续跑提交内容违反安全策略，已被边界网关拦截。"
-        }),
-        {
-          status: 403,
-          headers: { "Content-Type": "application/json" }
-        }
-      );
-    }
-  }
-
-  if (startStepIndex >= dag.nodes.length) {
+  // Cheap pre-claim checks (candidate_failed bounds & browser revision capability) run BEFORE claiming handshake, R2 media, or Workers AI
+  const preliminaryStartStepIndex =
+    body.status === "candidate_failed" ? Math.max(0, startStepIndex - 1) : startStepIndex;
+  if (body.status === "candidate_failed" && !dag.nodes[preliminaryStartStepIndex]) {
     return new Response(
-      JSON.stringify({ error: "step_already_completed", message: "流水线所有步骤已完成" }),
-      { status: 400 }
+      JSON.stringify({ error: "invalid_step_index", message: "续接步骤索引越界" }),
+      { status: 400, headers: { "Content-Type": "application/json" } }
     );
   }
 
-  // 4. Two-Phase Commit (2PC) for Phase 2: credit reservation followed by atomic handshake transition
-  let hasReservedCredit = false;
-  const remainingNodes = dag.nodes.slice(startStepIndex);
   const supportsBrowserRevision = (body as any).capabilities?.browser_model_revision === true;
   if (
     !supportsBrowserRevision &&
-    remainingNodes.some((node) => node.selected_model?.browser_revision)
+    dag.nodes.slice(preliminaryStartStepIndex).some((node) => node.selected_model?.browser_revision)
   ) {
     return Response.json(
       {
@@ -1715,47 +1617,322 @@ export async function handleChatContinue(
       { status: 409 }
     );
   }
-  let expectedContinueCost = 0;
-  const clientSupportsWebGPU =
-    (body as any).capabilities?.webgpu_handover_v3 ??
-    (body as any).orchestration_options?.capabilities?.webgpu_handover_v3 ??
-    true;
 
-  for (const n of remainingNodes) {
-    if (n.selected_model && n.selected_model.inference_target !== "browser") {
-      expectedContinueCost += calculateExpectedNodeCost(n.selected_model);
-    } else if (clientSupportsWebGPU) {
-      // Reached next client WebGPU step, execution will handover here
-      break;
+  // Acquire bounded, exclusive handshake claim BEFORE any R2 media verification, AI safety audit, or authoritative mutation
+  const claimResult = await claimContinuationHandshake(env, {
+    userId: session.userId,
+    sessionId: effectiveEnvelope.session_id,
+    handshakeId: claims.jti
+  });
+  if (!claimResult.ok) {
+    if (claimResult.reason === "attempts_exceeded") {
+      return Response.json(
+        {
+          error: "handshake_attempts_exceeded",
+          message: "该接力握手重试次数已达上限，请重新发起会话。"
+        },
+        { status: 429 }
+      );
     }
-  }
-
-  const billingRunId = planRunId || "legacy:" + claims.jti;
-  const resumePhaseLabel = "resume_" + claims.jti;
-  const takeover =
-    body.status === "candidate_failed" && planRunId && planExecOwner === "BROWSER_TAIL";
-  const reservation = await reservePhaseCredits(
-    env,
-    session.userId,
-    billingRunId,
-    resumePhaseLabel,
-    "resume",
-    expectedContinueCost,
-    claims.jti,
-    takeover ? effectiveEnvelope.session_id : undefined,
-    planRunId ? effectiveEnvelope.session_id : undefined
-  );
-  if (reservation !== "reserved") {
-    const quota = reservation === "insufficient_quota";
     return Response.json(
       {
-        error: quota ? "insufficient_quota" : "handshake_already_consumed_or_expired",
-        message: quota ? "后续云端任务积分不足" : "任务已被接管或握手已失效"
+        error:
+          claimResult.reason === "in_progress"
+            ? "handshake_in_progress"
+            : "handshake_already_consumed_or_expired",
+        message:
+          claimResult.reason === "in_progress"
+            ? "该任务接力正在处理中，请勿重复提交。"
+            : "该任务接力握手已被消费或已超时，严禁重放执行。"
       },
-      { status: quota ? 403 : 409 }
+      { status: 409 }
     );
   }
-  hasReservedCredit = expectedContinueCost > 0;
+  const handshakeClaimToken = claimResult.claimToken;
+  let claimActive = true;
+
+  let hasReservedCredit = false;
+  let expectedContinueCost = 0;
+  const billingRunId = planRunId || "legacy:" + claims.jti;
+  const resumePhaseLabel = "resume_" + claims.jti;
+
+  try {
+    const contRateLimit = checkRateLimit(`continue:${session.userId}`, 10);
+    if (!contRateLimit.allowed) {
+      return new Response(
+        JSON.stringify({
+          error: "rate_limited",
+          retry_after: contRateLimit.retryAfter,
+          message: `请求过于频繁，请稍候 ${contRateLimit.retryAfter} 秒后再试。`
+        }),
+        {
+          status: 429,
+          headers: {
+            "Content-Type": "application/json; charset=utf-8",
+            "Retry-After": String(contRateLimit.retryAfter)
+          }
+        }
+      );
+    }
+    if (body.status === "candidate_failed") {
+      // Standby Failover: The node that failed was step (claims.nxt - 1)
+      const failedStepIdx = Math.max(0, startStepIndex - 1);
+      const targetNode = dag.nodes[failedStepIdx];
+      if (!targetNode) {
+        return new Response(
+          JSON.stringify({ error: "invalid_step_index", message: "续接步骤索引越界" }),
+          { status: 400 }
+        );
+      }
+
+      if (!allowStandbyFailover) {
+        const lockedFailMsg = `岗位【${targetNode.role.name_zh}】当前处于锁定模型重跑模式且端侧执行失败，禁止越权切换备用模型。`;
+        const aborted = await abortClaimedContinuationHandshake(env, {
+          userId: session.userId,
+          sessionId: effectiveEnvelope.session_id,
+          runId: planRunId,
+          handshakeId: claims.jti,
+          claimToken: handshakeClaimToken,
+          outcome: "FAILED",
+          failureStatus: 409,
+          failureCode: "locked_model_failed",
+          failureMessage: lockedFailMsg
+        });
+        claimActive = false;
+        if (!aborted) {
+          return Response.json(
+            {
+              error: "handshake_already_consumed_or_expired",
+              message: "接力认领已过期或失效，禁止中止状态。"
+            },
+            { status: 409 }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            error: "locked_model_failed",
+            message: lockedFailMsg
+          }),
+          {
+            status: 409,
+            headers: { "Content-Type": "application/json" }
+          }
+        );
+      }
+
+      const failedModelId = body.failed_model_id || targetNode.selected_model.model_id;
+      const availableStandbys = (targetNode.standby_models || []).filter(
+        (m) => m.model_id !== failedModelId && m.inference_target !== "browser"
+      );
+
+      if (availableStandbys.length === 0) {
+        const noStandbyMsg = `岗位【${targetNode.role.name_zh}】首选端侧模型异常，且无可用云端备选模型。任务无法容灾。`;
+        const aborted = await abortClaimedContinuationHandshake(env, {
+          userId: session.userId,
+          sessionId: effectiveEnvelope.session_id,
+          runId: planRunId,
+          handshakeId: claims.jti,
+          claimToken: handshakeClaimToken,
+          outcome: "FAILED",
+          failureStatus: 500,
+          failureCode: "no_standby_models_available",
+          failureMessage: noStandbyMsg
+        });
+        claimActive = false;
+        if (!aborted) {
+          return Response.json(
+            {
+              error: "handshake_already_consumed_or_expired",
+              message: "接力认领已过期或失效，禁止中止状态。"
+            },
+            { status: 409 }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            error: "no_standby_models_available",
+            message: noStandbyMsg
+          }),
+          {
+            status: 500,
+            headers: { "Content-Type": "application/json" }
+          }
+        );
+      }
+
+      // Transparently advance to Top Standby cloud model
+      targetNode.selected_model = availableStandbys[0];
+      targetNode.standby_models = availableStandbys.slice(1);
+      targetNode.downgraded = true;
+      startStepIndex = failedStepIdx;
+      const prevNode = failedStepIdx > 0 ? dag.nodes[failedStepIdx - 1] : undefined;
+      const prevNodeId = prevNode ? prevNode.node_id || prevNode.role.role_id : "";
+      const serverPrevOutput = prevNodeId ? phase1Bundle.nodeTextOutputs[prevNodeId] : undefined;
+      // Never accept client-supplied upstream_context when Step-0 itself failed (there is no prior step output)
+      if (failedStepIdx === 0) {
+        injectedUpstreamText = "";
+      } else if (serverPrevOutput) {
+        injectedUpstreamText = serverPrevOutput;
+      } else {
+        injectedUpstreamText = sanitizeClientStepOutput(body.upstream_context || "");
+        hasClientSuppliedContinuationText = !!injectedUpstreamText.trim();
+      }
+    } else {
+      // Success path: Sanitize client step output before feeding downstream and record it in stepOutputs for reducer_merge
+      injectedUpstreamText = sanitizeClientStepOutput(body.client_step_output || "");
+      hasClientSuppliedContinuationText = !!injectedUpstreamText.trim();
+      const completedIdx = startStepIndex - 1;
+      if (completedIdx >= 0 && dag.nodes[completedIdx]) {
+        const completedNodeId =
+          dag.nodes[completedIdx].node_id || dag.nodes[completedIdx].role.role_id;
+        const expected = dag.nodes[completedIdx].role.out_modalities.find(
+          (m) => m === "image" || m === "audio"
+        );
+        if (planRunId && expected && (body.output_asset_id || dag.browser_media_version)) {
+          const media = await claimBrowserMedia(
+            env,
+            session.userId,
+            effectiveEnvelope.session_id,
+            planRunId,
+            completedIdx,
+            body.output_asset_id,
+            expected
+          );
+          if (!media) return Response.json({ error: "invalid_browser_media" }, { status: 422 });
+          phase1Bundle.generatedMedia.push(media);
+        }
+        storedStepOutputs[completedNodeId] = injectedUpstreamText;
+      }
+    }
+
+    if (hasClientSuppliedContinuationText) {
+      // Renew claim lease before bounded AI safety audit so a live request is not preempted mid-audit
+      const renewed = await renewContinuationHandshakeClaim(env, {
+        userId: session.userId,
+        handshakeId: claims.jti,
+        claimToken: handshakeClaimToken
+      });
+      if (!renewed) {
+        claimActive = false;
+        return Response.json(
+          {
+            error: "handshake_already_consumed_or_expired",
+            message: "接力认领已过期或失效，请重新发起会话。"
+          },
+          { status: 409 }
+        );
+      }
+      const contAudit = await performBoundedGatewaySafetyAudit(env, injectedUpstreamText);
+      if (!contAudit.isSafe) {
+        const aborted = await abortClaimedContinuationHandshake(env, {
+          userId: session.userId,
+          sessionId: effectiveEnvelope.session_id,
+          runId: planRunId,
+          handshakeId: claims.jti,
+          claimToken: handshakeClaimToken,
+          outcome: "ABORTED",
+          failureStatus: 403,
+          failureCode: "security_policy_violation",
+          failureMessage: "续跑提交内容违反安全策略，已被边界网关拦截。"
+        });
+        claimActive = false;
+        if (!aborted) {
+          return Response.json(
+            {
+              error: "handshake_already_consumed_or_expired",
+              message: "接力认领已过期或失效，禁止中止状态。"
+            },
+            { status: 409 }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            error: "security_policy_violation",
+            reason: contAudit.reason || "SECURITY_POLICY_VIOLATION",
+            message: "续跑提交内容违反安全策略，已被边界网关拦截。"
+          }),
+          {
+            status: 403,
+            headers: { "Content-Type": "application/json" }
+          }
+        );
+      }
+    }
+
+    if (startStepIndex >= dag.nodes.length) {
+      return new Response(
+        JSON.stringify({ error: "step_already_completed", message: "流水线所有步骤已完成" }),
+        { status: 400 }
+      );
+    }
+
+    // 4. Two-Phase Commit (2PC) for Phase 2: credit reservation followed by atomic handshake transition.
+    // Even zero-amount continuation reservations MUST execute reservePhaseCredits so the trigger consumes the handshake and transitions ownership.
+    const remainingNodes = dag.nodes.slice(startStepIndex);
+    if (
+      !supportsBrowserRevision &&
+      remainingNodes.some((node) => node.selected_model?.browser_revision)
+    ) {
+      return Response.json(
+        {
+          error: "browser_model_revision_required",
+          message: "请刷新页面后重试。当前页面不支持加载固定版本的浏览器模型。"
+        },
+        { status: 409 }
+      );
+    }
+    const clientSupportsWebGPU =
+      (body as any).capabilities?.webgpu_handover_v3 ??
+      (body as any).orchestration_options?.capabilities?.webgpu_handover_v3 ??
+      true;
+
+    for (const n of remainingNodes) {
+      if (n.selected_model && n.selected_model.inference_target !== "browser") {
+        expectedContinueCost += calculateExpectedNodeCost(n.selected_model);
+      } else if (clientSupportsWebGPU) {
+        // Reached next client WebGPU step, execution will handover here
+        break;
+      }
+    }
+
+    const takeover =
+      body.status === "candidate_failed" && planRunId && planExecOwner === "BROWSER_TAIL";
+    const reservation = await reservePhaseCredits(
+      env,
+      session.userId,
+      billingRunId,
+      resumePhaseLabel,
+      "resume",
+      expectedContinueCost,
+      claims.jti,
+      takeover ? effectiveEnvelope.session_id : undefined,
+      planRunId ? effectiveEnvelope.session_id : undefined,
+      handshakeClaimToken
+    );
+    if (reservation !== "reserved") {
+      const quota = reservation === "insufficient_quota";
+      if (!quota) {
+        claimActive = false;
+      }
+      return Response.json(
+        {
+          error: quota ? "insufficient_quota" : "handshake_already_consumed_or_expired",
+          message: quota ? "后续云端任务积分不足" : "任务已被接管或握手已失效"
+        },
+        { status: quota ? 403 : 409 }
+      );
+    }
+    claimActive = false;
+    hasReservedCredit = expectedContinueCost > 0;
+  } finally {
+    if (claimActive) {
+      await releaseContinuationHandshakeClaim(env, {
+        userId: session.userId,
+        handshakeId: claims.jti,
+        claimToken: handshakeClaimToken
+      }).catch(() => {});
+    }
+  }
 
   // 5. Execute resumed DAG stream
   try {

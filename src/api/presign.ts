@@ -1,9 +1,15 @@
 import { Env } from "../types";
 import { getSession } from "../auth/middleware";
+import { verifyJWT } from "../auth/jwt";
 import { getSinglePresignedPutUrl } from "../lib/r2s3";
-import { normalizeUploadModality, registerPresignedAssetTicket } from "./session";
+import {
+  normalizeUploadModality,
+  parseUtcTimestampMs,
+  registerPresignedAssetTicket
+} from "./session";
 import {
   parseMultipartWithLimit,
+  readJsonWithSizeLimit,
   safeDecodeURIComponent,
   sanitizeUploadFilename
 } from "../lib/utils";
@@ -84,6 +90,150 @@ async function checkDailyUploadQuota(
   };
 }
 
+async function sha256HexLocal(input: string): Promise<string> {
+  const bytes = new TextEncoder().encode(input);
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+function hasValidBrowserOutputMagicBytes(head: Uint8Array, modality: "image" | "audio"): boolean {
+  if (modality === "image") {
+    return (
+      head.byteLength >= 8 &&
+      head[0] === 0x89 &&
+      head[1] === 0x50 &&
+      head[2] === 0x4e &&
+      head[3] === 0x47 &&
+      head[4] === 0x0d &&
+      head[5] === 0x0a &&
+      head[6] === 0x1a &&
+      head[7] === 0x0a
+    );
+  }
+  return (
+    head.byteLength >= 12 &&
+    head[0] === 0x52 &&
+    head[1] === 0x49 &&
+    head[2] === 0x46 &&
+    head[3] === 0x46 &&
+    head[8] === 0x57 &&
+    head[9] === 0x41 &&
+    head[10] === 0x56 &&
+    head[11] === 0x45
+  );
+}
+
+function nodeCanRunInBrowserWithOutput(node: any, modality: "image" | "audio"): boolean {
+  if (!node || !Array.isArray(node?.role?.out_modalities)) return false;
+  if (!node.role.out_modalities.includes(modality)) return false;
+  if (node?.selected_model?.inference_target === "browser") return true;
+  if (
+    Array.isArray(node?.standby_models) &&
+    node.standby_models.some((m: any) => m?.inference_target === "browser")
+  ) {
+    return true;
+  }
+  return false;
+}
+
+async function authorizeZeroCreditBrowserOutputUpload(
+  env: Env,
+  params: {
+    userId: string;
+    modality: string;
+    contentType: string;
+    file: File;
+    continuationToken?: string | null;
+    runId?: string | null;
+    clientCommitToken?: string | null;
+  }
+): Promise<boolean> {
+  if (params.modality !== "image" && params.modality !== "audio") return false;
+  const expectedMimeOk =
+    params.modality === "image"
+      ? params.contentType === "image/png"
+      : params.contentType === "audio/wav" ||
+        params.contentType === "audio/x-wav" ||
+        params.contentType === "audio/wave";
+  if (!expectedMimeOk) return false;
+
+  const headBuf = await params.file.slice(0, 12).arrayBuffer();
+  if (!hasValidBrowserOutputMagicBytes(new Uint8Array(headBuf), params.modality)) {
+    return false;
+  }
+
+  // Case 1: Intermediate browser node authenticated by signed continuation_token
+  if (params.continuationToken && typeof params.continuationToken === "string") {
+    const claims = await verifyJWT(params.continuationToken, env.JWT_SECRET);
+    if (!claims || claims.sub !== params.userId || !claims.jti || claims.nxt === undefined) {
+      return false;
+    }
+    const hs = await env.DB.prepare(
+      "SELECT session_id, status, expires_at FROM dag_handshakes WHERE handshake_id = ? AND user_id = ?"
+    )
+      .bind(claims.jti, params.userId)
+      .first<{ session_id: string; status: string; expires_at: string }>();
+    const hsExpMs = parseUtcTimestampMs(hs?.expires_at);
+    if (!hs || hs.status !== "ISSUED" || (hsExpMs !== null && hsExpMs <= Date.now())) {
+      return false;
+    }
+    const targetRunId = typeof claims.rid === "string" ? claims.rid : params.runId || "";
+    if (!targetRunId) return false;
+    const plan = await env.DB.prepare(
+      "SELECT dag_json, commit_state FROM dag_run_plans WHERE user_id = ? AND run_id = ? AND session_id = ?"
+    )
+      .bind(params.userId, targetRunId, hs.session_id)
+      .first<{ dag_json: string; commit_state: string }>();
+    if (!plan || plan.commit_state !== "PENDING") return false;
+    try {
+      const dag = JSON.parse(plan.dag_json);
+      const stepIdx = Number(claims.nxt) - 1;
+      return nodeCanRunInBrowserWithOutput(dag?.nodes?.[stepIdx], params.modality);
+    } catch {
+      return false;
+    }
+  }
+
+  // Case 2: Browser tail node authenticated by run_id + client_commit_token
+  if (
+    params.runId &&
+    typeof params.runId === "string" &&
+    params.clientCommitToken &&
+    typeof params.clientCommitToken === "string"
+  ) {
+    const nonceHash = await sha256HexLocal(params.clientCommitToken);
+    const plan = await env.DB.prepare(
+      "SELECT dag_json, commit_state, exec_owner, client_commit_nonce_hash FROM dag_run_plans WHERE user_id = ? AND run_id = ?"
+    )
+      .bind(params.userId, params.runId)
+      .first<{
+        dag_json: string;
+        commit_state: string;
+        exec_owner: string;
+        client_commit_nonce_hash: string | null;
+      }>();
+    if (
+      !plan ||
+      plan.commit_state !== "PENDING" ||
+      plan.exec_owner !== "BROWSER_TAIL" ||
+      plan.client_commit_nonce_hash !== nonceHash
+    ) {
+      return false;
+    }
+    try {
+      const dag = JSON.parse(plan.dag_json);
+      const nodes = Array.isArray(dag?.nodes) ? dag.nodes : [];
+      return nodeCanRunInBrowserWithOutput(nodes[nodes.length - 1], params.modality);
+    } catch {
+      return false;
+    }
+  }
+
+  return false;
+}
+
 export async function handleChatPresign(
   request: Request,
   env: Env,
@@ -136,12 +286,26 @@ export async function handleChatPresign(
   }
   const presignCounterKey = quota.counterKey;
 
-  // 2. Parse request
-  let body: { file_name?: string; file_size?: number; mime_type?: string; modality?: unknown };
-  try {
-    body = await request.json();
-    if (!body || typeof body !== "object") throw new Error("Not an object");
-  } catch (e) {
+  // 2. Parse request with strict size bound (16KB)
+  const parsedPresign = await readJsonWithSizeLimit<{
+    file_name?: string;
+    file_size?: number;
+    mime_type?: string;
+    modality?: unknown;
+  }>(request, 16 * 1024);
+  if (!parsedPresign.ok) {
+    return new Response(
+      JSON.stringify({
+        error: parsedPresign.status === 413 ? "payload_too_large" : "Invalid JSON body"
+      }),
+      {
+        status: parsedPresign.status,
+        headers: { "Content-Type": "application/json" }
+      }
+    );
+  }
+  const body = parsedPresign.data;
+  if (!body || typeof body !== "object") {
     return new Response(JSON.stringify({ error: "Invalid JSON body" }), {
       status: 400,
       headers: { "Content-Type": "application/json" }
@@ -267,26 +431,14 @@ export async function handleChatUpload(
     return new Response("Method not allowed", { status: 405 });
   }
 
-  // 1. Quota check
+  // 1. Query user credits & daily upload quota (zero-credit users may still upload authorized browser outputs)
   const userRow = await env.DB.prepare("SELECT credits FROM users WHERE user_id = ?")
     .bind(session.userId)
     .first<{ credits: number }>();
 
   const credits = userRow?.credits ?? 0;
-  if (credits <= 0) {
-    return new Response(
-      JSON.stringify({
-        error: "insufficient_quota",
-        message: "当前可用积分余额为 0 ⚡，无法上传附件，请先充值额度。"
-      }),
-      {
-        status: 403,
-        headers: { "Content-Type": "application/json" }
-      }
-    );
-  }
 
-  // 1b. Unified per-user daily upload quota check (closes /api/upload/file bypass for NM-AUD-02)
+  // 1b. Unified per-user daily upload quota check
   const uploadQuota = await checkDailyUploadQuota(env, session.userId, ctx);
   if (!uploadQuota.allowed) {
     return new Response(
@@ -301,7 +453,7 @@ export async function handleChatUpload(
     );
   }
 
-  // 2. Enforce streaming byte limit BEFORE buffering multipart FormData into 128MB Worker memory (NM-AUD-02)
+  // 2. Enforce streaming byte limit BEFORE buffering multipart FormData into 128MB Worker memory
   const parsedMultipart = await parseMultipartWithLimit(request, MAX_CHAT_FILE_SIZE + 65536);
   if (!parsedMultipart.ok) {
     if (parsedMultipart.status === 413) {
@@ -354,6 +506,34 @@ export async function handleChatUpload(
     );
   }
 
+  const contentType = normalizeUploadMimeType(file.type);
+  if (credits <= 0) {
+    const rawContToken = formData.get("continuation_token");
+    const rawRunId = formData.get("run_id");
+    const rawCommitToken = formData.get("client_commit_token");
+    const authorizedBrowserOutput = await authorizeZeroCreditBrowserOutputUpload(env, {
+      userId: session.userId,
+      modality,
+      contentType,
+      file,
+      continuationToken: typeof rawContToken === "string" ? rawContToken : null,
+      runId: typeof rawRunId === "string" ? rawRunId : null,
+      clientCommitToken: typeof rawCommitToken === "string" ? rawCommitToken : null
+    });
+    if (!authorizedBrowserOutput) {
+      return new Response(
+        JSON.stringify({
+          error: "insufficient_quota",
+          message: "当前可用积分余额为 0 ⚡，无法上传附件，请先充值额度。"
+        }),
+        {
+          status: 403,
+          headers: { "Content-Type": "application/json" }
+        }
+      );
+    }
+  }
+
   const fileName = sanitizeUploadFilename(file.name, "upload.bin");
   if (!fileName) {
     return new Response(
@@ -369,7 +549,6 @@ export async function handleChatUpload(
   }
   const assetId = crypto.randomUUID();
   const r2Key = `tmp/${session.userId}/${assetId}/${fileName}`;
-  const contentType = normalizeUploadMimeType(file.type);
 
   try {
     if (!(await reserveDailyUploadQuota(env, uploadQuota.counterKey))) {

@@ -1306,9 +1306,27 @@ document.addEventListener('DOMContentLoaded', async () => {
         } else if (fileNameLower.endsWith('.txt') || fileNameLower.endsWith('.md') || fileNameLower.endsWith('.json')) {
           inMemoryText = await file.text();
           modality = 'text_doc';
+        } else {
+          localToast(
+            isEn
+              ? `Unsupported document format "${file.name}". Only PDF, CSV, TXT, JSON, and MD are supported.`
+              : `暂不支持文档格式「${file.name}」，仅支持 PDF、CSV、TXT、JSON、MD。`,
+            'warning'
+          );
+          continue;
         }
 
-        if (inMemoryText && inMemoryText.length > 30000) {
+        if (!inMemoryText || !inMemoryText.trim()) {
+          localToast(
+            isEn
+              ? `Document "${file.name}" has no extractable text content and was skipped.`
+              : `文档「${file.name}」正文为空或无可提取文本，已忽略。`,
+            'warning'
+          );
+          continue;
+        }
+
+        if (inMemoryText.length > 30000) {
           inMemoryText = inMemoryText.slice(0, 30000) + '\n\n[...内容过长，已就地截取前 30,000 字符...]';
           localToast('文本总长超出 30,000 字软限制，已自动就地截断。', 'info');
         }
@@ -6319,6 +6337,15 @@ document.addEventListener('DOMContentLoaded', async () => {
                 const form = new FormData();
                 form.append('file', msg.outputBlob, msg.outputModality === 'image' ? 'result.png' : 'result.wav');
                 form.append('modality', msg.outputModality);
+                if (data.continuation_token) {
+                  form.append('continuation_token', data.continuation_token);
+                }
+                if (data.run_id) {
+                  form.append('run_id', data.run_id);
+                }
+                if (data.client_commit_token) {
+                  form.append('client_commit_token', data.client_commit_token);
+                }
                 try {
                   const res = await fetch('/api/upload/file', {method: 'POST', body: form, signal: window.activeChatAbortController?.signal});
                   if (!res.ok) throw new Error('端侧产物上传失败');

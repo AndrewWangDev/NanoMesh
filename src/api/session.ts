@@ -31,6 +31,32 @@ export class SessionDeletedError extends Error {
   }
 }
 
+export class AssetConflictError extends Error {
+  constructor(message = "资产标识或暂存状态冲突，拒绝覆盖已有资产。") {
+    super(message);
+    this.name = "AssetConflictError";
+  }
+}
+
+export function inferGeneratedAssetExtension(
+  mimeType?: string | null,
+  modality?: string | null
+): string {
+  const mime = (mimeType || "").toLowerCase().split(";")[0].trim();
+  if (mime === "audio/wav" || mime === "audio/x-wav" || mime === "audio/wave") return "wav";
+  if (mime === "audio/mpeg" || mime === "audio/mp3") return "mp3";
+  if (mime === "audio/ogg") return "ogg";
+  if (mime === "audio/webm") return "webm";
+  if (mime === "image/jpeg" || mime === "image/jpg") return "jpg";
+  if (mime === "image/webp") return "webp";
+  if (mime === "image/gif") return "gif";
+  if (mime === "image/png") return "png";
+  if (mime === "text/plain") return "txt";
+  if (modality === "audio") return "wav";
+  if (modality === "text_doc" || modality === "text") return "txt";
+  return "png";
+}
+
 export interface AuthoritativeBranchSummary {
   branch_id: string;
   topic: string;
@@ -293,26 +319,23 @@ export async function acquireSessionExecutionLock(
   const leaseSec = Math.max(30, params.leaseSeconds ?? DEFAULT_EXECUTING_LEASE_SECONDS);
   const lockExpiresAt = new Date(Date.now() + leaseSec * 1000).toISOString();
 
-  const lockRes = await env.DB.prepare(
-    `UPDATE chat_session_states
-     SET active_run_id = ?,
-         active_client_op_id = ?,
-         occupancy_phase = 'EXECUTING',
-         lock_expires_at = ?,
-         updated_at = CURRENT_TIMESTAMP
-     WHERE user_id = ? AND session_id = ?
-       AND deleted_at IS NULL
-       AND (
-         occupancy_phase IS NULL
-         OR (lock_expires_at IS NOT NULL AND datetime(lock_expires_at) <= datetime('now'))
-       )`
-  )
-    .bind(params.runId, params.clientOpId, lockExpiresAt, params.userId, params.sessionId)
-    .run();
-
-  if (lockRes.meta?.changes && lockRes.meta.changes > 0) {
-    // Abort any stale expired PENDING runs from previous crashed leases on this session
-    await env.DB.prepare(
+  const batchRes = await env.DB.batch([
+    env.DB.prepare(
+      `UPDATE chat_session_states
+       SET active_run_id = ?,
+           active_client_op_id = ?,
+           occupancy_phase = 'EXECUTING',
+           lock_expires_at = ?,
+           updated_at = CURRENT_TIMESTAMP
+       WHERE user_id = ? AND session_id = ?
+         AND deleted_at IS NULL
+         AND (
+           occupancy_phase IS NULL
+           OR (lock_expires_at IS NOT NULL AND datetime(lock_expires_at) <= datetime('now'))
+         )`
+    ).bind(params.runId, params.clientOpId, lockExpiresAt, params.userId, params.sessionId),
+    // Atomically abort any stale expired PENDING runs ONLY when Statement 0 actually won the lock
+    env.DB.prepare(
       `UPDATE dag_run_plans
        SET commit_state = 'ABORTED',
            status = 'ABORTED',
@@ -321,10 +344,23 @@ export async function acquireSessionExecutionLock(
            failure_message = '上次运行占用租约已过期，已自动清理。',
            client_commit_nonce_hash = NULL,
            updated_at = CURRENT_TIMESTAMP
-       WHERE user_id = ? AND session_id = ? AND commit_state = 'PENDING' AND run_id != ?`
+       WHERE user_id = ? AND session_id = ? AND commit_state = 'PENDING' AND run_id != ?
+         AND changes() = 1
+         AND EXISTS (
+           SELECT 1 FROM chat_session_states s
+           WHERE s.user_id = ? AND s.session_id = ? AND s.active_run_id = ? AND s.deleted_at IS NULL
+         )`
+    ).bind(
+      params.userId,
+      params.sessionId,
+      params.runId,
+      params.userId,
+      params.sessionId,
+      params.runId
     )
-      .bind(params.userId, params.sessionId, params.runId)
-      .run();
+  ]);
+
+  if (batchRes?.[0]?.meta?.changes && batchRes[0].meta.changes > 0) {
     return { ok: true };
   }
 
@@ -434,6 +470,7 @@ export async function markSessionAwaitingCommit(
            AND EXISTS (
              SELECT 1 FROM chat_session_states
              WHERE user_id = ? AND session_id = ? AND active_run_id = ? AND deleted_at IS NULL
+               AND datetime(lock_expires_at) > datetime('now')
            )`
       ).bind(userId, sessionId, runId, nonceHash, nonceHash, userId, sessionId, runId),
       env.DB.prepare(
@@ -443,7 +480,9 @@ export async function markSessionAwaitingCommit(
              lock_expires_at = ?,
              updated_at = CURRENT_TIMESTAMP
          WHERE user_id = ? AND session_id = ?
-           AND deleted_at IS NULL AND active_run_id = ? AND changes() = 1`
+           AND deleted_at IS NULL AND active_run_id = ?
+           AND datetime(lock_expires_at) > datetime('now')
+           AND changes() = 1`
       ).bind(runId, lockExpiresAt, userId, sessionId, runId)
     ]);
     return batch[0]?.meta.changes === 1 && batch[1]?.meta.changes === 1;
@@ -1108,6 +1147,12 @@ export async function hydrateDocumentTextBodies(
       bindMode !== "DROP" &&
       !a.in_memory_text
     ) {
+      if (row && !row.text_r2_key && !row.in_memory_text) {
+        console.warn(
+          `[SessionState] Skipping legacy text_doc asset without stored body (${a.asset_id}) to avoid permanent 503.`
+        );
+        continue;
+      }
       throw new Error(
         `历史文档【${a.filename || a.asset_id}】正文不可用或已过期，请重新上传后再继续处理。`
       );
@@ -1152,14 +1197,14 @@ export async function claimSessionUploads(
     }
 
     if (!asset.r2_key) {
-      // Shift-Left inline document (no R2 object): mint fresh server asset_id on new uploads to prevent PK spoofing
+      // Shift-Left inline document (no R2 object): mint fresh server asset_id on initial ingestion when colliding with another session or an already committed asset
       if (asset.is_new === true && asset.asset_id !== "virtual-text-asset") {
         const collision = await env.DB.prepare(
-          "SELECT session_id FROM session_assets WHERE user_id = ? AND asset_id = ?"
+          "SELECT session_id, status FROM session_assets WHERE user_id = ? AND asset_id = ?"
         )
           .bind(userId, asset.asset_id)
-          .first<{ session_id: string }>();
-        if (collision && collision.session_id !== sessionId) {
+          .first<{ session_id: string; status: string }>();
+        if (collision && (collision.session_id !== sessionId || collision.status === "COMMITTED")) {
           asset.asset_id = crypto.randomUUID();
         }
       }
@@ -1233,19 +1278,24 @@ export async function claimSessionUploads(
         }
       }
     } else {
-      // Historical reference: verify strictly committed in this (userId, sessionId)
+      // Historical reference: verify strictly COMMITTED in this (userId, sessionId) with matching asset_id
       const existing = await env.DB.prepare(
-        "SELECT asset_id, session_id FROM session_assets WHERE user_id = ? AND r2_key = ?"
+        "SELECT asset_id, session_id, status FROM session_assets WHERE user_id = ? AND r2_key = ?"
       )
         .bind(userId, asset.r2_key)
-        .first<{ asset_id: string; session_id: string }>();
+        .first<{ asset_id: string; session_id: string; status: string }>();
 
-      if (!existing || existing.session_id !== sessionId) {
+      if (
+        !existing ||
+        existing.session_id !== sessionId ||
+        existing.status !== "COMMITTED" ||
+        (asset.asset_id && existing.asset_id !== asset.asset_id)
+      ) {
         return {
           ok: false,
           httpStatus: 403,
           code: "asset_ownership_violation",
-          reason: `安全违规：拒绝跨会话或未经登记引用历史资产 (${asset.r2_key})`
+          reason: `安全违规：拒绝跨会话、未提交或标识不匹配地引用历史资产 (${asset.r2_key})`
         };
       }
     }
@@ -1275,18 +1325,24 @@ export async function verifySessionAssetR2Access(
 
   try {
     const row = await env.DB.prepare(
-      "SELECT user_id, session_id, status FROM session_assets WHERE user_id = ? AND (r2_key = ? OR text_r2_key = ?)"
+      "SELECT user_id, session_id, status, asset_id FROM session_assets WHERE user_id = ? AND (r2_key = ? OR text_r2_key = ?)"
     )
       .bind(userId, asset.r2_key, asset.r2_key)
-      .first<{ user_id: string; session_id: string; status: string }>();
+      .first<{ user_id: string; session_id: string; status: string; asset_id: string }>();
 
     if (!row) {
       return { status: "denied_unowned", reason: "资产对象未在当前会话登记授权" };
     }
-    if (row.session_id === sessionId) {
-      return { status: "allowed" };
+    if (asset.asset_id && row.asset_id !== asset.asset_id) {
+      return { status: "denied_unowned", reason: "资产标识与对象归属记录不匹配" };
     }
-    if (row.session_id === "__UNBOUND__" && asset.is_new === true) {
+    if (row.session_id === sessionId) {
+      if (row.status === "COMMITTED" || asset.is_new === true || row.status === "STAGING") {
+        return { status: "allowed" };
+      }
+      return { status: "denied_unowned", reason: "历史资产尚未提交，拒绝读取" };
+    }
+    if (row.session_id === "__UNBOUND__" && asset.is_new === true && row.status === "UPLOADED") {
       return { status: "allowed" };
     }
     return { status: "denied_unowned", reason: `禁止跨会话读取资产 (${row.session_id})` };
@@ -1390,6 +1446,7 @@ export async function registerStagingGeneratedAsset(
   }
 ): Promise<void> {
   if (!env?.DB) throw new StorageUnavailableError();
+  const ext = inferGeneratedAssetExtension(params.mimeType, params.modality);
   const res = await env.DB.prepare(
     `INSERT INTO session_assets
      (asset_id, session_id, user_id, branch_id, commit_id, filename, modality, mime_type, file_size, r2_key, text_r2_key, origin, introduced_round, status, summary_snippet)
@@ -1403,7 +1460,7 @@ export async function registerStagingGeneratedAsset(
       params.assetId,
       params.sessionId,
       params.userId,
-      `${params.assetId}.bin`,
+      `${params.assetId}.${ext}`,
       params.modality,
       params.mimeType,
       Math.max(0, Math.floor(params.fileSize || 0)),
@@ -1416,6 +1473,79 @@ export async function registerStagingGeneratedAsset(
 
   if (!res.meta?.changes || res.meta.changes === 0) {
     throw new SessionDeletedError("会话已删除或不存在，中止写入临时对象。");
+  }
+}
+
+export async function stageOversizedUploadedDocumentText(
+  env: Env,
+  params: {
+    userId: string;
+    sessionId: string;
+    assetId: string;
+    filename: string;
+    mimeType: string;
+    textR2Key: string;
+    sourceDigest: string;
+    fileSize: number;
+    introducedRound: number;
+  }
+): Promise<void> {
+  if (!env?.DB) throw new StorageUnavailableError();
+  const res = await env.DB.prepare(
+    `INSERT INTO session_assets
+     (asset_id, session_id, user_id, branch_id, commit_id, filename, modality, mime_type, file_size, r2_key, source_digest, text_r2_key, origin, introduced_round, status, summary_snippet)
+     SELECT ?, ?, ?, NULL, NULL, ?, 'text_doc', ?, ?, '', ?, ?, 'upload', ?, 'STAGING', ?
+     WHERE EXISTS (
+       SELECT 1 FROM chat_session_states s
+       WHERE s.user_id = ? AND s.session_id = ? AND s.deleted_at IS NULL
+     )
+     ON CONFLICT(user_id, asset_id) DO UPDATE SET
+       filename = excluded.filename,
+       mime_type = excluded.mime_type,
+       file_size = excluded.file_size,
+       source_digest = excluded.source_digest,
+       text_r2_key = excluded.text_r2_key,
+       introduced_round = excluded.introduced_round,
+       status = 'STAGING',
+       summary_snippet = excluded.summary_snippet
+     WHERE session_assets.user_id = excluded.user_id
+       AND session_assets.session_id = excluded.session_id
+       AND session_assets.origin = 'upload'
+       AND (
+         (session_assets.status = 'UPLOADED' AND session_assets.text_r2_key IS NULL)
+         OR (
+           session_assets.status = 'STAGING'
+           AND session_assets.text_r2_key = excluded.text_r2_key
+           AND session_assets.source_digest = excluded.source_digest
+         )
+       )`
+  )
+    .bind(
+      params.assetId,
+      params.sessionId,
+      params.userId,
+      params.filename || params.assetId,
+      params.mimeType || "text/plain",
+      Math.max(0, Math.floor(params.fileSize || 0)),
+      params.sourceDigest,
+      params.textR2Key,
+      Math.max(1, Math.floor(params.introducedRound || 1)),
+      params.filename || params.assetId,
+      params.userId,
+      params.sessionId
+    )
+    .run();
+
+  if (!res.meta?.changes || res.meta.changes === 0) {
+    const stateRow = await env.DB.prepare(
+      "SELECT deleted_at FROM chat_session_states WHERE user_id = ? AND session_id = ?"
+    )
+      .bind(params.userId, params.sessionId)
+      .first<{ deleted_at: string | null }>();
+    if (!stateRow || stateRow.deleted_at) {
+      throw new SessionDeletedError("会话已删除或不存在，中止写入大文档暂存对象。");
+    }
+    throw new AssetConflictError("大文档暂存记录与既有资产冲突，拒绝覆盖写入。");
   }
 }
 
@@ -1764,8 +1894,217 @@ export async function claimCloudFailoverOwnership(
   return !!(res.meta?.changes && res.meta.changes > 0);
 }
 
+export const HANDSHAKE_CLAIM_LEASE_SECONDS = 120;
+export const MAX_HANDSHAKE_CLAIM_ATTEMPTS = 3;
+
+export async function claimContinuationHandshake(
+  env: Env,
+  params: {
+    userId: string;
+    sessionId: string;
+    handshakeId: string;
+    leaseSeconds?: number;
+  }
+): Promise<
+  | { ok: true; claimToken: string }
+  | { ok: false; reason: "in_progress" | "attempts_exceeded" | "unavailable" }
+> {
+  if (!env?.DB) throw new StorageUnavailableError();
+  const claimToken = crypto.randomUUID();
+  const leaseSec = Math.max(30, params.leaseSeconds ?? HANDSHAKE_CLAIM_LEASE_SECONDS);
+  const claimExpiresAt = new Date(Date.now() + leaseSec * 1000).toISOString();
+
+  const updateRes = await env.DB.prepare(
+    `UPDATE dag_handshakes
+     SET claim_token = ?,
+         claim_expires_at = ?,
+         claim_attempts = COALESCE(claim_attempts, 0) + 1
+     WHERE handshake_id = ? AND user_id = ? AND session_id = ?
+       AND status = 'ISSUED'
+       AND datetime(expires_at) > datetime('now')
+       AND COALESCE(claim_attempts, 0) < ?
+       AND (claim_expires_at IS NULL OR datetime(claim_expires_at) <= datetime('now'))`
+  )
+    .bind(
+      claimToken,
+      claimExpiresAt,
+      params.handshakeId,
+      params.userId,
+      params.sessionId,
+      MAX_HANDSHAKE_CLAIM_ATTEMPTS
+    )
+    .run();
+
+  if (updateRes.meta?.changes && updateRes.meta.changes > 0) {
+    return { ok: true, claimToken };
+  }
+
+  const row = await env.DB.prepare(
+    `SELECT status, expires_at, claim_expires_at, COALESCE(claim_attempts, 0) AS claim_attempts
+     FROM dag_handshakes
+     WHERE handshake_id = ? AND user_id = ? AND session_id = ?`
+  )
+    .bind(params.handshakeId, params.userId, params.sessionId)
+    .first<{
+      status: string;
+      expires_at: string;
+      claim_expires_at: string | null;
+      claim_attempts: number;
+    }>();
+
+  const expMs = parseUtcTimestampMs(row?.expires_at);
+  if (!row || row.status !== "ISSUED" || (expMs !== null && expMs <= Date.now())) {
+    return { ok: false, reason: "unavailable" };
+  }
+  if (Number(row.claim_attempts) >= MAX_HANDSHAKE_CLAIM_ATTEMPTS) {
+    return { ok: false, reason: "attempts_exceeded" };
+  }
+  const claimExpMs = parseUtcTimestampMs(row.claim_expires_at);
+  if (claimExpMs !== null && claimExpMs > Date.now()) {
+    return { ok: false, reason: "in_progress" };
+  }
+  return { ok: false, reason: "unavailable" };
+}
+
+export async function renewContinuationHandshakeClaim(
+  env: Env,
+  params: {
+    userId: string;
+    handshakeId: string;
+    claimToken: string;
+    leaseSeconds?: number;
+  }
+): Promise<boolean> {
+  if (!env?.DB) return false;
+  const leaseSec = Math.max(30, params.leaseSeconds ?? HANDSHAKE_CLAIM_LEASE_SECONDS);
+  const claimExpiresAt = new Date(Date.now() + leaseSec * 1000).toISOString();
+  const res = await env.DB.prepare(
+    `UPDATE dag_handshakes
+     SET claim_expires_at = ?
+     WHERE handshake_id = ? AND user_id = ?
+       AND status = 'ISSUED'
+       AND claim_token = ?
+       AND claim_expires_at IS NOT NULL
+       AND datetime(claim_expires_at) > datetime('now')
+       AND datetime(expires_at) > datetime('now')`
+  )
+    .bind(claimExpiresAt, params.handshakeId, params.userId, params.claimToken)
+    .run();
+  return !!(res.meta?.changes && res.meta.changes > 0);
+}
+
+export async function releaseContinuationHandshakeClaim(
+  env: Env,
+  params: {
+    userId: string;
+    handshakeId: string;
+    claimToken: string;
+  }
+): Promise<boolean> {
+  if (!env?.DB) return false;
+  const res = await env.DB.prepare(
+    `UPDATE dag_handshakes
+     SET claim_token = NULL,
+         claim_expires_at = NULL
+     WHERE handshake_id = ? AND user_id = ?
+       AND status = 'ISSUED'
+       AND claim_token = ?`
+  )
+    .bind(params.handshakeId, params.userId, params.claimToken)
+    .run();
+  return !!(res.meta?.changes && res.meta.changes > 0);
+}
+
+export async function abortClaimedContinuationHandshake(
+  env: Env,
+  params: {
+    userId: string;
+    sessionId: string;
+    runId?: string;
+    handshakeId: string;
+    claimToken: string;
+    outcome: "FAILED" | "ABORTED";
+    failureStatus: number;
+    failureCode: string;
+    failureMessage: string;
+  }
+): Promise<boolean> {
+  if (!env?.DB) return false;
+  try {
+    const statements: D1PreparedStatement[] = [
+      env.DB.prepare(
+        `UPDATE dag_handshakes
+         SET status = 'ABORTED',
+             claim_token = NULL,
+             claim_expires_at = NULL
+         WHERE handshake_id = ? AND user_id = ? AND session_id = ?
+           AND status = 'ISSUED'
+           AND claim_token = ?
+           AND claim_expires_at IS NOT NULL
+           AND datetime(claim_expires_at) > datetime('now')`
+      ).bind(params.handshakeId, params.userId, params.sessionId, params.claimToken)
+    ];
+
+    if (params.runId) {
+      statements.push(
+        env.DB.prepare(
+          `UPDATE dag_run_plans
+           SET commit_state = ?,
+               status = ?,
+               failure_status = ?,
+               failure_code = ?,
+               failure_message = ?,
+               client_commit_nonce_hash = NULL,
+               updated_at = CURRENT_TIMESTAMP
+           WHERE user_id = ? AND session_id = ? AND run_id = ?
+             AND commit_state = 'PENDING'
+             AND changes() = 1`
+        ).bind(
+          params.outcome,
+          params.outcome,
+          params.failureStatus,
+          params.failureCode,
+          params.failureMessage,
+          params.userId,
+          params.sessionId,
+          params.runId
+        )
+      );
+      statements.push(
+        env.DB.prepare(
+          `UPDATE chat_session_states
+           SET active_run_id = NULL,
+               active_client_op_id = NULL,
+               occupancy_phase = NULL,
+               lock_expires_at = NULL,
+               updated_at = CURRENT_TIMESTAMP
+           WHERE user_id = ? AND session_id = ? AND active_run_id = ? AND deleted_at IS NULL
+             AND EXISTS (
+               SELECT 1 FROM dag_run_plans p
+               WHERE p.user_id = ? AND p.session_id = ? AND p.run_id = ?
+                 AND p.commit_state IN ('FAILED', 'ABORTED')
+             )`
+        ).bind(
+          params.userId,
+          params.sessionId,
+          params.runId,
+          params.userId,
+          params.sessionId,
+          params.runId
+        )
+      );
+    }
+
+    const batchRes = await env.DB.batch(statements);
+    return !!(batchRes?.[0]?.meta?.changes && batchRes[0].meta.changes > 0);
+  } catch (err) {
+    console.error("[SessionState] abortClaimedContinuationHandshake failed:", err);
+    return false;
+  }
+}
+
 /**
- * Records per-stage idempotent compute billing settlement inside a D1 batch (REV-03).
+ * Records per-stage idempotent compute billing reservation inside D1 with trigger enforcement.
  */
 export async function reservePhaseCredits(
   env: Env,
@@ -1776,11 +2115,12 @@ export async function reservePhaseCredits(
   amount: number,
   handshakeId?: string,
   takeoverSessionId?: string,
-  resumeSessionId?: string
+  resumeSessionId?: string,
+  handshakeClaimToken?: string
 ): Promise<"reserved" | "insufficient_quota" | "conflict"> {
   try {
     const result = await env.DB.prepare(
-      "INSERT INTO phase_reservations (user_id, run_id, phase, operation_id, amount, handshake_id, takeover_session_id, resume_session_id, resume_lock_expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(user_id, run_id, phase, operation_id) DO NOTHING"
+      "INSERT INTO phase_reservations (user_id, run_id, phase, operation_id, amount, handshake_id, takeover_session_id, resume_session_id, resume_lock_expires_at, handshake_claim_token) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(user_id, run_id, phase, operation_id) DO NOTHING"
     )
       .bind(
         userId,
@@ -1793,7 +2133,8 @@ export async function reservePhaseCredits(
         resumeSessionId ?? null,
         resumeSessionId
           ? new Date(Date.now() + DEFAULT_EXECUTING_LEASE_SECONDS * 1000).toISOString()
-          : null
+          : null,
+        handshakeClaimToken ?? null
       )
       .run();
     return result.meta.changes ? "reserved" : "conflict";
@@ -1840,35 +2181,55 @@ export async function settleRunBillingPhase(
       ).bind(...key, actualCost, reservedCredits, ...gateArgs)
     ];
     const refundDelta = reservedCredits - actualCost;
-    if (refundDelta > 0) {
-      statements.push(
-        env.DB.prepare(
-          `UPDATE users SET credits = credits + ? WHERE user_id = ? AND ${pending}`
-        ).bind(refundDelta, userId, ...gateArgs)
-      );
-    } else if (refundDelta < 0) {
+    const detailText = params.detailLabel || `执行模板: ${params.templateNameZh}`;
+    if (refundDelta < 0) {
+      const extraDue = Math.abs(refundDelta);
+      // Compute actual charged amount and post-deduction balance atomically inside the same D1 batch
+      // BEFORE updating users.credits, so concurrent settlements never read a stale balance.
+      if (actualCost > 0) {
+        statements.push(
+          env.DB.prepare(
+            `INSERT INTO credit_ledger
+             (ledger_id, user_id, category, amount, balance, title, detail, related_id, created_at)
+             SELECT ?, ?, 'compute_cost', -(? + MIN(?, COALESCE(u.credits, 0))), MAX(0, COALESCE(u.credits, 0) - ?), 'DAG智能编排调用', ?, ?, datetime('now')
+             FROM users u
+             WHERE u.user_id = ? AND ${pending}`
+          ).bind(
+            crypto.randomUUID(),
+            userId,
+            reservedCredits,
+            extraDue,
+            extraDue,
+            detailText,
+            runId,
+            userId,
+            ...gateArgs
+          )
+        );
+      }
       statements.push(
         env.DB.prepare(
           `UPDATE users SET credits = MAX(0, credits - ?) WHERE user_id = ? AND ${pending}`
-        ).bind(Math.abs(refundDelta), userId, ...gateArgs)
+        ).bind(extraDue, userId, ...gateArgs)
       );
-    }
-    if (actualCost > 0) {
-      statements.push(
-        env.DB.prepare(
-          `INSERT INTO credit_ledger
-           (ledger_id, user_id, category, amount, balance, title, detail, created_at)
-           SELECT ?, ?, 'compute_cost', ?, (SELECT credits FROM users WHERE user_id = ?), 'DAG智能编排调用', ?, datetime('now')
-           WHERE ${pending}`
-        ).bind(
-          crypto.randomUUID(),
-          userId,
-          -actualCost,
-          userId,
-          params.detailLabel || `执行模板: ${params.templateNameZh}`,
-          ...gateArgs
-        )
-      );
+    } else {
+      if (refundDelta > 0) {
+        statements.push(
+          env.DB.prepare(
+            `UPDATE users SET credits = credits + ? WHERE user_id = ? AND ${pending}`
+          ).bind(refundDelta, userId, ...gateArgs)
+        );
+      }
+      if (actualCost > 0) {
+        statements.push(
+          env.DB.prepare(
+            `INSERT INTO credit_ledger
+             (ledger_id, user_id, category, amount, balance, title, detail, related_id, created_at)
+             SELECT ?, ?, 'compute_cost', ?, (SELECT credits FROM users WHERE user_id = ?), 'DAG智能编排调用', ?, ?, datetime('now')
+             WHERE ${pending}`
+          ).bind(crypto.randomUUID(), userId, -actualCost, userId, detailText, runId, ...gateArgs)
+        );
+      }
     }
     await env.DB.batch(statements);
     return true;
@@ -1946,16 +2307,38 @@ export async function getBillingQueueStatus(env: Env) {
 }
 
 export async function retryPendingBillingSettlements(env: Env) {
-  // Give abandoned reservations the existing one-day grace period. Browser
-  // tails without a reservation can close once their execution lease expires.
+  // Close abandoned PENDING runs once their lease, recovery grace window, and any active handshakes have expired.
   await env.DB.prepare(
     `UPDATE dag_run_plans AS p SET commit_state='ABORTED', status='ABORTED',
        failure_code='session_lock_expired', failure_status=409, client_commit_nonce_hash=NULL,
        updated_at=CURRENT_TIMESTAMP
      WHERE p.commit_state='PENDING'
        AND (
-         EXISTS (SELECT 1 FROM phase_reservations r WHERE r.user_id=p.user_id AND r.run_id=p.run_id
-           GROUP BY r.run_id HAVING datetime(MAX(r.created_at))<datetime('now','-1 day'))
+         (
+           EXISTS (SELECT 1 FROM phase_reservations r WHERE r.user_id=p.user_id AND r.run_id=p.run_id)
+           AND (
+             EXISTS (
+               SELECT 1 FROM phase_reservations r
+               WHERE r.user_id=p.user_id AND r.run_id=p.run_id
+               GROUP BY r.run_id
+               HAVING datetime(MAX(r.created_at)) < datetime('now', '-1 day')
+             )
+             OR (
+               NOT EXISTS (
+                 SELECT 1 FROM chat_session_states s
+                 WHERE s.user_id=p.user_id AND s.session_id=p.session_id AND s.active_run_id=p.run_id
+                   AND s.deleted_at IS NULL
+                   AND datetime(s.lock_expires_at, '+15 minutes') > datetime('now')
+               )
+               AND NOT EXISTS (
+                 SELECT 1 FROM dag_handshakes h
+                 WHERE h.user_id=p.user_id AND h.session_id=p.session_id AND h.status='ISSUED'
+                   AND datetime(h.expires_at, '+5 minutes') > datetime('now')
+               )
+               AND datetime(COALESCE(p.updated_at, p.created_at), '+15 minutes') <= datetime('now')
+             )
+           )
+         )
          OR (
            p.exec_owner='BROWSER_TAIL' AND p.status='RUNNING'
            AND NOT EXISTS (SELECT 1 FROM phase_reservations r WHERE r.user_id=p.user_id AND r.run_id=p.run_id)
@@ -2303,25 +2686,28 @@ export async function commitAuthoritativeSessionTurn(
       { inlineText: string | null; textR2Key: string | null; sourceDigest: string }
     >();
     const DOC_INLINE_MAX_BYTES = 16 * 1024;
+    const effRoundIndex = Math.max(1, Number(envelope.round_index || 1));
     for (const a of introducedAssets) {
       if (a.in_memory_text && a.asset_id !== "virtual-text-asset") {
         const digest = await sha256Hex(a.in_memory_text);
         const textBytes = new TextEncoder().encode(a.in_memory_text);
         if (textBytes.byteLength > DOC_INLINE_MAX_BYTES && env.R2) {
           const cleanSess = sessionId.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64);
-          const textR2Key = `tmp/${userId}/docs/${cleanSess}/${a.asset_id}.txt`;
-          await registerStagingGeneratedAsset(env, {
+          const textR2Key = `tmp/${userId}/docs/${cleanSess}/${a.asset_id}_${runId}_${digest}.txt`;
+          await stageOversizedUploadedDocumentText(env, {
             userId,
             sessionId,
             assetId: a.asset_id,
-            modality: "text_doc",
+            filename: a.filename || a.asset_id,
             mimeType: a.mime_type || "text/plain",
             textR2Key,
-            fileSize: textBytes.byteLength
+            sourceDigest: digest,
+            fileSize: textBytes.byteLength,
+            introducedRound: effRoundIndex
           });
           await env.R2.put(textR2Key, textBytes, {
             httpMetadata: { contentType: "text/plain; charset=utf-8" },
-            customMetadata: { userId, sessionId, assetId: a.asset_id }
+            customMetadata: { userId, sessionId, assetId: a.asset_id, runId }
           });
           docTextStorageMap.set(a.asset_id, {
             inlineText: null,
@@ -2345,7 +2731,49 @@ export async function commitAuthoritativeSessionTurn(
     const expectedParentForGate = intentOp === "DETACH_RESET" ? null : effExpectedParent;
     const expectedRevForGate = effExpectedBaseRev ?? 1;
 
-    // Stmt 0: Per-attempt CAS write gate verifying run PENDING + exec_owner + nonce + not deleted + active occupancy owner + branch head / base revision
+    // Build per-asset precondition clauses for Stmt 0 so any asset conflict aborts the entire CAS batch atomically (<= 100 D1 bind params).
+    const introducedAssetsForCommit = effIsReRun
+      ? []
+      : introducedAssets.filter(
+          (a) => (a.r2_key || a.asset_id) && a.asset_id !== "virtual-text-asset"
+        );
+    const assetGateClauses: string[] = [];
+    const assetGateBinds: unknown[] = [];
+    for (const a of introducedAssetsForCommit) {
+      const docStorage = docTextStorageMap.get(a.asset_id);
+      if (docStorage?.textR2Key) {
+        assetGateClauses.push(
+          `AND EXISTS (
+             SELECT 1 FROM session_assets sa
+             WHERE sa.user_id = chat_session_states.user_id
+               AND sa.session_id = chat_session_states.session_id
+               AND sa.asset_id = ?
+               AND sa.origin = 'upload'
+               AND sa.status = 'STAGING'
+               AND sa.text_r2_key = ?
+               AND sa.source_digest = ?
+           )`
+        );
+        assetGateBinds.push(a.asset_id, docStorage.textR2Key, docStorage.sourceDigest);
+      } else {
+        assetGateClauses.push(
+          `AND NOT EXISTS (
+             SELECT 1 FROM session_assets sa
+             WHERE sa.user_id = chat_session_states.user_id
+               AND sa.asset_id = ?
+               AND (
+                 sa.status = 'COMMITTED'
+                 OR (sa.session_id != chat_session_states.session_id AND sa.session_id != '__UNBOUND__')
+                 OR sa.origin != 'upload'
+                 OR (sa.status = 'STAGING' AND sa.text_r2_key IS NOT NULL)
+               )
+           )`
+        );
+        assetGateBinds.push(a.asset_id);
+      }
+    }
+
+    // Stmt 0: Per-attempt CAS write gate verifying run PENDING + exec_owner + nonce + not deleted + valid unexpired occupancy owner + branch head / base revision + introduced asset preconditions
     statements.push(
       env.DB.prepare(
         `UPDATE chat_session_states
@@ -2379,7 +2807,12 @@ export async function commitAuthoritativeSessionTurn(
                 WHERE b.user_id = ? AND b.session_id = ? AND b.branch_id = ?), ''
              ) = COALESCE(?, ''))
            )
-           AND (active_run_id IS NULL OR active_run_id = ?)`
+           AND active_run_id = ?
+           AND (
+             (occupancy_phase = 'EXECUTING' AND (lock_expires_at IS NULL OR datetime(lock_expires_at) > datetime('now')))
+             OR occupancy_phase = 'AWAITING_COMMIT'
+           )
+           ${assetGateClauses.join("\n           ")}`
       ).bind(
         effIsReRun ? 1 : 0,
         targetBranchId,
@@ -2402,7 +2835,8 @@ export async function commitAuthoritativeSessionTurn(
         sessionId,
         targetBranchId,
         expectedParentForGate || "",
-        runId
+        runId,
+        ...assetGateBinds
       )
     );
 
@@ -2466,6 +2900,7 @@ export async function commitAuthoritativeSessionTurn(
         ? snapshot.commits[effBaseCommitId]?.branch_id || targetBranchId
         : targetBranchId;
       const gmCommit = effIsReRun ? effBaseCommitId || runId : runId;
+      const gmExt = inferGeneratedAssetExtension(gm.mime_type, gm.modality);
       statements.push(
         env.DB.prepare(
           `INSERT INTO session_assets
@@ -2476,8 +2911,15 @@ export async function commitAuthoritativeSessionTurn(
              session_id = excluded.session_id,
              branch_id = excluded.branch_id,
              commit_id = excluded.commit_id,
+             filename = CASE
+               WHEN session_assets.filename IS NULL OR session_assets.filename = '' OR session_assets.filename LIKE '%.bin'
+               THEN excluded.filename
+               ELSE session_assets.filename
+             END,
+             mime_type = excluded.mime_type,
              r2_key = excluded.r2_key,
              source_digest = excluded.source_digest,
+             introduced_round = excluded.introduced_round,
              status = 'COMMITTED',
              summary_snippet = excluded.summary_snippet
            WHERE session_assets.user_id = excluded.user_id
@@ -2488,7 +2930,7 @@ export async function commitAuthoritativeSessionTurn(
           userId,
           gmBranch,
           gmCommit,
-          `${gm.asset_id}.png`,
+          `${gm.asset_id}.${gmExt}`,
           gm.modality,
           gm.mime_type,
           gm.file_size,
@@ -2514,15 +2956,18 @@ export async function commitAuthoritativeSessionTurn(
         };
       }
       const nextRev = expectedRevForGate + 1;
+      // Record current revision's authoritative generated assets on the commit
+      const nextCommitGeneratedAssetIds = Array.from(new Set(generatedAssetIds));
       statements.push(
         env.DB.prepare(
           `UPDATE session_commits
-           SET revision = ?, template_id = ?, output_summary = ?
+           SET revision = ?, template_id = ?, output_summary = ?, generated_asset_ids_json = ?
            WHERE user_id = ? AND session_id = ? AND commit_id = ? AND revision = ? AND ${gateSubquery}`
         ).bind(
           nextRev,
           dag.template?.template_id || baseCommit.template_id || null,
           summaryText || baseCommit.output_summary,
+          JSON.stringify(nextCommitGeneratedAssetIds),
           userId,
           sessionId,
           effBaseCommitId,
@@ -2533,18 +2978,31 @@ export async function commitAuthoritativeSessionTurn(
         )
       );
 
-      if (summaryText) {
+      // Union new revision's generated assets into the branch lineage while preserving prior revisions
+      const existingBranch = snapshot.branches[baseCommit.branch_id];
+      const existingLineage = Array.isArray(existingBranch?.lineage_asset_ids)
+        ? existingBranch.lineage_asset_ids
+        : [];
+      const mergedLineage = Array.from(
+        new Set([...existingLineage, ...nextCommitGeneratedAssetIds])
+      );
+
+      if (summaryText || nextCommitGeneratedAssetIds.length > 0) {
         statements.push(
           env.DB.prepare(
             `UPDATE session_branches
-             SET last_summary = ?, updated_at = CURRENT_TIMESTAMP
-             WHERE user_id = ? AND session_id = ? AND branch_id = ? AND head_commit_id = ? AND ${gateSubquery}`
+             SET last_summary = CASE WHEN head_commit_id = ? AND ? != '' THEN ? ELSE last_summary END,
+                 lineage_asset_ids = ?,
+                 updated_at = CURRENT_TIMESTAMP
+             WHERE user_id = ? AND session_id = ? AND branch_id = ? AND ${gateSubquery}`
           ).bind(
+            effBaseCommitId,
             summaryText,
+            summaryText,
+            JSON.stringify(mergedLineage),
             userId,
             sessionId,
             baseCommit.branch_id,
-            effBaseCommitId,
             userId,
             sessionId,
             attemptId
@@ -2588,13 +3046,26 @@ export async function commitAuthoritativeSessionTurn(
                session_id = excluded.session_id,
                branch_id = excluded.branch_id,
                commit_id = excluded.commit_id,
+               filename = excluded.filename,
+               origin = 'upload',
+               introduced_round = excluded.introduced_round,
                source_digest = excluded.source_digest,
                status = 'COMMITTED',
                summary_snippet = excluded.summary_snippet,
                in_memory_text = COALESCE(excluded.in_memory_text, session_assets.in_memory_text),
                text_r2_key = COALESCE(excluded.text_r2_key, session_assets.text_r2_key)
              WHERE session_assets.user_id = excluded.user_id
-               AND (session_assets.session_id = excluded.session_id OR session_assets.session_id = '__UNBOUND__')`
+               AND (session_assets.session_id = excluded.session_id OR session_assets.session_id = '__UNBOUND__')
+               AND session_assets.origin = 'upload'
+               AND (
+                 (session_assets.status = 'UPLOADED' AND session_assets.text_r2_key IS NULL)
+                 OR (
+                   session_assets.status = 'STAGING'
+                   AND excluded.text_r2_key IS NOT NULL
+                   AND session_assets.text_r2_key = excluded.text_r2_key
+                   AND session_assets.source_digest = excluded.source_digest
+                 )
+               )`
           ).bind(
             a.asset_id,
             sessionId,
@@ -2773,6 +3244,14 @@ export async function commitAuthoritativeSessionTurn(
         message: err.message
       };
     }
+    if (err instanceof AssetConflictError) {
+      return {
+        ok: false,
+        code: "conflicting_payload",
+        retryable: false,
+        message: err.message
+      };
+    }
     console.error("[SessionState] commitAuthoritativeSessionTurn failed:", err);
     return {
       ok: false,
@@ -2892,10 +3371,21 @@ export async function tombstoneAndPurgeSession(
     WHERE s.user_id = ? AND s.session_id = ? AND s.deleted_at IS NOT NULL
   )`;
 
+  const noUnsettledBillingGate = `NOT EXISTS (
+    SELECT 1 FROM phase_reservations r
+    INNER JOIN dag_run_plans p ON p.user_id = r.user_id AND p.run_id = r.run_id
+    WHERE p.user_id = ? AND p.session_id = ?
+  ) AND NOT EXISTS (
+    SELECT 1 FROM pending_billing_settlements q
+    INNER JOIN dag_run_plans p ON p.user_id = q.user_id AND p.run_id = q.run_id
+    WHERE p.user_id = ? AND p.session_id = ?
+  )`;
+
   const batchResults = await env.DB.batch([
     env.DB.prepare(
       `INSERT INTO chat_session_states (session_id, user_id, active_branch_id, version, last_tx_attempt_id, active_run_id, active_client_op_id, occupancy_phase, lock_expires_at, deleted_at, updated_at)
-       VALUES (?, ?, 'main', 1, NULL, NULL, NULL, NULL, NULL, datetime('now'), CURRENT_TIMESTAMP)
+       SELECT ?, ?, 'main', 1, NULL, NULL, NULL, NULL, NULL, datetime('now'), CURRENT_TIMESTAMP
+       WHERE ${noUnsettledBillingGate}
        ON CONFLICT(user_id, session_id) DO UPDATE SET
          version = version + 1,
          last_tx_attempt_id = NULL,
@@ -2909,8 +3399,20 @@ export async function tombstoneAndPurgeSession(
          AND (
            chat_session_states.occupancy_phase IS NULL
            OR (chat_session_states.lock_expires_at IS NOT NULL AND datetime(chat_session_states.lock_expires_at) <= datetime('now'))
-         )`
-    ).bind(targetSessionId, userId),
+         )
+         AND ${noUnsettledBillingGate}`
+    ).bind(
+      targetSessionId,
+      userId,
+      userId,
+      targetSessionId,
+      userId,
+      targetSessionId,
+      userId,
+      targetSessionId,
+      userId,
+      targetSessionId
+    ),
     env.DB.prepare(
       `INSERT INTO pending_r2_deletions (delete_id, user_id, session_id, r2_key)
        SELECT lower(hex(randomblob(16))), user_id, session_id, r2_key
@@ -2934,9 +3436,7 @@ export async function tombstoneAndPurgeSession(
     env.DB.prepare(
       `DELETE FROM session_assets WHERE user_id = ? AND session_id = ? AND ${deletedGate}`
     ).bind(userId, targetSessionId, userId, targetSessionId),
-    env.DB.prepare(
-      `DELETE FROM run_billing_settlements WHERE user_id = ? AND ${deletedGate} AND run_id IN (SELECT run_id FROM dag_run_plans WHERE user_id = ? AND session_id = ?) AND NOT EXISTS (SELECT 1 FROM pending_billing_settlements q WHERE q.user_id = run_billing_settlements.user_id AND q.run_id = run_billing_settlements.run_id AND q.phase = run_billing_settlements.phase)`
-    ).bind(userId, userId, targetSessionId, userId, targetSessionId),
+    // Retain run_billing_settlements permanently on session deletion to preserve financial idempotency
     env.DB.prepare(
       `DELETE FROM dag_run_plans WHERE user_id = ? AND session_id = ? AND ${deletedGate}`
     ).bind(userId, targetSessionId, userId, targetSessionId),
@@ -2966,13 +3466,34 @@ export async function tombstoneAndPurgeSession(
         active_run_id: string | null;
       }>();
 
-    if (!curState?.deleted_at && curState?.occupancy_phase) {
-      return {
-        deleted: false,
-        busy: true,
-        occupancyPhase: curState.occupancy_phase,
-        activeRunId: curState.active_run_id || null
-      };
+    if (!curState?.deleted_at) {
+      if (curState?.occupancy_phase) {
+        return {
+          deleted: false,
+          busy: true,
+          occupancyPhase: curState.occupancy_phase,
+          activeRunId: curState.active_run_id || null
+        };
+      }
+      const unsettled = await env.DB.prepare(
+        `SELECT p.run_id FROM dag_run_plans p
+         WHERE p.user_id = ? AND p.session_id = ?
+           AND (
+             EXISTS (SELECT 1 FROM phase_reservations r WHERE r.user_id = p.user_id AND r.run_id = p.run_id)
+             OR EXISTS (SELECT 1 FROM pending_billing_settlements q WHERE q.user_id = p.user_id AND q.run_id = p.run_id)
+           )
+         LIMIT 1`
+      )
+        .bind(userId, targetSessionId)
+        .first<{ run_id: string }>();
+      if (unsettled) {
+        return {
+          deleted: false,
+          busy: true,
+          occupancyPhase: "BILLING_PENDING",
+          activeRunId: unsettled.run_id
+        };
+      }
     }
   }
 
@@ -3095,10 +3616,11 @@ export async function handleGetSessionRunResult(
       } | null>(run.tail_result_json, null);
       if (typeof tail?.finalOutput !== "string")
         return respond({ error: "run_result_unavailable" }, 503);
-      const commit = snapshot.commits[run.run_id];
+      const baseCommit = snapshot.commits[run.base_commit_id || run.run_id];
+      const exactRunCommit = !run.base_commit_id ? snapshot.commits[run.run_id] : undefined;
       const ids = new Set(
         tail.generatedAssetIds ?? [
-          ...(commit?.generated_asset_ids || []),
+          ...(exactRunCommit?.generated_asset_ids || []),
           ...(tail.generatedMedia || []).map((asset) => asset.asset_id)
         ]
       );
@@ -3109,7 +3631,7 @@ export async function handleGetSessionRunResult(
         status: "committed",
         run_id: run.run_id,
         base_run_id: run.base_commit_id || run.run_id,
-        round_index: Number(run.round_index || commit?.round_index || 1),
+        round_index: Number(run.round_index || baseCommit?.round_index || 1),
         revision: run.base_commit_id ? Number(run.expected_base_revision || 1) + 1 : 1,
         user_prompt: run.user_prompt,
         final_output: tail.finalOutput,

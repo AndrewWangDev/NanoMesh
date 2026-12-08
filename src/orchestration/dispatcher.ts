@@ -3596,16 +3596,27 @@ export async function executeDAGStream(
       const cancellationSettlement = options.hasPreDeducted
         ? settlePhase(cancelActualCost, `中途断开连接算力保底扣费 (工序: ${dag.template.name_zh})`)
         : phaseSettlement;
-      if (!isStreamSettledOrHandedOver && options.onFinishWithoutCommit) {
+      let cancelSettleStatus: "settled" | "pending" | "unconfirmed" | undefined;
+      if (cancellationSettlement) {
+        cancelSettleStatus = await cancellationSettlement;
+      }
+      if (
+        !isStreamSettledOrHandedOver &&
+        options.onFinishWithoutCommit &&
+        !(cancelSettleStatus === "unconfirmed" && cancelActualCost > 0)
+      ) {
         await options.onFinishWithoutCommit({
           outcome: "ABORTED",
           failureStatus: 499,
           failureCode: "client_aborted",
           failureMessage: "客户端中断了执行流。"
         });
+      } else if (cancelSettleStatus === "unconfirmed" && cancelActualCost > 0) {
+        console.warn(
+          `[Dispatcher] Cancel settlement unconfirmed for run=${options.billingRunId || envelope.envelope_id} phase=${billingPhaseKey}; keeping PENDING until bounded recovery.`
+        );
       }
       if (cancellationSettlement) {
-        await cancellationSettlement;
         return;
       }
       // If user aborted before any real tokens or completed/media node work, release pre-deducted reservation

@@ -70,7 +70,7 @@ export async function handleGetLedger(req: Request, env: Env) {
     .first<{ total: number }>();
 
   const items = await env.DB.prepare(
-    `SELECT ledger_id, category, amount, balance, title, detail, created_at FROM credit_ledger WHERE user_id = ?${categoryFilter} ORDER BY created_at DESC LIMIT ? OFFSET ?`
+    `SELECT ledger_id, category, amount, balance, title, detail, created_at FROM credit_ledger WHERE user_id = ?${categoryFilter} ORDER BY created_at DESC, ledger_id DESC LIMIT ? OFFSET ?`
   )
     .bind(session.userId, limit, offset)
     .all();
@@ -98,7 +98,12 @@ export async function handleRedeem(
 ): Promise<Response> {
   if (req.method !== "POST") return new Response("Method not allowed", { status: 405 });
 
-  // Opportunistic cleanup of stale redeem attempts (> 1 day old)
+  const session = await getSession(req, env);
+  if (!session || !session.userId) {
+    return Response.json({ error: "Unauthorized" }, { status: 401 });
+  }
+
+  // Opportunistic cleanup of stale redeem attempts (> 1 day old) only after authentication
   const cleanupPromise = env.DB.prepare(
     "DELETE FROM redeem_attempts WHERE created_at < datetime('now', '-1 day')"
   )
@@ -106,11 +111,6 @@ export async function handleRedeem(
     .catch(() => {});
   if (ctx && typeof ctx.waitUntil === "function") {
     ctx.waitUntil(cleanupPromise);
-  }
-
-  const session = await getSession(req, env);
-  if (!session || !session.userId) {
-    return Response.json({ error: "Unauthorized" }, { status: 401 });
   }
 
   const body: any = await safeJsonBody(req);
