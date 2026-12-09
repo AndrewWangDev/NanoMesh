@@ -22,7 +22,7 @@
     "bcryptjs": "^2.4.3"
   },
   "devDependencies": {
-    "@cloudflare/workers-types": "^5.20261113.1",
+    "@cloudflare/workers-types": "^5.20261207.1",
     "@types/bcryptjs": "^2.4.6",
     "@types/node": "^26.6.6",
     "eslint": "^10.15.0",
@@ -30,11 +30,6 @@
     "tsx": "4.23.15",
     "typescript": "^5.0.0",
     "typescript-eslint": "^8.74.0",
-    "wrangler": "^4.161.0"
-  },
-  "overrides": {
-    "miniflare@5.20261110.2-beta": {
-      "ws": "8.23.1"
-    }
+    "wrangler": "^4.172.1"
   }
 }
