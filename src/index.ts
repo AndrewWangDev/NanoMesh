@@ -138,7 +138,9 @@ function validateApiWriteCsrfAndMediaType(
     }
   }
 
-  return null;
+  // Cookie-authenticated write requests missing all origin signals (Origin, Sec-Fetch-Site, Referer) are rejected.
+  // Pure Bearer clients (without session/admin_session cookies) return earlier and remain unaffected.
+  return Response.json({ error: "csrf_origin_mismatch" }, { status: 403 });
 }
 
 export default {

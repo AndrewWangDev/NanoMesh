@@ -2862,49 +2862,70 @@ export async function commitAuthoritativeSessionTurn(
     const expectedParentForGate = intentOp === "DETACH_RESET" ? null : effExpectedParent;
     const expectedRevForGate = effExpectedBaseRev ?? 1;
 
-    // Build per-asset precondition clauses for Stmt 0 so any asset conflict aborts the entire CAS batch atomically (<= 100 D1 bind params).
+    // Build constant-parameter JSON preconditions for Stmt 0 using SQLite json_each(?)
+    // so any number of legal attachments (up to 32) stays well within D1's 100 bind-parameter limit
+    // while keeping every asset precondition inside the single atomic CAS batch transaction.
     const introducedAssetsForCommit = effIsReRun
       ? []
       : introducedAssets.filter(
           (a) => (a.r2_key || a.asset_id) && a.asset_id !== "virtual-text-asset"
         );
-    const assetGateClauses: string[] = [];
-    const assetGateBinds: unknown[] = [];
+    const stagedAssetExpectations: Array<{ id: string; r2: string; d: string }> = [];
+    const nonStagedAssetIds: string[] = [];
     for (const a of introducedAssetsForCommit) {
       const docStorage = docTextStorageMap.get(a.asset_id);
       if (docStorage?.textR2Key) {
-        assetGateClauses.push(
-          `AND EXISTS (
+        stagedAssetExpectations.push({
+          id: a.asset_id,
+          r2: docStorage.textR2Key,
+          d: docStorage.sourceDigest
+        });
+      } else {
+        nonStagedAssetIds.push(a.asset_id);
+      }
+    }
+    const assetGateClauses: string[] = [];
+    const assetGateBinds: unknown[] = [];
+    if (stagedAssetExpectations.length > 0) {
+      assetGateClauses.push(
+        `AND NOT EXISTS (
+           SELECT 1 FROM json_each(?) req
+           WHERE NOT EXISTS (
              SELECT 1 FROM session_assets sa
              WHERE sa.user_id = chat_session_states.user_id
                AND sa.session_id = chat_session_states.session_id
-               AND sa.asset_id = ?
+               AND sa.asset_id = json_extract(req.value, '$.id')
                AND sa.origin = 'upload'
                AND sa.status = 'STAGING'
-               AND sa.text_r2_key = ?
-               AND sa.source_digest = ?
-           )`
-        );
-        assetGateBinds.push(a.asset_id, docStorage.textR2Key, docStorage.sourceDigest);
-      } else {
-        assetGateClauses.push(
-          `AND NOT EXISTS (
-             SELECT 1 FROM session_assets sa
-             WHERE sa.user_id = chat_session_states.user_id
-               AND sa.asset_id = ?
-               AND (
-                 sa.status = 'COMMITTED'
-                 OR (sa.session_id != chat_session_states.session_id AND sa.session_id != '__UNBOUND__')
-                 OR sa.origin != 'upload'
-                 OR (sa.status = 'STAGING' AND sa.text_r2_key IS NOT NULL)
-               )
-           )`
-        );
-        assetGateBinds.push(a.asset_id);
-      }
+               AND sa.text_r2_key = json_extract(req.value, '$.r2')
+               AND sa.source_digest = json_extract(req.value, '$.d')
+           )
+         )`
+      );
+      assetGateBinds.push(JSON.stringify(stagedAssetExpectations));
+    }
+    if (nonStagedAssetIds.length > 0) {
+      assetGateClauses.push(
+        `AND NOT EXISTS (
+           SELECT 1 FROM json_each(?) req
+           INNER JOIN session_assets sa
+             ON sa.user_id = chat_session_states.user_id
+            AND sa.asset_id = req.value
+           WHERE sa.status = 'COMMITTED'
+              OR (sa.session_id != chat_session_states.session_id AND sa.session_id != '__UNBOUND__')
+              OR sa.origin != 'upload'
+              OR (sa.status = 'STAGING' AND sa.text_r2_key IS NOT NULL)
+         )`
+      );
+      assetGateBinds.push(JSON.stringify(nonStagedAssetIds));
     }
 
-    // Stmt 0: Per-attempt CAS write gate verifying run PENDING + exec_owner + nonce + not deleted + valid unexpired occupancy owner + branch head / base revision + introduced asset preconditions
+    // Stmt 0: Per-attempt CAS write gate verifying run PENDING + exec_owner + nonce + not deleted + occupancy owner + branch head / base revision + introduced asset preconditions.
+    // Occupancy invariant:
+    // - EXECUTING requires an unexpired lease (lock_expires_at IS NULL or > now).
+    // - AWAITING_COMMIT intentionally allows late Retry Save even after lock_expires_at elapses,
+    //   provided NO newer run has taken over (active_run_id = runId), the session is NOT deleted,
+    //   dag_run_plans is still PENDING with matching owner/nonce, and branch head/revision CAS holds.
     statements.push(
       env.DB.prepare(
         `UPDATE chat_session_states

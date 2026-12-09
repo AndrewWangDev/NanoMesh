@@ -32,16 +32,43 @@ function formatFileSize(bytes) {
 
 // --- Secure Markdown Sanitization Pipeline (DOMPurify + marked) ---
 let markdownPurifyHookInstalled = false;
+function getValidAppOrigin() {
+  try {
+    const origin = window.location && window.location.origin;
+    if (!origin || origin === 'null') return null;
+    const parsed = new URL(origin);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
 function isSafeLocalOrInlineImageSrc(rawSrc) {
   if (!rawSrc || typeof rawSrc !== 'string') return false;
   const trimmed = rawSrc.trim();
-  if (!trimmed) return false;
-  if (trimmed.startsWith('blob:')) return true;
-  if (/^data:image\/(?:png|jpeg|jpg|webp|gif);base64,/i.test(trimmed)) return true;
-  if (trimmed.startsWith('/') && !trimmed.startsWith('//')) return true;
+  if (!trimmed || /[\u0000-\u001F\u007F]/.test(trimmed)) return false;
+  if (/^data:image\/(?:png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=\s]+$/i.test(trimmed)) {
+    return true;
+  }
+  const baseOrigin = getValidAppOrigin();
+  if (!baseOrigin) return false;
+  if (/^blob:/i.test(trimmed)) {
+    try {
+      const parsedBlob = new URL(trimmed);
+      return parsedBlob.protocol === 'blob:' && parsedBlob.origin === baseOrigin;
+    } catch {
+      return false;
+    }
+  }
+  // Always resolve through WHATWG URL parser against the app origin (never shortcut startsWith('/'),
+  // which would mishandle backslash-prefixed scheme-relative URLs like /\evil.com/pixel.png).
   try {
-    const parsed = new URL(trimmed, window.location.origin);
-    return parsed.origin === window.location.origin && (parsed.protocol === 'https:' || parsed.protocol === 'http:');
+    const parsed = new URL(trimmed, baseOrigin);
+    return (
+      (parsed.protocol === 'https:' || parsed.protocol === 'http:') &&
+      parsed.origin === baseOrigin
+    );
   } catch {
     return false;
   }
@@ -54,6 +81,11 @@ function ensureMarkdownPurifyHooks() {
   markdownPurifyHookInstalled = true;
   window.DOMPurify.addHook('afterSanitizeAttributes', (node) => {
     if (!node || !node.tagName) return;
+    // Strip inline styles unconditionally on untrusted Markdown nodes so CSS url()/image-set()/escaped
+    // directives cannot auto-load external network resources.
+    if (typeof node.removeAttribute === 'function') {
+      node.removeAttribute('style');
+    }
     const tag = node.tagName.toUpperCase();
     if (tag === 'IMG') {
       node.removeAttribute('srcset');
@@ -63,6 +95,7 @@ function ensureMarkdownPurifyHooks() {
         const altText = (node.getAttribute('alt') || '').trim();
         let safeHref = null;
         try {
+          // Only upgrade explicit absolute http(s) URLs to clickable links; remove protocol-relative (//) or backslash (/\...) URLs outright.
           const parsed = new URL(src.trim());
           if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
             safeHref = parsed.href;
@@ -97,13 +130,13 @@ function safeRenderMarkdown(rawText) {
     html = `<pre style="white-space: pre-wrap; font-family: inherit;">${escapeHtml(rawText)}</pre>`;
   }
 
-  // Sanitize with DOMPurify if present to eliminate XSS and external auto-loaded media exfiltration
+  // Sanitize with DOMPurify if present to eliminate XSS and external auto-loaded media/CSS exfiltration
   if (window.DOMPurify && typeof window.DOMPurify.sanitize === 'function') {
     ensureMarkdownPurifyHooks();
     return window.DOMPurify.sanitize(html, {
       ADD_ATTR: ['target', 'rel'],
       FORBID_TAGS: ['style', 'script', 'iframe', 'object', 'embed', 'form', 'picture', 'source', 'video', 'audio'],
-      FORBID_ATTR: ['onerror', 'onload', 'onclick', 'onmouseover', 'onfocus', 'onblur', 'srcset', 'imagesrcset', 'poster', 'background']
+      FORBID_ATTR: ['style', 'onerror', 'onload', 'onclick', 'onmouseover', 'onfocus', 'onblur', 'srcset', 'imagesrcset', 'poster', 'background']
     });
   }
 

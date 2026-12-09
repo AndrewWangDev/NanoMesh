@@ -3251,6 +3251,7 @@ async function runIntegrationTests() {
   const adminToken = adminCookie.match(/admin_session=([^;]+)/)![1];
   const adminReqHeaders = {
     Cookie: `admin_session=${adminToken}`,
+    Origin: "https://nanomesh.local",
     "Content-Type": "application/json"
   };
 
@@ -4036,6 +4037,27 @@ async function runIntegrationTests() {
 
   // 9.3 AC-02: D1 Atomic CAS Anti-Replay Defense (10 concurrent continuation calls)
   const replayHandshakeId = "hs_replay_test_001";
+  const replayEnv9 = { ...testEnvelope9, session_id: "sess_replay" };
+  const replayDag9 = await runOrchestrationPipeline(env, replayEnv9, {
+    chosenTemplateId: webgpuArbitraryTemplateId,
+    continuationMode: true
+  });
+  const replayRunId = "run_replay_test_001";
+  const replayPlanHash = "ph_replay_test_001";
+  await registerAndFreezeDagRunPlan(env, {
+    runId: replayRunId,
+    userId: testUser9Id,
+    sessionId: "sess_replay",
+    clientOpId: "op_replay_test_001",
+    requestDigest: "dig_replay_test_001",
+    planHash: replayPlanHash,
+    dag: replayDag9,
+    originalEnvelope: replayEnv9,
+    resolvedEnvelope: replayEnv9,
+    isReRun: false,
+    expectedParentCommitId: null,
+    expectedBaseRevision: null
+  });
   store.dag_handshakes.push({
     handshake_id: replayHandshakeId,
     user_id: testUser9Id,
@@ -4052,7 +4074,9 @@ async function runIntegrationTests() {
       sub: testUser9Id,
       sid: "sess_replay",
       tid: webgpuArbitraryTemplateId,
-      nxt: 1
+      nxt: 1,
+      rid: replayRunId,
+      ph: replayPlanHash
     },
     env.JWT_SECRET,
     300
@@ -4126,29 +4150,6 @@ async function runIntegrationTests() {
   console.log("  ✓ AC-06: Lazy sweep cleans up expired orphan handshakes asynchronously: PASSED");
 
   // 9.5 AC-07: Standby Failover on candidate_failed
-  const failoverHandshakeId = "hs_failover_test_001";
-  store.dag_handshakes.push({
-    handshake_id: failoverHandshakeId,
-    user_id: testUser9Id,
-    session_id: "sess_failover",
-    template_id: webgpuArbitraryTemplateId,
-    next_step: 1,
-    status: "ISSUED",
-    expires_at: new Date(Date.now() + 300000).toISOString()
-  });
-
-  const failoverToken = await signJWT(
-    {
-      jti: failoverHandshakeId,
-      sub: testUser9Id,
-      sid: "sess_failover",
-      tid: webgpuArbitraryTemplateId,
-      nxt: 1
-    },
-    env.JWT_SECRET,
-    300
-  );
-
   // Add cloud fallback model to role_browser_only's model pool so standby failover has a cloud candidate
   store.models.push({
     model_id: "cf_browser_fallback_cloud",
@@ -4172,6 +4173,53 @@ async function runIntegrationTests() {
     auth_mode: "none",
     api_format: "workers_ai"
   });
+
+  const failoverEnv9 = { ...testEnvelope9, session_id: "sess_failover" };
+  const failoverDag9 = await runOrchestrationPipeline(env, failoverEnv9, {
+    chosenTemplateId: webgpuArbitraryTemplateId,
+    continuationMode: true
+  });
+  const failoverRunId = "run_failover_test_001";
+  const failoverPlanHash = "ph_failover_test_001";
+  await registerAndFreezeDagRunPlan(env, {
+    runId: failoverRunId,
+    userId: testUser9Id,
+    sessionId: "sess_failover",
+    clientOpId: "op_failover_test_001",
+    requestDigest: "dig_failover_test_001",
+    planHash: failoverPlanHash,
+    dag: failoverDag9,
+    originalEnvelope: failoverEnv9,
+    resolvedEnvelope: failoverEnv9,
+    isReRun: false,
+    expectedParentCommitId: null,
+    expectedBaseRevision: null
+  });
+
+  const failoverHandshakeId = "hs_failover_test_001";
+  store.dag_handshakes.push({
+    handshake_id: failoverHandshakeId,
+    user_id: testUser9Id,
+    session_id: "sess_failover",
+    template_id: webgpuArbitraryTemplateId,
+    next_step: 1,
+    status: "ISSUED",
+    expires_at: new Date(Date.now() + 300000).toISOString()
+  });
+
+  const failoverToken = await signJWT(
+    {
+      jti: failoverHandshakeId,
+      sub: testUser9Id,
+      sid: "sess_failover",
+      tid: webgpuArbitraryTemplateId,
+      nxt: 1,
+      rid: failoverRunId,
+      ph: failoverPlanHash
+    },
+    env.JWT_SECRET,
+    300
+  );
 
   const failoverReq = new Request("https://nanomesh.local/api/chat/continue", {
     method: "POST",
@@ -4968,6 +5016,40 @@ async function runIntegrationTests() {
 
   const testHandshakeId = "hs_2pc_test_001";
   const handshakeExpiresAt = new Date(Date.now() + 300 * 1000).toISOString();
+  const hs2pcEnv: UnifiedProtocolEnvelope = {
+    envelope_id: "env_hs_001",
+    session_id: "sess_hs_001",
+    user_id: testUserHandshakeId,
+    round_index: 1,
+    instruction_payload: "Continuation test",
+    constraint_context: { target_language: "zh", output_style: "concise" },
+    metadata: {
+      client_timestamp: Date.now(),
+      char_count_total: 100,
+      estimated_input_tokens: 50
+    },
+    assets_manifest: []
+  };
+  const hs2pcDag = await runOrchestrationPipeline(env, hs2pcEnv, {
+    chosenTemplateId: webgpuArbitraryTemplateId,
+    continuationMode: true
+  });
+  const hs2pcRunId = "run_hs_2pc_001";
+  const hs2pcPlanHash = "ph_hs_2pc_001";
+  await registerAndFreezeDagRunPlan(env, {
+    runId: hs2pcRunId,
+    userId: testUserHandshakeId,
+    sessionId: "sess_hs_001",
+    clientOpId: "op_hs_2pc_001",
+    requestDigest: "dig_hs_2pc_001",
+    planHash: hs2pcPlanHash,
+    dag: hs2pcDag,
+    originalEnvelope: hs2pcEnv,
+    resolvedEnvelope: hs2pcEnv,
+    isReRun: false,
+    expectedParentCommitId: null,
+    expectedBaseRevision: null
+  });
   store.dag_handshakes.push({
     handshake_id: testHandshakeId,
     user_id: testUserHandshakeId,
@@ -4984,7 +5066,9 @@ async function runIntegrationTests() {
       sub: testUserHandshakeId,
       sid: "sess_hs_001",
       tid: webgpuArbitraryTemplateId,
-      nxt: 1
+      nxt: 1,
+      rid: hs2pcRunId,
+      ph: hs2pcPlanHash
     },
     env.JWT_SECRET,
     300
@@ -6197,7 +6281,7 @@ async function runIntegrationTests() {
     "https://nanomesh.local/api/notifications/notif_slash_1/read/",
     {
       method: "POST",
-      headers: { Cookie: `session=${notifToken}` }
+      headers: { Cookie: `session=${notifToken}`, Origin: "https://nanomesh.local" }
     }
   );
   const notifSlashRes = await worker.fetch(notifSlashReq, env, {} as any);
@@ -6283,6 +6367,7 @@ async function runIntegrationTests() {
       "X-History-Version": "2",
       "X-History-Account": lowBalanceUserId,
       "Content-Type": "application/json",
+      Origin: "https://nanomesh.local",
       Cookie: `session=${histToken}`
     },
     body: JSON.stringify({ sessionId: { bad: "object" } })
@@ -6296,6 +6381,7 @@ async function runIntegrationTests() {
       "X-History-Version": "2",
       "X-History-Account": lowBalanceUserId,
       "Content-Type": "application/json",
+      Origin: "https://nanomesh.local",
       Cookie: `session=${histToken}`
     },
     body: JSON.stringify({ sessionId: "a".repeat(65) })
@@ -6631,6 +6717,7 @@ async function runIntegrationTests() {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
+      Origin: "https://nanomesh.local",
       Cookie: `session=${histToken}`
     },
     body: JSON.stringify({
@@ -6658,6 +6745,7 @@ async function runIntegrationTests() {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
+      Origin: "https://nanomesh.local",
       Cookie: `session=${histToken}`
     },
     body: JSON.stringify({
@@ -6855,6 +6943,7 @@ async function runIntegrationTests() {
   const updateAvatarReq = new Request("https://nanomesh.local/api/user/avatar", {
     method: "POST",
     headers: {
+      Origin: "https://nanomesh.local",
       Cookie: `session=${avatarSessionToken}`
     },
     body: formData
@@ -6910,6 +6999,7 @@ async function runIntegrationTests() {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
+      Origin: "https://nanomesh.local",
       Cookie: `session=${histToken}`
     },
     body: JSON.stringify({
@@ -6978,6 +7068,7 @@ async function runIntegrationTests() {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
+      Origin: "https://nanomesh.local",
       Cookie: `session=${histToken}`
     },
     body: JSON.stringify({
@@ -7706,6 +7797,36 @@ async function runIntegrationTests() {
   });
 
   const handshakeNm21Id = "hs_nm21_interleaved_01";
+  const nm21Env: UnifiedProtocolEnvelope = {
+    envelope_id: "env_nm21_interleaved",
+    session_id: "sess_nm21_interleaved",
+    user_id: userNm21Id,
+    round_index: 1,
+    instruction_payload: "Testing continuation multi-webgpu break",
+    constraint_context: { target_language: "zh", output_style: "concise" },
+    metadata: { client_timestamp: Date.now(), char_count_total: 40, estimated_input_tokens: 20 },
+    assets_manifest: []
+  };
+  const nm21Dag = await runOrchestrationPipeline(env, nm21Env, {
+    chosenTemplateId: templateInterleavedId,
+    continuationMode: true
+  });
+  const nm21RunId = "run_nm21_interleaved_01";
+  const nm21PlanHash = "ph_nm21_interleaved_01";
+  await registerAndFreezeDagRunPlan(env, {
+    runId: nm21RunId,
+    userId: userNm21Id,
+    sessionId: "sess_nm21_interleaved",
+    clientOpId: "op_nm21_interleaved_01",
+    requestDigest: "dig_nm21_interleaved_01",
+    planHash: nm21PlanHash,
+    dag: nm21Dag,
+    originalEnvelope: nm21Env,
+    resolvedEnvelope: nm21Env,
+    isReRun: false,
+    expectedParentCommitId: null,
+    expectedBaseRevision: null
+  });
   store.dag_handshakes.push({
     handshake_id: handshakeNm21Id,
     user_id: userNm21Id,
@@ -7722,7 +7843,9 @@ async function runIntegrationTests() {
       sub: userNm21Id,
       sid: "sess_nm21_interleaved",
       tid: templateInterleavedId,
-      nxt: 1
+      nxt: 1,
+      rid: nm21RunId,
+      ph: nm21PlanHash
     },
     env.JWT_SECRET,
     300
@@ -7733,6 +7856,7 @@ async function runIntegrationTests() {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
+      Origin: "https://nanomesh.local",
       Cookie: `session=${await signJWT({ userId: userNm21Id, role: "user", tokenVersion: 1 }, env.JWT_SECRET, 3600)}`
     },
     body: JSON.stringify({
@@ -8136,7 +8260,7 @@ async function runIntegrationTests() {
   const adminLogoutRes20 = await worker.fetch(
     new Request("https://nanomesh.local/api/admin/logout", {
       method: "POST",
-      headers: { Cookie: adminCookie20 }
+      headers: { Cookie: adminCookie20, Origin: "https://nanomesh.local" }
     }),
     env,
     {} as any
@@ -8592,7 +8716,11 @@ async function runIntegrationTests() {
   const badStatusModelRes = await worker.fetch(
     new Request("https://nanomesh.local/api/admin/models/uum_nm15_test", {
       method: "PATCH",
-      headers: { Cookie: freshAdminCookie, "Content-Type": "application/json" },
+      headers: {
+        Cookie: freshAdminCookie,
+        Origin: "https://nanomesh.local",
+        "Content-Type": "application/json"
+      },
       body: JSON.stringify({ status: "hacked" })
     }),
     env,
@@ -8613,7 +8741,11 @@ async function runIntegrationTests() {
   const toggleDeadTplRes = await worker.fetch(
     new Request("https://nanomesh.local/api/admin/templates/tpl_dead_nm15/toggle", {
       method: "POST",
-      headers: { Cookie: freshAdminCookie, "Content-Type": "application/json" },
+      headers: {
+        Cookie: freshAdminCookie,
+        Origin: "https://nanomesh.local",
+        "Content-Type": "application/json"
+      },
       body: JSON.stringify({ status: "active" })
     }),
     env,
@@ -8708,6 +8840,7 @@ async function runIntegrationTests() {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
+      Origin: "https://nanomesh.local",
       Cookie: `session=${scen21Token}`,
       "CF-Connecting-IP": "198.51.100.99"
     },
@@ -9126,6 +9259,7 @@ async function runIntegrationTests() {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
+      Origin: "https://nanomesh.local",
       Cookie: `session=${scen22Token}`,
       "CF-Connecting-IP": "198.51.100.122"
     },
@@ -9255,6 +9389,7 @@ async function runIntegrationTests() {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
+        Origin: "https://nanomesh.local",
         Cookie: `session=${scen22Token}`,
         "CF-Connecting-IP": "198.51.100.123"
       },
@@ -9324,6 +9459,7 @@ async function runIntegrationTests() {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
+        Origin: "https://nanomesh.local",
         Cookie: `session=${scen22Token}`,
         "CF-Connecting-IP": "198.51.100.124"
       },
@@ -9443,6 +9579,7 @@ async function runIntegrationTests() {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
+      Origin: "https://nanomesh.local",
       Cookie: `session=${scen23Token}`,
       "CF-Connecting-IP": "198.51.100.125"
     },
@@ -9502,6 +9639,7 @@ async function runIntegrationTests() {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
+      Origin: "https://nanomesh.local",
       Cookie: `session=${scen23Token}`,
       "CF-Connecting-IP": "198.51.100.126"
     },
@@ -12021,9 +12159,9 @@ async function runIntegrationTests() {
       sub: s27UserId,
       sid: s27SessId,
       nxt: 1,
-      run_id: s27PlanRunId,
-      plan_hash: "ph_s27_m04",
-      arbitrated_model_ids: { "0": "browser-s25-text", "1": "m_s27_secret_node" }
+      rid: s27PlanRunId,
+      ph: "ph_s27_m04",
+      mids: { "0": "browser-s25-text", "1": "m_s27_secret_node" }
     },
     env.JWT_SECRET,
     300

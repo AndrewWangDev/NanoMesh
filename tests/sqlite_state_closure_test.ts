@@ -295,7 +295,11 @@ async function verifyAdminRegressions(db: DatabaseSync, env: Env, userId: string
   const request = (route: string, body?: object, method = body ? "POST" : "GET") =>
     new Request(`https://nanomesh.local/api/admin/${route}`, {
       method,
-      headers: { Cookie: `admin_session=${token}`, "Content-Type": "application/json" },
+      headers: {
+        Cookie: `admin_session=${token}`,
+        Origin: "https://nanomesh.local",
+        "Content-Type": "application/json"
+      },
       body: body && JSON.stringify(body)
     });
   const call = (route: string, body: object, method?: string) =>
@@ -803,7 +807,7 @@ async function verifyUploadModalities(db: DatabaseSync, env: Env) {
   };
   async function upload(mode: "presign" | "file", modality: unknown) {
     let body: string | FormData;
-    const headers = new Headers({ Cookie: "session=" + token });
+    const headers = new Headers({ Cookie: "session=" + token, Origin: env.FRONTEND_URL });
     if (mode === "presign") {
       headers.set("Content-Type", "application/json");
       body = JSON.stringify({ file_name: "sample.bin", file_size: 4, modality });
@@ -891,7 +895,11 @@ async function verifyConcurrentProfileRename(db: DatabaseSync, env: Env) {
     worker.fetch(
       new Request(env.FRONTEND_URL + "/api/user/profile", {
         method: "PUT",
-        headers: { Cookie: "session=" + token, "Content-Type": "application/json" },
+        headers: {
+          Cookie: "session=" + token,
+          Origin: env.FRONTEND_URL,
+          "Content-Type": "application/json"
+        },
         body: JSON.stringify({ username })
       }),
       { ...env, DB },
@@ -5147,6 +5155,7 @@ async function runRealSqliteClosureSuite() {
   await verifyWave1ClosureRegressions(db, env, r2);
   await verifyWave2SecurityAndCronRegressions(db, env, r2);
   await verifyWave3RuntimeAndFailoverRegressions(db, env, r2);
+  await verifyFinalTargetedClosureRegressions(db, env, r2);
   console.log("\n==================================================");
   console.log("   🎉 REAL SQLITE STATE CLOSURE SUITE PASSED!     ");
   console.log("==================================================");
@@ -5412,7 +5421,11 @@ async function verifyWave1ClosureRegressions(
   const retryDocRes = await handleCommitRetrySessionTurn(
     new Request(`https://nanomesh.local/api/session/${docSess}/commit-retry`, {
       method: "POST",
-      headers: { "Content-Type": "application/json", Cookie: `session=${w1Token}` },
+      headers: {
+        "Content-Type": "application/json",
+        Origin: "https://nanomesh.local",
+        Cookie: `session=${w1Token}`
+      },
       body: JSON.stringify({ run_id: docRun1 })
     }),
     env,
@@ -5518,7 +5531,11 @@ async function verifyWave1ClosureRegressions(
   const emptyDocRes = await handleChat(
     new Request("https://nanomesh.local/api/chat", {
       method: "POST",
-      headers: { "Content-Type": "application/json", Cookie: `session=${w1Token}` },
+      headers: {
+        "Content-Type": "application/json",
+        Origin: "https://nanomesh.local",
+        Cookie: `session=${w1Token}`
+      },
       body: JSON.stringify({
         envelope: buildEnvelope("sess_w1_empty_doc", w1User, "Read docx", {
           assets_manifest: [
@@ -5961,7 +5978,7 @@ async function verifyWave1ClosureRegressions(
     return worker.fetch(
       new Request("https://nanomesh.local/api/upload/file", {
         method: "POST",
-        headers: { Cookie: `session=${w1ZeroToken}` },
+        headers: { Cookie: `session=${w1ZeroToken}`, Origin: "https://nanomesh.local" },
         body: fd
       }),
       env,
@@ -6038,7 +6055,11 @@ async function verifyWave1ClosureRegressions(
   const bigPresignRes = await worker.fetch(
     new Request("https://nanomesh.local/api/upload/presign", {
       method: "POST",
-      headers: { "Content-Type": "application/json", Cookie: `session=${w1Token}` },
+      headers: {
+        "Content-Type": "application/json",
+        Origin: "https://nanomesh.local",
+        Cookie: `session=${w1Token}`
+      },
       body: JSON.stringify({ file_name: "a.png", file_size: 100, pad: "x".repeat(20 * 1024) })
     }),
     env,
@@ -6928,6 +6949,537 @@ async function verifyWave3RuntimeAndFailoverRegressions(
 
   console.log(
     "  ✓ Wave 3 Runtime & Failover Regressions (Stream Magic Early Cancel, Batched Hydration/R2, Server Failed-Model Isolation, Audio Failover): PASSED"
+  );
+}
+
+async function verifyFinalTargetedClosureRegressions(
+  db: DatabaseSync,
+  env: Env,
+  _r2: { objects: Map<string, any> }
+) {
+  const fcUser = "usr_final_closure";
+  const fcRateUser = "usr_final_closure_rate";
+  db.prepare(
+    "INSERT INTO users (user_id, email, username, credits, token_version) VALUES (?, ?, ?, 100, 1)"
+  ).run(fcUser, "final_closure@example.test", "FinalClosureUser");
+  db.prepare(
+    "INSERT INTO users (user_id, email, username, credits, token_version) VALUES (?, ?, ?, 100, 1)"
+  ).run(fcRateUser, "final_closure_rate@example.test", "FinalClosureRateUser");
+  const fcToken = await signJWT({ userId: fcUser, tokenVersion: 1 }, env.JWT_SECRET, 3600);
+  const fcRateToken = await signJWT({ userId: fcRateUser, tokenVersion: 1 }, env.JWT_SECRET, 3600);
+
+  // -------------------------------------------------------------------------
+  // 1. NM-002: Max legal 32 large (>16KB) documents stay strictly <= 100 D1 bind params (Stmt 0 <= 24)
+  //    inside a single atomic CAS batch, and a conflict on the 32nd aborts all 32 with 0 writes.
+  // -------------------------------------------------------------------------
+  const maxDocCount = 32;
+  const maxDocSess = "sess_fc_max32_docs";
+  const maxDocRun = "run_fc_max32_docs";
+  let maxBindsSeen = 0;
+  let stmt0BindsSeen = 0;
+  const baseBatchDb = createRealSqliteD1(db);
+  const bindCountingDb: D1Database = {
+    prepare(sql: string) {
+      const inner = baseBatchDb.prepare(sql);
+      return {
+        bind(...args: unknown[]) {
+          if (args.length > maxBindsSeen) maxBindsSeen = args.length;
+          if (sql.includes("UPDATE chat_session_states") && sql.includes("version = version + 1")) {
+            stmt0BindsSeen = Math.max(stmt0BindsSeen, args.length);
+          }
+          assert.ok(
+            args.length <= 100,
+            `SQL statement exceeded D1 100-bind limit (${args.length} binds): ${sql.slice(0, 120)}`
+          );
+          return inner.bind(...args);
+        },
+        run: () => inner.run(),
+        first: (col?: string) => inner.first(col as any),
+        all: () => inner.all(),
+        raw: () => inner.raw()
+      } as any;
+    },
+    batch: (stmts: D1PreparedStatement[]) => baseBatchDb.batch(stmts),
+    exec: (sql: string) => baseBatchDb.exec(sql),
+    dump: () => baseBatchDb.dump()
+  } as any;
+  const fcBindEnv: Env = { ...env, DB: bindCountingDb };
+
+  const buildLargeDocManifest = (prefix: string) =>
+    Array.from({ length: maxDocCount }, (_, idx) => ({
+      asset_id: `${prefix}_${String(idx).padStart(2, "0")}`,
+      filename: `doc_${idx}.txt`,
+      modality: "text_doc" as const,
+      mime_type: "text/plain",
+      file_size: 20 * 1024,
+      r2_key: `tmp/${fcUser}/${maxDocSess}/${prefix}_${idx}.txt`,
+      in_memory_text: `Document #${idx} content ` + "中".repeat(6500),
+      consumed: false,
+      source_digest: `dig_${prefix}_${idx}`,
+      is_new: true
+    }));
+
+  const maxDocsManifest = buildLargeDocManifest("ast_max32");
+  const maxDocEnvPayload = buildEnvelope(maxDocSess, fcUser, "Summarize all 32 documents", {
+    assets_manifest: maxDocsManifest
+  });
+  const fcSimpleDag = buildSampleDag();
+  await registerAndFreezeDagRunPlan(fcBindEnv, {
+    runId: maxDocRun,
+    userId: fcUser,
+    sessionId: maxDocSess,
+    clientOpId: "op_fc_max32_1",
+    requestDigest: "dig_fc_max32_1",
+    planHash: "ph_fc_max32_1",
+    dag: fcSimpleDag,
+    originalEnvelope: maxDocEnvPayload,
+    resolvedEnvelope: maxDocEnvPayload,
+    isReRun: false,
+    expectedParentCommitId: null,
+    expectedBaseRevision: null
+  });
+  const lock32 = await acquireSessionExecutionLock(fcBindEnv, {
+    userId: fcUser,
+    sessionId: maxDocSess,
+    runId: maxDocRun,
+    clientOpId: "op_fc_max32_1"
+  });
+  assert.equal(lock32.ok, true);
+
+  const commit32 = await commitAuthoritativeSessionTurn(fcBindEnv, {
+    userId: fcUser,
+    sessionId: maxDocSess,
+    runId: maxDocRun,
+    envelope: maxDocEnvPayload,
+    dag: fcSimpleDag,
+    finalOutput: "All 32 large docs committed cleanly",
+    generatedMedia: [],
+    perceptualCacheUpdates: [],
+    authMode: "cloud",
+    isReRun: false,
+    expectedParentCommitId: null,
+    expectedBaseRevision: null
+  });
+  assert.equal(commit32.ok, true, "32 large (>16KB) documents must commit atomically");
+  assert.ok(
+    maxBindsSeen <= 100 && stmt0BindsSeen <= 24,
+    `Stmt 0 binds must stay <= 24 (got stmt0=${stmt0BindsSeen}, max=${maxBindsSeen})`
+  );
+  const committed32Count = Number(
+    (
+      db
+        .prepare(
+          "SELECT COUNT(*) AS n FROM session_assets WHERE user_id = ? AND session_id = ? AND status = 'COMMITTED' AND origin = 'upload' AND text_r2_key IS NOT NULL"
+        )
+        .get(fcUser, maxDocSess) as any
+    )?.n || 0
+  );
+  assert.equal(committed32Count, 32, "All 32 large upload documents must be COMMITTED in D1");
+
+  // Negative 32-doc atomicity: conflict on the 32nd asset (already COMMITTED with different digest) aborts all 32
+  const conflictSess = "sess_fc_max32_conflict";
+  const conflictRun = "run_fc_max32_conflict";
+  const conflictManifest = buildLargeDocManifest("ast_conf32");
+  db.prepare(
+    `INSERT INTO session_assets
+       (asset_id, session_id, user_id, branch_id, commit_id, filename, modality, mime_type, file_size, r2_key, source_digest, origin, introduced_round, status, summary_snippet, in_memory_text, text_r2_key)
+     VALUES (?, ?, ?, 'main', 'prev_commit', 'already.txt', 'text_doc', 'text/plain', 20480, 'tmp/existing', 'existing-digest', 'upload', 1, 'COMMITTED', 'already', NULL, 'existing/key.txt')`
+  ).run("ast_conf32_31", conflictSess, fcUser);
+  const conflictEnvPayload = buildEnvelope(conflictSess, fcUser, "Conflict on 32nd doc", {
+    assets_manifest: conflictManifest
+  });
+  await registerAndFreezeDagRunPlan(fcBindEnv, {
+    runId: conflictRun,
+    userId: fcUser,
+    sessionId: conflictSess,
+    clientOpId: "op_fc_conf32_1",
+    requestDigest: "dig_fc_conf32_1",
+    planHash: "ph_fc_conf32_1",
+    dag: fcSimpleDag,
+    originalEnvelope: conflictEnvPayload,
+    resolvedEnvelope: conflictEnvPayload,
+    isReRun: false,
+    expectedParentCommitId: null,
+    expectedBaseRevision: null
+  });
+  const lockConf = await acquireSessionExecutionLock(fcBindEnv, {
+    userId: fcUser,
+    sessionId: conflictSess,
+    runId: conflictRun,
+    clientOpId: "op_fc_conf32_1"
+  });
+  assert.equal(lockConf.ok, true);
+  const commitConf = await commitAuthoritativeSessionTurn(fcBindEnv, {
+    userId: fcUser,
+    sessionId: conflictSess,
+    runId: conflictRun,
+    envelope: conflictEnvPayload,
+    dag: fcSimpleDag,
+    finalOutput: "Should fail atomically",
+    generatedMedia: [],
+    perceptualCacheUpdates: [],
+    authMode: "cloud",
+    isReRun: false,
+    expectedParentCommitId: null,
+    expectedBaseRevision: null
+  });
+  assert.equal(commitConf.ok, false, "Conflict on 32nd document must abort entire atomic commit");
+  const committedOnConflict = Number(
+    (
+      db
+        .prepare(
+          "SELECT COUNT(*) AS n FROM session_assets WHERE user_id = ? AND session_id = ? AND status = 'COMMITTED'"
+        )
+        .get(fcUser, conflictSess) as any
+    )?.n || 0
+  );
+  assert.equal(
+    committedOnConflict,
+    1,
+    "Zero of the other 31 documents may become COMMITTED when the 32nd fails CAS"
+  );
+
+  // -------------------------------------------------------------------------
+  // 2. NM-005: Reject Cookie write requests missing ALL of Origin, Sec-Fetch-Site, and Referer;
+  //    preserve pure Bearer clients and valid same-origin Cookie requests.
+  // -------------------------------------------------------------------------
+  const adminTokFc = await signJWT(
+    { role: "admin", typ: "admin_session", jti: crypto.randomUUID() },
+    await getAdminSigningSecret(env),
+    300
+  );
+  const userNoSignalsRes = await worker.fetch(
+    new Request("https://nanomesh.local/api/user/profile", {
+      method: "PUT",
+      headers: { Cookie: `session=${fcToken}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ username: "NoOriginBlocked" })
+    }),
+    env,
+    {} as ExecutionContext
+  );
+  assert.equal(userNoSignalsRes.status, 403);
+  assert.equal(((await userNoSignalsRes.json()) as any).error, "csrf_origin_mismatch");
+
+  const adminNoSignalsRes = await worker.fetch(
+    new Request("https://nanomesh.local/api/admin/logout", {
+      method: "POST",
+      headers: { Cookie: `admin_session=${adminTokFc}` }
+    }),
+    env,
+    {} as ExecutionContext
+  );
+  assert.equal(adminNoSignalsRes.status, 403);
+  assert.equal(((await adminNoSignalsRes.json()) as any).error, "csrf_origin_mismatch");
+
+  // Pure Bearer write request (NO session/admin_session cookie, NO Origin/Sec-Fetch-Site/Referer) remains compatible
+  const pureBearerRes = await worker.fetch(
+    new Request("https://nanomesh.local/api/user/profile", {
+      method: "PUT",
+      headers: { Authorization: `Bearer ${fcToken}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ username: "BearerClientOk" })
+    }),
+    env,
+    {} as ExecutionContext
+  );
+  assert.equal(
+    pureBearerRes.status,
+    200,
+    "Pure Bearer write client without auth cookies must stay compatible"
+  );
+
+  // Valid same-origin Cookie requests via Sec-Fetch-Site or Referer remain compatible
+  const sfsOkRes = await worker.fetch(
+    new Request("https://nanomesh.local/api/user/profile", {
+      method: "PUT",
+      headers: {
+        Cookie: `session=${fcToken}`,
+        "Sec-Fetch-Site": "same-origin",
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({ username: "SameOriginSfsOk" })
+    }),
+    env,
+    {} as ExecutionContext
+  );
+  assert.equal(sfsOkRes.status, 200);
+
+  const refererOkRes = await worker.fetch(
+    new Request("https://nanomesh.local/api/user/profile", {
+      method: "PUT",
+      headers: {
+        Cookie: `session=${fcToken}`,
+        Referer: "https://nanomesh.local/settings",
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({ username: "SameOriginRefOk" })
+    }),
+    env,
+    {} as ExecutionContext
+  );
+  assert.equal(refererOkRes.status, 200);
+
+  // -------------------------------------------------------------------------
+  // 3. NM-006: Legacy no-frozen-plan continuation (missing rid) is closed with 409 and 0 AI calls;
+  //    rate limiting executes BEFORE plan load, handshake claim, R2, or Workers AI calls.
+  // -------------------------------------------------------------------------
+  const legacyHsId = "hs_fc_legacy_no_rid";
+  db.prepare(
+    "INSERT INTO dag_handshakes (handshake_id, user_id, session_id, template_id, next_step, status, expires_at) VALUES (?, ?, ?, 'tpl-fc', 1, 'ISSUED', ?)"
+  ).run(legacyHsId, fcUser, "sess_fc_legacy", new Date(Date.now() + 600_000).toISOString());
+  const legacyJwtNoRid = await signJWT(
+    { jti: legacyHsId, sub: fcUser, sid: "sess_fc_legacy", tid: "tpl-fc", nxt: 1 },
+    env.JWT_SECRET,
+    300
+  );
+  let legacyAiCalls = 0;
+  const legacyEnv: Env = {
+    ...env,
+    AI: {
+      run: async () => {
+        legacyAiCalls++;
+        return { response: "should-not-run" };
+      }
+    } as any
+  };
+  const legacyRes = await handleChatContinue(
+    new Request("https://nanomesh.local/api/chat/continue", {
+      method: "POST",
+      headers: { Cookie: `session=${fcToken}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        continuation_token: legacyJwtNoRid,
+        status: "success",
+        client_step_output: "legacy payload",
+        envelope: buildEnvelope("sess_fc_legacy", fcUser, "legacy test")
+      })
+    }),
+    legacyEnv
+  );
+  assert.equal(legacyRes.status, 409, "Continuation without frozen rid must be rejected with 409");
+  assert.equal(((await legacyRes.json()) as any).error, "plan_identity_mismatch");
+  assert.equal(legacyAiCalls, 0, "Rejected no-rid continuation must invoke 0 Workers AI calls");
+  const legacyHsAfter = db
+    .prepare("SELECT status, claim_token FROM dag_handshakes WHERE handshake_id = ?")
+    .get(legacyHsId) as any;
+  assert.equal(legacyHsAfter.status, "ISSUED");
+  assert.equal(legacyHsAfter.claim_token, null);
+
+  // Rate-limit fires BEFORE handshake lookup / claim / AI calls once burst (>12) is exceeded
+  const rateJwt = await signJWT(
+    {
+      jti: "hs_fc_rate_missing",
+      sub: fcRateUser,
+      sid: "sess_fc_rate",
+      tid: "tpl-fc",
+      nxt: 1,
+      rid: "run_fc_rate_missing",
+      ph: "ph_fc_rate"
+    },
+    env.JWT_SECRET,
+    300
+  );
+  let dbCallsAfterLimit = 0;
+  let countDbCalls = false;
+  const rateSpyDb = createRealSqliteD1(db, async () => {
+    if (countDbCalls) dbCallsAfterLimit++;
+  });
+  const rateSpyEnv: Env = { ...env, DB: rateSpyDb };
+  for (let i = 0; i < 12; i++) {
+    const r = await handleChatContinue(
+      new Request("https://nanomesh.local/api/chat/continue", {
+        method: "POST",
+        headers: { Cookie: `session=${fcRateToken}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          continuation_token: rateJwt,
+          status: "success",
+          envelope: buildEnvelope("sess_fc_rate", fcRateUser, "burst")
+        })
+      }),
+      env
+    );
+    assert.equal(r.status, 409);
+  }
+  countDbCalls = true;
+  const rateLimitedContRes = await handleChatContinue(
+    new Request("https://nanomesh.local/api/chat/continue", {
+      method: "POST",
+      headers: { Cookie: `session=${fcRateToken}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        continuation_token: rateJwt,
+        status: "success",
+        envelope: buildEnvelope("sess_fc_rate", fcRateUser, "burst-13")
+      })
+    }),
+    rateSpyEnv
+  );
+  assert.equal(
+    rateLimitedContRes.status,
+    429,
+    "13th rapid /api/chat/continue request must return 429 rate_limited"
+  );
+  assert.ok(
+    dbCallsAfterLimit <= 1,
+    `Rate limit must short-circuit before dag_handshakes / dag_run_plans queries (got ${dbCallsAfterLimit} DB queries)`
+  );
+
+  // -------------------------------------------------------------------------
+  // 4. NM-015: Intentional AWAITING_COMMIT late-commit invariants vs takeover, delete, and expired EXECUTING
+  // -------------------------------------------------------------------------
+  const setupLeaseScenario = async (
+    sessId: string,
+    runId: string,
+    phase: "AWAITING_COMMIT" | "EXECUTING"
+  ) => {
+    const sEnv = buildEnvelope(sessId, fcUser, `Prompt for ${runId}`);
+    await registerAndFreezeDagRunPlan(env, {
+      runId,
+      userId: fcUser,
+      sessionId: sessId,
+      clientOpId: `op_${runId}`,
+      requestDigest: `dig_${runId}`,
+      planHash: `ph_${runId}`,
+      dag: fcSimpleDag,
+      originalEnvelope: sEnv,
+      resolvedEnvelope: sEnv,
+      isReRun: false,
+      expectedParentCommitId: null,
+      expectedBaseRevision: null
+    });
+    const acq = await acquireSessionExecutionLock(env, {
+      userId: fcUser,
+      sessionId: sessId,
+      runId,
+      clientOpId: `op_${runId}`
+    });
+    assert.equal(acq.ok, true);
+    if (phase === "AWAITING_COMMIT") {
+      const marked = await markSessionAwaitingCommit(env, fcUser, sessId, runId);
+      assert.equal(marked, true);
+    }
+    db.prepare(
+      "UPDATE chat_session_states SET lock_expires_at = datetime('now', '-5 minutes') WHERE user_id = ? AND session_id = ?"
+    ).run(fcUser, sessId);
+    return sEnv;
+  };
+
+  // Invariant 4a: Expired AWAITING_COMMIT NOT taken over & NOT deleted -> late Retry Save SUCCEEDS
+  const lateOkEnv = await setupLeaseScenario(
+    "sess_fc_await_late_ok",
+    "run_fc_await_late_ok",
+    "AWAITING_COMMIT"
+  );
+  const lateOkRes = await commitAuthoritativeSessionTurn(env, {
+    userId: fcUser,
+    sessionId: "sess_fc_await_late_ok",
+    runId: "run_fc_await_late_ok",
+    envelope: lateOkEnv,
+    dag: fcSimpleDag,
+    finalOutput: "Late Retry Save succeeded cleanly",
+    generatedMedia: [],
+    perceptualCacheUpdates: [],
+    authMode: "cloud",
+    isReRun: false,
+    expectedParentCommitId: null,
+    expectedBaseRevision: null
+  });
+  assert.equal(
+    lateOkRes.ok,
+    true,
+    "Intentional invariant: expired AWAITING_COMMIT must allow late Retry Save when not taken over"
+  );
+
+  // Invariant 4b: Expired AWAITING_COMMIT taken over by a new run -> old run late commit REJECTED (0 writes)
+  const lateTakeoverEnv = await setupLeaseScenario(
+    "sess_fc_await_takeover",
+    "run_fc_await_old",
+    "AWAITING_COMMIT"
+  );
+  const takeoverAcq = await acquireSessionExecutionLock(env, {
+    userId: fcUser,
+    sessionId: "sess_fc_await_takeover",
+    runId: "run_fc_await_new",
+    clientOpId: "op_fc_await_new"
+  });
+  assert.equal(takeoverAcq.ok, true, "New run must take over expired AWAITING_COMMIT lock");
+  const oldAfterTakeover = await commitAuthoritativeSessionTurn(env, {
+    userId: fcUser,
+    sessionId: "sess_fc_await_takeover",
+    runId: "run_fc_await_old",
+    envelope: lateTakeoverEnv,
+    dag: fcSimpleDag,
+    finalOutput: "Stale old run must fail",
+    generatedMedia: [],
+    perceptualCacheUpdates: [],
+    authMode: "cloud",
+    isReRun: false,
+    expectedParentCommitId: null,
+    expectedBaseRevision: null
+  });
+  assert.equal(
+    oldAfterTakeover.ok,
+    false,
+    "Old expired AWAITING_COMMIT run must be rejected once taken over"
+  );
+  const activeAfterOldAttempt = db
+    .prepare(
+      "SELECT active_run_id, occupancy_phase FROM chat_session_states WHERE user_id = ? AND session_id = ?"
+    )
+    .get(fcUser, "sess_fc_await_takeover") as any;
+  assert.equal(activeAfterOldAttempt.active_run_id, "run_fc_await_new");
+  assert.equal(activeAfterOldAttempt.occupancy_phase, "EXECUTING");
+
+  // Invariant 4c: Expired AWAITING_COMMIT after session delete -> late commit REJECTED (session_deleted)
+  const lateDeleteEnv = await setupLeaseScenario(
+    "sess_fc_await_deleted",
+    "run_fc_await_deleted",
+    "AWAITING_COMMIT"
+  );
+  const delExpiredRes = await tombstoneAndPurgeSession(env, fcUser, "sess_fc_await_deleted");
+  assert.equal(delExpiredRes.deleted, true);
+  const lateAfterDel = await commitAuthoritativeSessionTurn(env, {
+    userId: fcUser,
+    sessionId: "sess_fc_await_deleted",
+    runId: "run_fc_await_deleted",
+    envelope: lateDeleteEnv,
+    dag: fcSimpleDag,
+    finalOutput: "Deleted session commit must fail",
+    generatedMedia: [],
+    perceptualCacheUpdates: [],
+    authMode: "cloud",
+    isReRun: false,
+    expectedParentCommitId: null,
+    expectedBaseRevision: null
+  });
+  assert.equal(lateAfterDel.ok, false);
+  assert.equal(lateAfterDel.code, "session_deleted");
+
+  // Invariant 4d: Expired EXECUTING (not AWAITING_COMMIT) -> strictly REJECTED even when not taken over
+  const expiredExecEnv = await setupLeaseScenario(
+    "sess_fc_exec_expired",
+    "run_fc_exec_expired",
+    "EXECUTING"
+  );
+  const expiredExecRes = await commitAuthoritativeSessionTurn(env, {
+    userId: fcUser,
+    sessionId: "sess_fc_exec_expired",
+    runId: "run_fc_exec_expired",
+    envelope: expiredExecEnv,
+    dag: fcSimpleDag,
+    finalOutput: "Expired EXECUTING must fail",
+    generatedMedia: [],
+    perceptualCacheUpdates: [],
+    authMode: "cloud",
+    isReRun: false,
+    expectedParentCommitId: null,
+    expectedBaseRevision: null
+  });
+  assert.equal(
+    expiredExecRes.ok,
+    false,
+    "Expired EXECUTING lease must strictly block commit even without takeover"
+  );
+
+  console.log(
+    "  ✓ Final Targeted Closure SQLite Regressions (32-doc CAS <=24 binds, Missing-Origin CSRF, Closed No-RID Continue & Pre-Claim Rate Limit, AWAITING_COMMIT Late-Commit Invariants): PASSED"
   );
 }
 

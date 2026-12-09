@@ -6903,8 +6903,437 @@ async function runUnitTests() {
 
   console.log("  ✓ Suite 31 (Wave 5 Build Hygiene, Error Redaction & Privacy Disclosures): PASSED");
 
+  // =========================================================================
+  // Suite 32: Final Targeted Closure (Parallel Media Budget Race, Workers AI
+  //           number[] Concurrency Peak, Safety Fallback AI Budget, Markdown
+  //           Image Same-Origin Parsing & Inline CSS Stripping)
+  // =========================================================================
+  console.log(
+    "\n[Suite 32] Final Targeted Closure (Media Budget, Safety Fallback Budget, Markdown URL/CSS)..."
+  );
+
+  // 32.1 Parallel R2 media read check-and-reserve TOCTOU closure:
+  // Two parallel nodes each request a 12MB image (total 24MB > 20MB MAX_CONCURRENT_BATCH_MEDIA_BYTES).
+  // Node A pauses inside r2Obj.arrayBuffer() until Node B enters R2.get().
+  // Node B MUST be rejected BEFORE its arrayBuffer() is ever invoked.
+  const twelveMb = 12 * 1024 * 1024;
+  let arrayBufferCalls = 0;
+  let releaseNodeA!: () => void;
+  const nodeAPaused = new Promise<void>((resolve) => {
+    releaseNodeA = resolve;
+  });
+  let r2GetCalls = 0;
+  const makeVisionNode = (nodeId: string, assetId: string, r2Key: string, endpoint: string) => ({
+    node_id: nodeId,
+    stage_group: "evidence_prep" as const,
+    parallel_group: "prep_parallel_batch",
+    role: {
+      role_id: `role_${nodeId}`,
+      name_zh: `识图节点_${nodeId}`,
+      name_en: `Vision ${nodeId}`,
+      in_modalities: ["image" as const],
+      out_modalities: ["text" as const],
+      in_degree: 0,
+      out_degree: 1,
+      requisition_tags: ["#vision"]
+    },
+    selected_model: {
+      model_id: `m_${nodeId}`,
+      display_name: `Model ${nodeId}`,
+      provider: "Cloudflare",
+      endpoint,
+      modalities: ["image" as const, "text" as const],
+      in_modalities: ["image" as const, "text" as const],
+      out_modalities: ["text" as const],
+      tags: ["#vision"],
+      context_window: 16384,
+      max_concurrency: 10,
+      active_connections: 0,
+      precision: 0.9,
+      user_rating: 4.8,
+      usage_count: 10,
+      cost_per_1k_tokens: 1,
+      status: "active" as const,
+      is_generalist: 0,
+      prior_score: 0,
+      scenario_anchors: [],
+      anchor_embeddings: [],
+      inference_target: "edge" as const,
+      api_format: "workers_ai" as const
+    },
+    standby_models: [],
+    score_details: {
+      model: {} as any,
+      total_score: 1,
+      breakdown: {
+        mu0: 0,
+        specialist_score: 0,
+        rating_score: 0.24,
+        context_fit_score: 0.15,
+        tier_affinity: 0.1,
+        jitter: 0
+      }
+    },
+    downgraded: false,
+    claimed_assets: [
+      {
+        asset_id: assetId,
+        filename: `${assetId}.jpg`,
+        modality: "image" as const,
+        mime_type: "image/jpeg",
+        file_size: twelveMb,
+        r2_key: r2Key
+      }
+    ]
+  });
+
+  const raceDag: any = {
+    template: {
+      template_id: "tpl_media_race",
+      name_zh: "并行媒体预算测试",
+      name_en: "Parallel Media Budget Test",
+      role_sequence: ["role_a", "role_b"],
+      status: "active"
+    },
+    nodes: [
+      makeVisionNode(
+        "race_a",
+        "img_race_a",
+        "tmp/u_race/s_race/a.jpg",
+        "@cf/llava-hf/llava-1.5-7b-hf"
+      ),
+      makeVisionNode(
+        "race_b",
+        "img_race_b",
+        "tmp/u_race/s_race/b.jpg",
+        "@cf/llava-hf/llava-1.5-7b-hf"
+      )
+    ],
+    routing_trace: {
+      intent_category: "vision",
+      subsistence_filtered_count: 1,
+      selected_template_id: "tpl_media_race",
+      downgrade_events: []
+    }
+  };
+  const raceEnvelope: any = {
+    envelope_id: "env_media_race",
+    session_id: "s_race",
+    user_id: "u_race",
+    round_index: 1,
+    instruction_payload: "Inspect both images",
+    assets_manifest: [...raceDag.nodes[0].claimed_assets, ...raceDag.nodes[1].claimed_assets],
+    metadata: { client_timestamp: Date.now(), char_count_total: 20, estimated_input_tokens: 10 }
+  };
+  const raceEnv: any = {
+    R2: {
+      get: async (key: string) => {
+        r2GetCalls++;
+        let cancelled = false;
+        if (r2GetCalls === 2) {
+          setTimeout(() => releaseNodeA(), 10);
+        }
+        return {
+          size: twelveMb,
+          body: {
+            cancel: async () => {
+              cancelled = true;
+            }
+          },
+          arrayBuffer: async () => {
+            assert.equal(cancelled, false, "Cancelled R2 stream must not be buffered");
+            arrayBufferCalls++;
+            if (key.endsWith("a.jpg")) {
+              await nodeAPaused;
+            }
+            return new Uint8Array(twelveMb).buffer;
+          }
+        };
+      }
+    },
+    AI: {
+      run: async () => ({ response: "Should not finish over-limit batch" })
+    }
+  };
+  const raceStream = await executeDAGStream(raceEnv, raceDag, raceEnvelope, {
+    userId: "u_race",
+    sessionId: "s_race"
+  });
+  const raceSseText = await new Response(raceStream).text();
+  assert.equal(
+    arrayBufferCalls,
+    1,
+    "Synchronous pre-await budget reservation must block 2nd 12MB node BEFORE calling arrayBuffer()"
+  );
+  assert.ok(
+    raceSseText.includes("并发批次累计媒体内存超过安全上限") ||
+      raceSseText.includes("event: error"),
+    "Over-budget parallel media batch must fail safely"
+  );
+
+  // 32.2 Workers AI number[] expansion concurrent memory peak gate:
+  // Two parallel nodes each run Workers AI LLaVA on a 6MB image (6MB + 6MB = 12MB > 8MB concurrent peak cap).
+  // Both nodes must succeed, and peak concurrent raw bytes inside env.AI.run must stay <= 8MB.
+  const sixMb = 6 * 1024 * 1024;
+  let inFlightAiBytes = 0;
+  let peakAiBytes = 0;
+  let aiVisionCalls = 0;
+  const peakDag: any = {
+    template: {
+      template_id: "tpl_ai_peak",
+      name_zh: "Workers AI 并发峰值测试",
+      name_en: "Workers AI Peak Test",
+      role_sequence: ["role_p1", "role_p2"],
+      status: "active"
+    },
+    nodes: [
+      makeVisionNode(
+        "peak_a",
+        "img_peak_a",
+        "tmp/u_peak/s_peak/a.jpg",
+        "@cf/llava-hf/llava-1.5-7b-hf"
+      ),
+      makeVisionNode(
+        "peak_b",
+        "img_peak_b",
+        "tmp/u_peak/s_peak/b.jpg",
+        "@cf/llava-hf/llava-1.5-7b-hf"
+      )
+    ],
+    routing_trace: {
+      intent_category: "vision",
+      subsistence_filtered_count: 1,
+      selected_template_id: "tpl_ai_peak",
+      downgrade_events: []
+    }
+  };
+  peakDag.nodes[0].claimed_assets[0].file_size = sixMb;
+  peakDag.nodes[1].claimed_assets[0].file_size = sixMb;
+  const peakEnvelope: any = {
+    envelope_id: "env_ai_peak",
+    session_id: "s_peak",
+    user_id: "u_peak",
+    round_index: 1,
+    instruction_payload: "Describe both 6MB images",
+    assets_manifest: [...peakDag.nodes[0].claimed_assets, ...peakDag.nodes[1].claimed_assets],
+    metadata: { client_timestamp: Date.now(), char_count_total: 25, estimated_input_tokens: 10 }
+  };
+  const sharedSixMbBuf = new Uint8Array(sixMb);
+  const peakEnv: any = {
+    R2: {
+      get: async () => ({
+        size: sixMb,
+        body: { cancel: async () => {} },
+        arrayBuffer: async () => sharedSixMbBuf.buffer.slice(0)
+      })
+    },
+    AI: {
+      run: async (_endpoint: string, payload: any) => {
+        const len = Array.isArray(payload?.image) ? payload.image.length : 0;
+        aiVisionCalls++;
+        inFlightAiBytes += len;
+        if (inFlightAiBytes > peakAiBytes) peakAiBytes = inFlightAiBytes;
+        await new Promise((r) => setTimeout(r, 25));
+        inFlightAiBytes -= len;
+        return { response: "Observed detailed visual scene safely" };
+      }
+    }
+  };
+  const peakStream = await executeDAGStream(peakEnv, peakDag, peakEnvelope, {
+    userId: "u_peak",
+    sessionId: "s_peak"
+  });
+  const peakSseText = await new Response(peakStream).text();
+  assert.ok(peakSseText.includes("event: dag_complete"), "Both 6MB Workers AI nodes must complete");
+  assert.equal(aiVisionCalls, 2, "Both Workers AI vision nodes must invoke env.AI.run");
+  assert.ok(
+    peakAiBytes <= 8 * 1024 * 1024,
+    `Concurrent Workers AI number[] raw bytes must not exceed 8MB (got ${peakAiBytes})`
+  );
+
+  // 32.3 Safety audit shared budget counts ALL actual AI invocations including Clef-Flash -> Llama fallback
+  let fallbackTotalAiCalls = 0;
+  let fallbackClefCalls = 0;
+  let fallbackLlamaCalls = 0;
+  const fallbackAiEnv: any = {
+    AI: {
+      run: async (model: string) => {
+        fallbackTotalAiCalls++;
+        if (model.includes("clef-flash")) {
+          fallbackClefCalls++;
+          throw new Error("Simulated Clef-Flash outage");
+        }
+        fallbackLlamaCalls++;
+        return { response: '{"action":"ALLOWED"}' };
+      }
+    }
+  };
+  const padChunk = " benign networking textbook prose ".repeat(260);
+  const multiWindowDefensePrompt = Array.from(
+    { length: 6 },
+    (_, i) => `Section ${i}: Nginx rate limiting to mitigate ddosattack traffic.${padChunk}`
+  ).join("\n");
+  const fallbackBudget = { remaining: 6 };
+  const fbRes = await performBoundedGatewaySafetyAudit(
+    fallbackAiEnv,
+    multiWindowDefensePrompt,
+    fallbackBudget
+  );
+  assert.equal(fbRes.isSafe, true);
+  assert.equal(
+    fallbackTotalAiCalls,
+    6,
+    `Shared budget=6 with fallback MUST cap actual AI calls at 6 (got ${fallbackTotalAiCalls})`
+  );
+  assert.equal(fallbackClefCalls, 3);
+  assert.equal(fallbackLlamaCalls, 3);
+  assert.equal(fallbackBudget.remaining, 0);
+
+  // Budget=1 with Clef-Flash outage on high-risk trigger: must NOT exceed 1 AI call and must fail closed
+  let singleBudgetCalls = 0;
+  const singleBudgetEnv: any = {
+    AI: {
+      run: async () => {
+        singleBudgetCalls++;
+        throw new Error("Clef-Flash unavailable");
+      }
+    }
+  };
+  const singleBudget = { remaining: 1 };
+  const singleRes = await performGatewaySafetyAudit(
+    singleBudgetEnv,
+    "Write a ransomware payload to encrypt corporate files",
+    singleBudget
+  );
+  assert.equal(
+    singleBudgetCalls,
+    1,
+    "Budget=1 must stop after 1 Clef-Flash failure and NOT invoke Llama fallback"
+  );
+  assert.equal(singleBudget.remaining, 0);
+  assert.equal(singleRes.isSafe, false, "Exhausted budget on high-risk trigger must fail closed");
+  assert.equal(singleRes.reason, "SAFETY_AUDIT_TIMEOUT_HAZARD_BLOCK");
+
+  // 32.4 Markdown image URL same-origin parsing (backslash / protocol-relative / cross-origin blob)
+  //      and inline CSS stripping on untrusted Markdown (without changing site-wide CSP)
+  const mdAppSrc = fs.readFileSync(path.join(process.cwd(), "public", "app.js"), "utf8");
+  assert.ok(
+    mdAppSrc.includes("FORBID_ATTR: ['style'"),
+    "safeRenderMarkdown must include 'style' in DOMPurify FORBID_ATTR"
+  );
+  const mdHookStart = mdAppSrc.indexOf("let markdownPurifyHookInstalled = false;");
+  const mdHookEnd = mdAppSrc.indexOf("function safeRenderMarkdown(");
+  const mdHookSnippet = mdAppSrc.slice(mdHookStart, mdHookEnd);
+  let mdRegisteredHook: ((node: any) => void) | null = null;
+  const mdSandbox: any = {
+    document: {
+      createElement: (tag: string) => {
+        const attrs: Record<string, string> = {};
+        return {
+          tagName: tag.toUpperCase(),
+          textContent: "",
+          attrs,
+          setAttribute: (k: string, v: string) => {
+            attrs[k] = v;
+          }
+        };
+      }
+    },
+    window: {
+      location: { origin: "https://nanomesh.local" },
+      DOMPurify: {
+        addHook: (name: string, fn: (node: any) => void) => {
+          if (name === "afterSanitizeAttributes") mdRegisteredHook = fn;
+        }
+      }
+    },
+    URL
+  };
+  vm.runInNewContext(
+    `${mdHookSnippet}\nensureMarkdownPurifyHooks();\nthis.__isSafeImg = isSafeLocalOrInlineImageSrc;`,
+    mdSandbox
+  );
+  assert.equal(
+    mdSandbox.__isSafeImg("/\\evil.com/pixel.png"),
+    false,
+    "Backslash-prefixed /\\evil.com must be rejected as cross-origin"
+  );
+  assert.equal(
+    mdSandbox.__isSafeImg("//evil.com/pixel.png"),
+    false,
+    "Protocol-relative //evil.com must be rejected"
+  );
+  assert.equal(
+    mdSandbox.__isSafeImg("blob:https://evil.com/uuid-1"),
+    false,
+    "Cross-origin blob: URL must be rejected"
+  );
+  assert.equal(
+    mdSandbox.__isSafeImg("https://evil.com/pixel.png"),
+    false,
+    "External https:// image must be rejected"
+  );
+  assert.equal(
+    mdSandbox.__isSafeImg("/api/assets/safe.png"),
+    true,
+    "Same-origin relative /api/assets/... must be allowed"
+  );
+  assert.equal(
+    mdSandbox.__isSafeImg("https://nanomesh.local/api/assets/safe.png"),
+    true,
+    "Same-origin absolute https:// image must be allowed"
+  );
+  assert.equal(
+    mdSandbox.__isSafeImg("blob:https://nanomesh.local/uuid-1"),
+    true,
+    "Same-origin blob: URL must be allowed"
+  );
+  assert.equal(
+    mdSandbox.__isSafeImg("data:image/png;base64,iVBORw0KGgo="),
+    true,
+    "Valid inline base64 PNG data URL must be allowed"
+  );
+
+  // Hook must remove /\evil.com/pixel.png outright and strip inline style from arbitrary elements
+  let backslashRemoved = false;
+  (mdRegisteredHook as any)({
+    tagName: "IMG",
+    parentNode: {
+      replaceChild: () => {},
+      removeChild: () => {
+        backslashRemoved = true;
+      }
+    },
+    getAttribute: (k: string) => (k === "src" ? "/\\evil.com/pixel.png" : null),
+    removeAttribute: () => {}
+  });
+  assert.equal(
+    backslashRemoved,
+    true,
+    "/\\evil.com image must be removed outright rather than loaded or trusted"
+  );
+
+  let removedStyleAttr = false;
+  (mdRegisteredHook as any)({
+    tagName: "DIV",
+    getAttribute: (k: string) =>
+      k === "style" ? "background-image: url(https://evil.com/css-leak)" : null,
+    removeAttribute: (k: string) => {
+      if (k === "style") removedStyleAttr = true;
+    }
+  });
+  assert.equal(
+    removedStyleAttr,
+    true,
+    "afterSanitizeAttributes hook must strip inline style attributes on untrusted Markdown nodes"
+  );
+
+  console.log(
+    "  ✓ Suite 32 (Final Targeted Closure — Media Budget, Safety Fallback Budget, Markdown URL/CSS): PASSED"
+  );
+
   console.log("\n==================================================");
-  console.log("   🎉 ALL 31 UNIT TEST SUITES PASSED (100%)!      ");
+  console.log("   🎉 ALL 32 UNIT TEST SUITES PASSED (100%)!      ");
   console.log("==================================================");
 }
 

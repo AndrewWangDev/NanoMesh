@@ -1767,6 +1767,52 @@ export async function executeDAGStream(
         let activeBatchMediaBytes = 0;
         const MAX_CONCURRENT_BATCH_MEDIA_BYTES = 20 * 1024 * 1024;
         const MAX_WORKERS_AI_BINARY_BYTES = 8 * 1024 * 1024;
+        const MAX_CONCURRENT_WORKERS_AI_NUMBER_ARRAY_BYTES = 8 * 1024 * 1024;
+        let activeWorkersAiBinaryBytes = 0;
+        const workersAiBinaryWaiters: Array<() => void> = [];
+        const notifyWorkersAiBinaryWaiters = () => {
+          while (workersAiBinaryWaiters.length > 0) {
+            const wake = workersAiBinaryWaiters.shift();
+            if (wake) wake();
+          }
+        };
+        const runWithWorkersAiBinaryBudget = async <T>(
+          rawBytes: number,
+          signal: AbortSignal,
+          fn: () => Promise<T>
+        ): Promise<T> => {
+          const needed = Math.max(0, rawBytes);
+          while (
+            activeWorkersAiBinaryBytes > 0 &&
+            activeWorkersAiBinaryBytes + needed > MAX_CONCURRENT_WORKERS_AI_NUMBER_ARRAY_BYTES
+          ) {
+            if (signal.aborted) {
+              const abortErr = new Error("Aborted");
+              abortErr.name = "AbortError";
+              throw abortErr;
+            }
+            await new Promise<void>((resolve) => {
+              const onWake = () => {
+                signal.removeEventListener("abort", onWake);
+                resolve();
+              };
+              signal.addEventListener("abort", onWake, { once: true });
+              workersAiBinaryWaiters.push(onWake);
+            });
+          }
+          if (signal.aborted) {
+            const abortErr = new Error("Aborted");
+            abortErr.name = "AbortError";
+            throw abortErr;
+          }
+          activeWorkersAiBinaryBytes += needed;
+          try {
+            return await fn();
+          } finally {
+            activeWorkersAiBinaryBytes = Math.max(0, activeWorkersAiBinaryBytes - needed);
+            notifyWorkersAiBinaryWaiters();
+          }
+        };
         for (const [storedNodeId, storedText] of Object.entries(initialBundle.nodeTextOutputs)) {
           const matchedNode = dag.nodes.find((n) => (n.node_id || n.role.role_id) === storedNodeId);
           if (matchedNode && typeof storedText === "string" && storedText.trim()) {
@@ -1942,9 +1988,10 @@ export async function executeDAGStream(
           asset: AssetDescriptor | undefined,
           label: string,
           maxBytes: number
-        ): Promise<Uint8Array | null> {
+        ): Promise<{ bytes: Uint8Array; reservedBytes: number } | null> {
           if (!asset?.r2_key || !env.R2) return null;
           await assertAssetAuthorized(asset);
+          let reservedBytes = 0;
           try {
             const r2Obj = await env.R2.get(asset.r2_key);
             if (!r2Obj) {
@@ -1962,16 +2009,19 @@ export async function executeDAGStream(
                 `${label}资产体积超过 ${limitMb}MB 内存安全上限，已拒绝加载以防止 Worker 内存溢出。`
               );
             }
-            if (
-              typeof r2Obj.size === "number" &&
-              activeBatchMediaBytes + r2Obj.size > MAX_CONCURRENT_BATCH_MEDIA_BYTES
-            ) {
-              try {
-                await (r2Obj as any).body?.cancel?.();
-              } catch {}
-              throw new Error(
-                `${label}并发批次累计媒体内存超过安全上限，已拒绝加载以防止 Worker 内存溢出。`
-              );
+            // Atomically check AND reserve batch media budget synchronously BEFORE awaiting arrayBuffer()
+            // so concurrent parallel nodes cannot both pass the ceiling check and over-allocate.
+            if (typeof r2Obj.size === "number") {
+              if (activeBatchMediaBytes + r2Obj.size > MAX_CONCURRENT_BATCH_MEDIA_BYTES) {
+                try {
+                  await (r2Obj as any).body?.cancel?.();
+                } catch {}
+                throw new Error(
+                  `${label}并发批次累计媒体内存超过安全上限，已拒绝加载以防止 Worker 内存溢出。`
+                );
+              }
+              reservedBytes = r2Obj.size;
+              activeBatchMediaBytes += reservedBytes;
             }
             const buf = await r2Obj.arrayBuffer();
             if (buf.byteLength > maxBytes) {
@@ -1980,13 +2030,20 @@ export async function executeDAGStream(
                 `${label}资产体积超过 ${limitMb}MB 内存安全上限，已拒绝加载以防止 Worker 内存溢出。`
               );
             }
-            if (activeBatchMediaBytes + buf.byteLength > MAX_CONCURRENT_BATCH_MEDIA_BYTES) {
+            const deltaBytes = buf.byteLength - reservedBytes;
+            if (activeBatchMediaBytes + deltaBytes > MAX_CONCURRENT_BATCH_MEDIA_BYTES) {
               throw new Error(
                 `${label}并发批次累计媒体内存超过安全上限，已拒绝加载以防止 Worker 内存溢出。`
               );
             }
-            return new Uint8Array(buf);
+            activeBatchMediaBytes += deltaBytes;
+            reservedBytes = buf.byteLength;
+            return { bytes: new Uint8Array(buf), reservedBytes };
           } catch (r2Err: any) {
+            if (reservedBytes > 0) {
+              activeBatchMediaBytes = Math.max(0, activeBatchMediaBytes - reservedBytes);
+              reservedBytes = 0;
+            }
             if (String(r2Err?.message || "").includes("安全")) throw r2Err;
             console.error(`[Dispatcher] R2 ${label} retrieval error:`, r2Err);
             return null;
@@ -2691,14 +2748,13 @@ export async function executeDAGStream(
                   15 * 1024 * 1024
                 );
                 if (fetchedImg) {
-                  totalImageBytes += fetchedImg.byteLength;
-                  nodeHeldMediaBytes += fetchedImg.byteLength;
-                  activeBatchMediaBytes += fetchedImg.byteLength;
+                  totalImageBytes += fetchedImg.bytes.byteLength;
+                  nodeHeldMediaBytes += fetchedImg.reservedBytes;
                   if (!imageBytes) {
-                    imageBytes = fetchedImg;
+                    imageBytes = fetchedImg.bytes;
                   } else {
                     extraImageRaws.push({
-                      bytes: fetchedImg,
+                      bytes: fetchedImg.bytes,
                       mimeType: curImgAsset.mime_type || "image/jpeg"
                     });
                   }
@@ -2707,12 +2763,12 @@ export async function executeDAGStream(
 
               // 2b. Fetch audio from R2 bucket if required
               const audioAsset = nodeCtx.claimed_assets.find((a) => a.modality === "audio");
-              const audioBytes = audioAsset
+              const fetchedAudio = audioAsset
                 ? await fetchAuthorizedR2MediaBytes(audioAsset, "音频", 25 * 1024 * 1024)
                 : null;
-              if (audioBytes) {
-                nodeHeldMediaBytes += audioBytes.byteLength;
-                activeBatchMediaBytes += audioBytes.byteLength;
+              const audioBytes = fetchedAudio ? fetchedAudio.bytes : null;
+              if (fetchedAudio) {
+                nodeHeldMediaBytes += fetchedAudio.reservedBytes;
               }
 
               // Lazy Base64 cache: only encoded when an HTTP or Moondream candidate actually runs
@@ -3319,16 +3375,23 @@ export async function executeDAGStream(
                       );
                       continue;
                     }
-                    // LLaVA 1.5 7B Vision Model (Workers AI expects number[] image bytes)
-                    const aiRes = await callWithTimeout(
+                    // LLaVA 1.5 7B Vision Model (Workers AI expects number[] image bytes; gate concurrent expansion peak)
+                    const aiRes = await runWithWorkersAiBinaryBudget(
+                      imgBytesRef.byteLength,
+                      abortController.signal,
                       () =>
-                        env.AI.run(endpoint as any, {
-                          prompt: guardedPromptContent,
-                          image: Array.isArray(imgBytesRef) ? imgBytesRef : Array.from(imgBytesRef),
-                          max_tokens: 512
-                        }),
-                      40000,
-                      abortController.signal
+                        callWithTimeout(
+                          () =>
+                            env.AI.run(endpoint as any, {
+                              prompt: guardedPromptContent,
+                              image: Array.isArray(imgBytesRef)
+                                ? imgBytesRef
+                                : Array.from(imgBytesRef),
+                              max_tokens: 512
+                            }),
+                          40000,
+                          abortController.signal
+                        )
                     );
                     if (abortController.signal.aborted) {
                       const abortErr = new Error("Aborted");
@@ -3356,16 +3419,23 @@ export async function executeDAGStream(
                       );
                       continue;
                     }
-                    // Other Workers AI Vision models (e.g. LLaMA Vision expects number[] image bytes)
-                    const aiRes = await callWithTimeout(
+                    // Other Workers AI Vision models (e.g. LLaMA Vision expects number[] image bytes; gate concurrent expansion peak)
+                    const aiRes = await runWithWorkersAiBinaryBudget(
+                      imgBytesRef.byteLength,
+                      abortController.signal,
                       () =>
-                        env.AI.run(endpoint as any, {
-                          prompt: guardedPromptContent,
-                          image: Array.isArray(imgBytesRef) ? imgBytesRef : Array.from(imgBytesRef),
-                          max_tokens: 512
-                        }),
-                      40000,
-                      abortController.signal
+                        callWithTimeout(
+                          () =>
+                            env.AI.run(endpoint as any, {
+                              prompt: guardedPromptContent,
+                              image: Array.isArray(imgBytesRef)
+                                ? imgBytesRef
+                                : Array.from(imgBytesRef),
+                              max_tokens: 512
+                            }),
+                          40000,
+                          abortController.signal
+                        )
                     );
                     if (abortController.signal.aborted) {
                       const abortErr = new Error("Aborted");
@@ -3392,14 +3462,19 @@ export async function executeDAGStream(
                       );
                       continue;
                     }
-                    // Workers AI Whisper ASR Model (expects number[] audio bytes)
-                    const aiRes: any = await callWithTimeout(
+                    // Workers AI Whisper ASR Model (expects number[] audio bytes; gate concurrent expansion peak)
+                    const aiRes: any = await runWithWorkersAiBinaryBudget(
+                      audioBytes.byteLength,
+                      abortController.signal,
                       () =>
-                        env.AI.run(endpoint as any, {
-                          audio: Array.isArray(audioBytes) ? audioBytes : Array.from(audioBytes)
-                        }),
-                      45000,
-                      abortController.signal
+                        callWithTimeout(
+                          () =>
+                            env.AI.run(endpoint as any, {
+                              audio: Array.isArray(audioBytes) ? audioBytes : Array.from(audioBytes)
+                            }),
+                          45000,
+                          abortController.signal
+                        )
                     );
                     if (abortController.signal.aborted) {
                       const abortErr = new Error("Aborted");

@@ -1494,6 +1494,25 @@ export async function handleChatContinue(
     );
   }
 
+  // Enforce bounded per-user rate limit BEFORE any DB/plan load, handshake claim, R2 read, or Workers AI call
+  const contRateLimit = checkRateLimit(`continue:${session.userId}`, 12);
+  if (!contRateLimit.allowed) {
+    return new Response(
+      JSON.stringify({
+        error: "rate_limited",
+        retry_after: contRateLimit.retryAfter,
+        message: `请求过于频繁，请稍候 ${contRateLimit.retryAfter} 秒后再试。`
+      }),
+      {
+        status: 429,
+        headers: {
+          "Content-Type": "application/json; charset=utf-8",
+          "Retry-After": String(contRateLimit.retryAfter)
+        }
+      }
+    );
+  }
+
   // 2. Validate handshake record pre-condition before DAG compilation and billing
   const handshakeRecord = await env.DB.prepare(
     `
@@ -1537,96 +1556,76 @@ export async function handleChatContinue(
   // Trigger lazy sweep for expired orphan records & deferred R2 cleanups in background
   triggerLazyHandshakeSweep(env, ctx, session.userId);
 
-  // 3. Restore frozen DAG plan by (run_id, plan_hash) when present (prevents client plan drift/tampering)
-  let dag;
-  let effectiveEnvelope = body.envelope;
-  let storedStepOutputs: Record<string, string> = {};
-  let planIsReRun = false;
-  let planBaseCommitId: string | undefined = undefined;
-  let planExpectedParentCommitId: string | null = null;
-  let planExpectedBaseRevision: number | null = null;
-  let planExecOwner = "CLOUD";
-  const planRunId: string | undefined = typeof claims.rid === "string" ? claims.rid : undefined;
+  // 3. Require authoritative frozen DAG plan by (run_id, plan_hash).
+  // Every production /api/chat handover freezes a dag_run_plans record and embeds rid/ph in the JWT;
+  // un-frozen legacy re-orchestration is closed so continuation can never drift or run orchestration pre-claim.
+  const planRunId: string | undefined =
+    typeof claims.rid === "string" && claims.rid.trim() ? claims.rid.trim() : undefined;
   const planHash: string | undefined = typeof claims.ph === "string" ? claims.ph : undefined;
 
-  if (planRunId) {
-    const frozenPlan = await loadAndVerifyDagRunPlan(
-      env,
-      session.userId,
-      planRunId,
-      planHash || "",
-      body.envelope.session_id
+  if (!planRunId) {
+    return new Response(
+      JSON.stringify({
+        error: "plan_identity_mismatch",
+        message: "续接令牌缺少冻结执行计划标识，请重新发起会话。"
+      }),
+      {
+        status: 409,
+        headers: { "Content-Type": "application/json" }
+      }
     );
-    if (!frozenPlan) {
-      return new Response(
-        JSON.stringify({
-          error: "plan_identity_mismatch",
-          message: "续接计划签名与冻结执行图不一致或已失效，禁止跨图续接。"
-        }),
-        {
-          status: 409,
-          headers: { "Content-Type": "application/json" }
-        }
-      );
-    }
-    dag = frozenPlan.dag;
-    effectiveEnvelope = frozenPlan.resolvedEnvelope || frozenPlan.envelope;
-    storedStepOutputs = frozenPlan.stepOutputs || {};
-    planIsReRun = frozenPlan.isReRun;
-    planBaseCommitId = frozenPlan.baseCommitId;
-    planExpectedParentCommitId = frozenPlan.expectedParentCommitId;
-    planExpectedBaseRevision = frozenPlan.expectedBaseRevision;
-    planExecOwner = frozenPlan.execOwner;
-    if (frozenPlan.commitState === "COMMITTED") {
-      return new Response(
-        JSON.stringify({
-          error: "already_committed",
-          message: "该运行已完成状态提交，禁止重放执行。"
-        }),
-        {
-          status: 409,
-          headers: { "Content-Type": "application/json" }
-        }
-      );
-    }
-    if (frozenPlan.commitState === "FAILED" || frozenPlan.commitState === "ABORTED") {
-      return new Response(
-        JSON.stringify({
-          error: "run_aborted",
-          message: "该运行已失败或已被用户放弃，无法继续执行。"
-        }),
-        {
-          status: 409,
-          headers: { "Content-Type": "application/json" }
-        }
-      );
-    }
-  } else {
-    const orchestrationOpts: OrchestrationOptions = {
-      ...(body.orchestration_options || {}),
-      chosenTemplateId: claims.tid,
-      chosenRoleModels: claims.mids || body.orchestration_options?.chosenRoleModels,
-      continuationMode: true
-    };
+  }
 
-    try {
-      dag = await runOrchestrationPipeline(env, body.envelope, orchestrationOpts);
-    } catch (err: any) {
-      console.error("[ChatContinue] Orchestration error:", err);
-      return new Response(
-        JSON.stringify({
-          error: "orchestration_failed",
-          message:
-            env.ENVIRONMENT === "production"
-              ? "Failed to re-instantiate continuation pipeline"
-              : err.message || "Failed to re-instantiate continuation pipeline"
-        }),
-        {
-          status: 500,
-          headers: { "Content-Type": "application/json" }
-        }
-      );
-    }
+  const frozenPlan = await loadAndVerifyDagRunPlan(
+    env,
+    session.userId,
+    planRunId,
+    planHash || "",
+    body.envelope.session_id
+  );
+  if (!frozenPlan) {
+    return new Response(
+      JSON.stringify({
+        error: "plan_identity_mismatch",
+        message: "续接计划签名与冻结执行图不一致或已失效，禁止跨图续接。"
+      }),
+      {
+        status: 409,
+        headers: { "Content-Type": "application/json" }
+      }
+    );
+  }
+  const dag = frozenPlan.dag;
+  const effectiveEnvelope = frozenPlan.resolvedEnvelope || frozenPlan.envelope;
+  const storedStepOutputs: Record<string, string> = frozenPlan.stepOutputs || {};
+  const planIsReRun = frozenPlan.isReRun;
+  const planBaseCommitId = frozenPlan.baseCommitId;
+  const planExpectedParentCommitId = frozenPlan.expectedParentCommitId;
+  const planExpectedBaseRevision = frozenPlan.expectedBaseRevision;
+  const planExecOwner = frozenPlan.execOwner;
+  if (frozenPlan.commitState === "COMMITTED") {
+    return new Response(
+      JSON.stringify({
+        error: "already_committed",
+        message: "该运行已完成状态提交，禁止重放执行。"
+      }),
+      {
+        status: 409,
+        headers: { "Content-Type": "application/json" }
+      }
+    );
+  }
+  if (frozenPlan.commitState === "FAILED" || frozenPlan.commitState === "ABORTED") {
+    return new Response(
+      JSON.stringify({
+        error: "run_aborted",
+        message: "该运行已失败或已被用户放弃，无法继续执行。"
+      }),
+      {
+        status: 409,
+        headers: { "Content-Type": "application/json" }
+      }
+    );
   }
 
   let startStepIndex = Number(claims.nxt);
@@ -1695,7 +1694,7 @@ export async function handleChatContinue(
 
   let hasReservedCredit = false;
   let expectedContinueCost = 0;
-  const billingRunId = planRunId || "legacy:" + claims.jti;
+  const billingRunId = planRunId;
   const resumePhaseLabel = "resume_" + claims.jti;
   const clientSupportsWebGPU =
     (body as any).capabilities?.webgpu_handover_v3 ??
@@ -1703,23 +1702,6 @@ export async function handleChatContinue(
     true;
 
   try {
-    const contRateLimit = checkRateLimit(`continue:${session.userId}`, 10);
-    if (!contRateLimit.allowed) {
-      return new Response(
-        JSON.stringify({
-          error: "rate_limited",
-          retry_after: contRateLimit.retryAfter,
-          message: `请求过于频繁，请稍候 ${contRateLimit.retryAfter} 秒后再试。`
-        }),
-        {
-          status: 429,
-          headers: {
-            "Content-Type": "application/json; charset=utf-8",
-            "Retry-After": String(contRateLimit.retryAfter)
-          }
-        }
-      );
-    }
     if (body.status === "candidate_failed") {
       // Standby Failover: The node that failed was step (claims.nxt - 1)
       const failedStepIdx = Math.max(0, startStepIndex - 1);
@@ -1837,7 +1819,7 @@ export async function handleChatContinue(
       if (completedIdx >= 0 && dag.nodes[completedIdx]) {
         const completedNodeId =
           dag.nodes[completedIdx].node_id || dag.nodes[completedIdx].role.role_id;
-        const expected = dag.nodes[completedIdx].role.out_modalities.find(
+        const expected = (dag.nodes[completedIdx].role?.out_modalities || []).find(
           (m) => m === "image" || m === "audio"
         );
         if (planRunId && expected && (body.output_asset_id || dag.browser_media_version)) {
