@@ -916,7 +916,19 @@ document.addEventListener('DOMContentLoaded', () => {
       }
     };
 
+    let requestInFlight = false;
+    let modalClosed = false;
+    const btnSendCode = overlay.querySelector('#btn-send-reset-code');
+    const btnSubmit = overlay.querySelector('#btn-submit-reset');
+
+    const syncModalActionButtons = () => {
+      if (modalClosed || !overlay.isConnected) return;
+      if (btnSubmit) btnSubmit.disabled = requestInFlight;
+      if (btnSendCode) btnSendCode.disabled = requestInFlight || countdownTimer !== null;
+    };
+
     const closeResetModal = () => {
+      modalClosed = true;
       if (resetTsWaitTimer) {
         clearInterval(resetTsWaitTimer);
         resetTsWaitTimer = null;
@@ -940,8 +952,8 @@ document.addEventListener('DOMContentLoaded', () => {
 
     overlay.querySelector('#btn-cancel-reset').onclick = closeResetModal;
 
-    const btnSendCode = overlay.querySelector('#btn-send-reset-code');
     btnSendCode.onclick = async () => {
+      if (requestInFlight || modalClosed || countdownTimer !== null) return;
       const email = overlay.querySelector('#reset-email').value.trim();
       if (!email) return showToast(t('auth.invalidEmail'));
       const turnstileToken = getResetTurnstileToken();
@@ -950,7 +962,8 @@ document.addEventListener('DOMContentLoaded', () => {
         shakeModalTurnstile();
         return;
       }
-      btnSendCode.disabled = true;
+      requestInFlight = true;
+      syncModalActionButtons();
       try {
         const res = await fetch('/api/auth/forgot-password', {
           method: 'POST',
@@ -958,6 +971,7 @@ document.addEventListener('DOMContentLoaded', () => {
           body: JSON.stringify({ email, turnstile_token: turnstileToken, lang: getLocale() })
         });
         const data = await res.json().catch(() => ({}));
+        if (modalClosed || !overlay.isConnected) return;
         resetModalTurnstile();
         if (res.ok) {
           showToast(t('auth.codeSent'), 'success');
@@ -965,28 +979,35 @@ document.addEventListener('DOMContentLoaded', () => {
           btnSendCode.textContent = `${s}s`;
           if (countdownTimer) clearInterval(countdownTimer);
           countdownTimer = setInterval(() => {
+            if (modalClosed || !overlay.isConnected) {
+              clearInterval(countdownTimer);
+              countdownTimer = null;
+              return;
+            }
             s--;
             btnSendCode.textContent = `${s}s`;
             if (s <= 0) {
               clearInterval(countdownTimer);
               countdownTimer = null;
-              btnSendCode.disabled = false;
               btnSendCode.textContent = t('auth.sendResetCode');
+              syncModalActionButtons();
             }
           }, 1000);
         } else {
           showToast(t(data.error || 'error.emailSendFailed'));
-          btnSendCode.disabled = false;
         }
       } catch {
+        if (modalClosed || !overlay.isConnected) return;
         resetModalTurnstile();
         showToast(t('error.networkError'));
-        btnSendCode.disabled = false;
+      } finally {
+        requestInFlight = false;
+        syncModalActionButtons();
       }
     };
 
-    const btnSubmit = overlay.querySelector('#btn-submit-reset');
     btnSubmit.onclick = async () => {
+      if (requestInFlight || modalClosed) return;
       const email = overlay.querySelector('#reset-email').value.trim();
       const code = overlay.querySelector('#reset-code').value.trim();
       const newPassword = overlay.querySelector('#reset-new-password').value;
@@ -1000,7 +1021,8 @@ document.addEventListener('DOMContentLoaded', () => {
         shakeModalTurnstile();
         return;
       }
-      btnSubmit.disabled = true;
+      requestInFlight = true;
+      syncModalActionButtons();
       try {
         const res = await fetch('/api/auth/reset-password', {
           method: 'POST',
@@ -1008,6 +1030,7 @@ document.addEventListener('DOMContentLoaded', () => {
           body: JSON.stringify({ email, code, newPassword, turnstile_token: turnstileToken })
         });
         const data = await res.json().catch(() => ({}));
+        if (modalClosed || !overlay.isConnected) return;
         if (res.ok) {
           showToast(t('auth.resetPasswordSuccess'), 'success');
           closeResetModal();
@@ -1016,12 +1039,14 @@ document.addEventListener('DOMContentLoaded', () => {
         } else {
           resetModalTurnstile();
           showToast(t(data.error || 'error.loginFailed'));
-          btnSubmit.disabled = false;
         }
       } catch {
+        if (modalClosed || !overlay.isConnected) return;
         resetModalTurnstile();
         showToast(t('error.networkError'));
-        btnSubmit.disabled = false;
+      } finally {
+        requestInFlight = false;
+        syncModalActionButtons();
       }
     };
   });

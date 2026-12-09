@@ -7342,8 +7342,11 @@ async function runUnitTests() {
       resetAuthJsSrc.includes("window.turnstile.render(resetTsContainer") &&
       resetAuthJsSrc.includes("window.turnstile.getResponse(resetTsWidgetId)") &&
       resetAuthJsSrc.includes("window.turnstile.reset(resetTsWidgetId)") &&
-      resetAuthJsSrc.includes("window.turnstile.remove(resetTsWidgetId)"),
-    "Forgot/reset password modal must manage an isolated visible Turnstile widget lifecycle"
+      resetAuthJsSrc.includes("window.turnstile.remove(resetTsWidgetId)") &&
+      resetAuthJsSrc.includes("let requestInFlight = false;") &&
+      resetAuthJsSrc.includes("let modalClosed = false;") &&
+      resetAuthJsSrc.includes("if (modalClosed || !overlay.isConnected) return;"),
+    "Forgot/reset password modal must manage an isolated visible Turnstile widget lifecycle, shared requestInFlight mutex, and late-response close guard"
   );
   const requiredNewErrorKeys = [
     "error.passkeyVerifyFailed",
