@@ -7478,8 +7478,85 @@ async function verifyFinalTargetedClosureRegressions(
     "Expired EXECUTING lease must strictly block commit even without takeover"
   );
 
+  // -------------------------------------------------------------------------
+  // 5. Browser tail failure during EXECUTING releases lock via /cancel-browser-download
+  //    (forged client_commit_token fails 403/409; valid token succeeds 200 and unlocks session)
+  // -------------------------------------------------------------------------
+  const tailSess = "sess_fc_tail_exec_cancel";
+  const tailRun = "run_fc_tail_exec_cancel";
+  const tailEnvPayload = buildEnvelope(tailSess, fcUser, "Run local tail model");
+  await registerAndFreezeDagRunPlan(env, {
+    runId: tailRun,
+    userId: fcUser,
+    sessionId: tailSess,
+    clientOpId: "op_fc_tail_cancel_1",
+    requestDigest: "dig_fc_tail_cancel_1",
+    planHash: "ph_fc_tail_cancel_1",
+    dag: fcSimpleDag,
+    originalEnvelope: tailEnvPayload,
+    resolvedEnvelope: tailEnvPayload,
+    isReRun: false,
+    expectedParentCommitId: null,
+    expectedBaseRevision: null
+  });
+  const tailLock = await acquireSessionExecutionLock(env, {
+    userId: fcUser,
+    sessionId: tailSess,
+    runId: tailRun,
+    clientOpId: "op_fc_tail_cancel_1"
+  });
+  assert.equal(tailLock.ok, true);
+  const tailToken = await acquireBrowserTailCredential(env, fcUser, tailSess, tailRun);
+  assert.ok(tailToken);
+
+  const forgedCancelRes = await worker.fetch(
+    new Request(`https://nanomesh.local/api/session/${tailSess}/cancel-browser-download`, {
+      method: "POST",
+      headers: {
+        Cookie: `session=${fcToken}`,
+        Origin: "https://nanomesh.local",
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({ run_id: tailRun, client_commit_token: "forged-tail-token" })
+    }),
+    env,
+    {} as ExecutionContext
+  );
+  assert.equal(
+    forgedCancelRes.status,
+    409,
+    "Forged client_commit_token must not cancel active browser tail run"
+  );
+
+  const validCancelRes = await worker.fetch(
+    new Request(`https://nanomesh.local/api/session/${tailSess}/cancel-browser-download`, {
+      method: "POST",
+      headers: {
+        Cookie: `session=${fcToken}`,
+        Origin: "https://nanomesh.local",
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({ run_id: tailRun, client_commit_token: tailToken })
+    }),
+    env,
+    {} as ExecutionContext
+  );
+  assert.equal(
+    validCancelRes.status,
+    200,
+    "Valid client_commit_token must release EXECUTING browser tail lock via /cancel-browser-download"
+  );
+  assert.equal(((await validCancelRes.json()) as any).cancelled, true);
+  const tailStateAfter = db
+    .prepare(
+      "SELECT active_run_id, occupancy_phase FROM chat_session_states WHERE user_id = ? AND session_id = ?"
+    )
+    .get(fcUser, tailSess) as any;
+  assert.equal(tailStateAfter.active_run_id, null);
+  assert.equal(tailStateAfter.occupancy_phase, null);
+
   console.log(
-    "  ✓ Final Targeted Closure SQLite Regressions (32-doc CAS <=24 binds, Missing-Origin CSRF, Closed No-RID Continue & Pre-Claim Rate Limit, AWAITING_COMMIT Late-Commit Invariants): PASSED"
+    "  ✓ Final Targeted Closure SQLite Regressions (32-doc CAS <=24 binds, Missing-Origin CSRF, Closed No-RID Continue & Pre-Claim Rate Limit, AWAITING_COMMIT Late-Commit Invariants, Browser Tail Cancel Lock Release): PASSED"
   );
 }
 

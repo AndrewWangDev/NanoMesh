@@ -6431,38 +6431,24 @@ document.addEventListener('DOMContentLoaded', async () => {
 
           let lockReleasedOnFailure = false;
           const releaseServerLockOnBrowserFailure = async () => {
-            if (lockReleasedOnFailure || !leaseSessionId || !leaseRunId) return;
+            if (lockReleasedOnFailure || !leaseSessionId || !leaseRunId || !cancelCredential) return;
             lockReleasedOnFailure = true;
             try {
               const sessionUrl = '/api/session/' + encodeURIComponent(leaseSessionId);
-              if (isTailNode && data.client_commit_token) {
-                const res = await fetch(sessionUrl + '/abandon', {
-                  method: 'POST',
-                  keepalive: true,
-                  headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify({
-                    run_id: leaseRunId,
-                    client_commit_token: data.client_commit_token
-                  })
-                });
-                const body = res.ok ? await res.json().catch(() => null) : null;
-                if (body?.authoritative_git_state && window.chatSessionId === leaseSessionId) {
-                  hydrateGitStateFromServer(body.authoritative_git_state);
-                }
-              } else if (cancelCredential) {
-                const res = await fetch(sessionUrl + '/cancel-browser-download', {
-                  method: 'POST',
-                  keepalive: true,
-                  headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify({
-                    run_id: leaseRunId,
-                    ...cancelCredential
-                  })
-                });
-                const body = res.ok ? await res.json().catch(() => null) : null;
-                if (body?.authoritative_git_state && window.chatSessionId === leaseSessionId) {
-                  hydrateGitStateFromServer(body.authoritative_git_state);
-                }
+              // During active browser execution (both intermediate and tail nodes), occupancy_phase is EXECUTING;
+              // release the lock via /cancel-browser-download using the signed continuation_token or client_commit_token.
+              const res = await fetch(sessionUrl + '/cancel-browser-download', {
+                method: 'POST',
+                keepalive: true,
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  run_id: leaseRunId,
+                  ...cancelCredential
+                })
+              });
+              const body = await res.json().catch(() => null);
+              if (body?.authoritative_git_state && window.chatSessionId === leaseSessionId) {
+                hydrateGitStateFromServer(body.authoritative_git_state);
               }
             } catch (relErr) {
               console.warn('[LocalRunner] Failed to release server lock after browser failure:', relErr);

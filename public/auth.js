@@ -830,9 +830,13 @@ document.addEventListener('DOMContentLoaded', () => {
           <button type="button" id="btn-send-reset-code" class="btn btn-outline" style="white-space:nowrap; font-size:0.85rem;">${t('auth.sendResetCode')}</button>
         </div>
 
-        <div style="margin-bottom:1.5rem;">
+        <div style="margin-bottom:1rem;">
           <label style="font-size:0.85rem; color:var(--text-secondary); display:block; margin-bottom:0.25rem;">${t('auth.newPassword')}</label>
           <input type="password" id="reset-new-password" class="input-field" style="width:100%; box-sizing:border-box;" placeholder="${t('auth.passwordRule')}">
+        </div>
+
+        <div class="turnstile-wrapper" style="margin-bottom:1rem;">
+          <div class="turnstile-widget" id="reset-turnstile-container"></div>
         </div>
 
         <div style="display:flex; gap:0.75rem; justify-content:flex-end;">
@@ -849,13 +853,103 @@ document.addEventListener('DOMContentLoaded', () => {
       resetEmailEl.value = initialEmail;
     }
 
-    overlay.querySelector('#btn-cancel-reset').onclick = () => overlay.remove();
+    let resetTsWidgetId = null;
+    let resetTsWaitTimer = null;
+    let countdownTimer = null;
+    const resetTsContainer = overlay.querySelector('#reset-turnstile-container');
+
+    const renderResetTurnstile = () => {
+      if (resetTsWidgetId !== null || !resetTsContainer || !window.turnstile || !siteKey) {
+        return false;
+      }
+      resetTsContainer.innerHTML = '';
+      resetTsWidgetId = window.turnstile.render(resetTsContainer, {
+        sitekey: siteKey,
+        theme: document.documentElement.getAttribute('data-theme') || 'dark'
+      });
+      return true;
+    };
+
+    if (!renderResetTurnstile()) {
+      let waitTicks = 0;
+      resetTsWaitTimer = setInterval(() => {
+        waitTicks++;
+        if (renderResetTurnstile() || waitTicks >= 100 || !overlay.isConnected) {
+          clearInterval(resetTsWaitTimer);
+          resetTsWaitTimer = null;
+        }
+      }, 100);
+    }
+
+    const getResetTurnstileToken = () => {
+      if (
+        resetTsWidgetId !== null &&
+        window.turnstile &&
+        typeof window.turnstile.getResponse === 'function'
+      ) {
+        try {
+          const val = window.turnstile.getResponse(resetTsWidgetId);
+          if (typeof val === 'string' && val.trim()) return val.trim();
+        } catch {}
+      }
+      return overlay.querySelector('[name="cf-turnstile-response"]')?.value?.trim() || '';
+    };
+
+    const resetModalTurnstile = () => {
+      if (
+        resetTsWidgetId !== null &&
+        window.turnstile &&
+        typeof window.turnstile.reset === 'function'
+      ) {
+        try {
+          window.turnstile.reset(resetTsWidgetId);
+        } catch {}
+      }
+    };
+
+    const shakeModalTurnstile = () => {
+      const wrapper = resetTsContainer?.closest('.turnstile-wrapper') || resetTsContainer;
+      if (wrapper) {
+        wrapper.classList.remove('shake-highlight');
+        void wrapper.offsetWidth;
+        wrapper.classList.add('shake-highlight');
+      }
+    };
+
+    const closeResetModal = () => {
+      if (resetTsWaitTimer) {
+        clearInterval(resetTsWaitTimer);
+        resetTsWaitTimer = null;
+      }
+      if (countdownTimer) {
+        clearInterval(countdownTimer);
+        countdownTimer = null;
+      }
+      if (
+        resetTsWidgetId !== null &&
+        window.turnstile &&
+        typeof window.turnstile.remove === 'function'
+      ) {
+        try {
+          window.turnstile.remove(resetTsWidgetId);
+        } catch {}
+      }
+      resetTsWidgetId = null;
+      overlay.remove();
+    };
+
+    overlay.querySelector('#btn-cancel-reset').onclick = closeResetModal;
 
     const btnSendCode = overlay.querySelector('#btn-send-reset-code');
     btnSendCode.onclick = async () => {
       const email = overlay.querySelector('#reset-email').value.trim();
       if (!email) return showToast(t('auth.invalidEmail'));
-      const turnstileToken = document.querySelector('[name="cf-turnstile-response"]')?.value || '';
+      const turnstileToken = getResetTurnstileToken();
+      if (!turnstileToken) {
+        showToast(t('error.invalidCaptcha'));
+        shakeModalTurnstile();
+        return;
+      }
       btnSendCode.disabled = true;
       try {
         const res = await fetch('/api/auth/forgot-password', {
@@ -864,18 +958,18 @@ document.addEventListener('DOMContentLoaded', () => {
           body: JSON.stringify({ email, turnstile_token: turnstileToken, lang: getLocale() })
         });
         const data = await res.json().catch(() => ({}));
-        if (window.turnstile && typeof window.turnstile.reset === 'function') {
-          try { window.turnstile.reset(); } catch {}
-        }
+        resetModalTurnstile();
         if (res.ok) {
           showToast(t('auth.codeSent'), 'success');
           let s = 60;
           btnSendCode.textContent = `${s}s`;
-          const intv = setInterval(() => {
+          if (countdownTimer) clearInterval(countdownTimer);
+          countdownTimer = setInterval(() => {
             s--;
             btnSendCode.textContent = `${s}s`;
             if (s <= 0) {
-              clearInterval(intv);
+              clearInterval(countdownTimer);
+              countdownTimer = null;
               btnSendCode.disabled = false;
               btnSendCode.textContent = t('auth.sendResetCode');
             }
@@ -885,6 +979,7 @@ document.addEventListener('DOMContentLoaded', () => {
           btnSendCode.disabled = false;
         }
       } catch {
+        resetModalTurnstile();
         showToast(t('error.networkError'));
         btnSendCode.disabled = false;
       }
@@ -899,7 +994,12 @@ document.addEventListener('DOMContentLoaded', () => {
       if (!code) return showToast(t('auth.enterCode'));
       if (!newPassword || newPassword.length < 8) return showToast(t('auth.passwordRule'));
 
-      const turnstileToken = document.querySelector('[name="cf-turnstile-response"]')?.value || '';
+      const turnstileToken = getResetTurnstileToken();
+      if (!turnstileToken) {
+        showToast(t('error.invalidCaptcha'));
+        shakeModalTurnstile();
+        return;
+      }
       btnSubmit.disabled = true;
       try {
         const res = await fetch('/api/auth/reset-password', {
@@ -908,19 +1008,18 @@ document.addEventListener('DOMContentLoaded', () => {
           body: JSON.stringify({ email, code, newPassword, turnstile_token: turnstileToken })
         });
         const data = await res.json().catch(() => ({}));
-        if (window.turnstile && typeof window.turnstile.reset === 'function') {
-          try { window.turnstile.reset(); } catch {}
-        }
         if (res.ok) {
           showToast(t('auth.resetPasswordSuccess'), 'success');
-          overlay.remove();
+          closeResetModal();
           const emailInput = document.getElementById('email');
           if (emailInput) emailInput.value = email;
         } else {
+          resetModalTurnstile();
           showToast(t(data.error || 'error.loginFailed'));
           btnSubmit.disabled = false;
         }
       } catch {
+        resetModalTurnstile();
         showToast(t('error.networkError'));
         btnSubmit.disabled = false;
       }

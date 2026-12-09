@@ -6688,9 +6688,15 @@ async function runUnitTests() {
   );
   assert.ok(
     w4AppJs.includes("releaseServerLockOnBrowserFailure") &&
-      w4AppJs.includes("sessionUrl + '/abandon'") &&
+      w4AppJs.includes("sessionUrl + '/cancel-browser-download'") &&
+      !w4AppJs
+        .slice(
+          w4AppJs.indexOf("const releaseServerLockOnBrowserFailure"),
+          w4AppJs.indexOf("worker.onerror =")
+        )
+        .includes("sessionUrl + '/abandon'") &&
       w4AppJs.includes("keepalive: true"),
-    "Browser failure path must release server lock with real run credentials"
+    "Browser failure path must release EXECUTING lock via /cancel-browser-download with real run credentials"
   );
   assert.equal(
     w4AppJs.includes(".dag-card-model-name"),
@@ -7328,8 +7334,31 @@ async function runUnitTests() {
     "afterSanitizeAttributes hook must strip inline style attributes on untrusted Markdown nodes"
   );
 
+  // 32.5 Forgot-password modal mounts its own Turnstile widget and cleans it up on close;
+  //      all newly added Passkey / account-deletion backend error keys exist in zh & en i18n.
+  const resetAuthJsSrc = fs.readFileSync(path.join(process.cwd(), "public", "auth.js"), "utf8");
+  assert.ok(
+    resetAuthJsSrc.includes('id="reset-turnstile-container"') &&
+      resetAuthJsSrc.includes("window.turnstile.render(resetTsContainer") &&
+      resetAuthJsSrc.includes("window.turnstile.getResponse(resetTsWidgetId)") &&
+      resetAuthJsSrc.includes("window.turnstile.reset(resetTsWidgetId)") &&
+      resetAuthJsSrc.includes("window.turnstile.remove(resetTsWidgetId)"),
+    "Forgot/reset password modal must manage an isolated visible Turnstile widget lifecycle"
+  );
+  const requiredNewErrorKeys = [
+    "error.passkeyVerifyFailed",
+    "error.passkeyChallengeAlreadyUsed",
+    "error.passkeyAttestationFailed",
+    "error.deleteConfirmRequired",
+    "error.passwordRequired"
+  ];
+  for (const key of requiredNewErrorKeys) {
+    assert.ok(seenI18n.zh.has(key), `public/i18n.js zh must define ${key}`);
+    assert.ok(seenI18n.en.has(key), `public/i18n.js en must define ${key}`);
+  }
+
   console.log(
-    "  ✓ Suite 32 (Final Targeted Closure — Media Budget, Safety Fallback Budget, Markdown URL/CSS): PASSED"
+    "  ✓ Suite 32 (Final Targeted Closure — Media Budget, Safety Fallback Budget, Markdown URL/CSS, Reset Turnstile & Error i18n): PASSED"
   );
 
   console.log("\n==================================================");
