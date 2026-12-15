@@ -303,6 +303,7 @@
       <div class="dag-canvas-container" id="dag-canvas-container">
         <svg class="dag-svg-canvas" id="dag-svg-canvas"></svg>
         <div class="dag-nodes-container" id="dag-nodes-container"></div>
+        <div class="dag-edge-labels-layer" id="dag-edge-labels-layer" aria-label="Workflow edge asset labels"></div>
       </div>
 
       <!-- Node Inspector Floating Properties Panel (Auto-save) -->
@@ -325,6 +326,9 @@
           </div>
         </div>
       </div>
+
+      <!-- DAG Edge Asset Detail Popover (Read-only inspection) -->
+      <aside class="dag-edge-popover" id="dag-edge-popover" role="dialog" aria-modal="false" hidden></aside>
     </section>
 
     <!-- Right 35% Pane: Mesh Stream -->

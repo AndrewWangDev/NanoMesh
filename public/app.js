@@ -5,6 +5,13 @@ import {
   getCompactIntentName, getCompactArbitrationText, formatMeasuredDuration
 } from './i18n.js?v=20261215-views';
 import { createWorkspaceView } from './workspace-view.js?v=20261215-views';
+import {
+  buildDagEdgeModel,
+  projectDagEdgesToVisible,
+  formatEdgeLabelSummary,
+  formatEdgeTooltipSummary,
+  computeEdgeLabelPlacement
+} from './dag-edges.js?v=20261215-views';
 
 function localToast(message, type = 'error') {
   const container = document.getElementById('toast-container');
@@ -582,12 +589,23 @@ window.openSettingsModal = function(tabName = 'account') {
 };
 
 document.addEventListener('DOMContentLoaded', async () => {
-  const workspaceView = createWorkspaceView(t, () => renderDagSvgConnectors(), () => {
+  let _dagConnectorRefreshRaf = null;
+  let _activeDagEdgeMap = new Map();
+  let _openDagEdgeKey = null;
+  let _openDagEdgeMode = null; // 'pinned' | 'preview' | null
+  let _openDagEdgeAnchorEl = null;
+  let _dagEdgeHoverOpenTimer = null;
+  let _dagEdgeHoverCloseTimer = null;
+  let _isRestoringEdgeFocus = false;
+  let _lastCanvasScrollSize = { w: 0, h: 0 };
+
+  const workspaceView = createWorkspaceView(t, () => scheduleDagConnectorsRefresh(), () => {
     // Inputs are saved on input/change. Dismissing the inspector here must not
     // trigger the document click handler's write-back of an untouched node.
     document.getElementById('node-inspector-popover').style.display = 'none';
     document.getElementById('macro-dropdown').style.display = 'none';
     currentInspectedNodeRoleId = null;
+    closeDagEdgePopover();
   });
   let restoredLegacyConfirmedTurns = 0;
   const _browserLocalNodeExecCache = new Map();
@@ -2329,11 +2347,14 @@ document.addEventListener('DOMContentLoaded', async () => {
       messagesFlow.innerHTML = '';
     }
 
-    // 3. Clear DAG canvas nodes and SVG lines
+    // 3. Clear DAG canvas nodes, SVG lines, edge labels, and edge popover
     const nodesContainer = document.getElementById('dag-nodes-container');
     if (nodesContainer) nodesContainer.innerHTML = '';
     const svgCanvas = document.getElementById('dag-svg-canvas');
     if (svgCanvas) svgCanvas.innerHTML = '';
+    const edgeLabelsLayer = document.getElementById('dag-edge-labels-layer');
+    if (edgeLabelsLayer) edgeLabelsLayer.replaceChildren();
+    closeDagEdgePopover();
 
     // 4. Hide Unified Control Bar & dropdown
     const controlBar = document.getElementById('unified-control-bar') || document.getElementById('macro-workflow-bar');
@@ -3156,6 +3177,9 @@ document.addEventListener('DOMContentLoaded', async () => {
   function resetRunTrackingCaches({ clearFirstSaved = false } = {}) {
     window._activeDagRunId = null;
     clearBrowserLocalNodeExecCache();
+    if (typeof closeDagEdgePopover === 'function') {
+      closeDagEdgePopover();
+    }
     if (clearFirstSaved) {
       _firstSavedRoundCache.clear();
     }
@@ -3538,6 +3562,17 @@ document.addEventListener('DOMContentLoaded', async () => {
           out.status = 'committed';
         }
       }
+    }
+    if (Array.isArray(window._currentRoundGeneratedAssets)) {
+      for (const item of window._currentRoundGeneratedAssets) {
+        const aid = item?.assetId || item?.id;
+        if (!aid || !confirmedSet.has(aid)) continue;
+        if (item.runId && item.runId !== runId) continue;
+        item.assetStatus = 'committed';
+      }
+    }
+    if (typeof scheduleDagConnectorsRefresh === 'function') {
+      scheduleDagConnectorsRefresh();
     }
   }
 
@@ -4041,7 +4076,10 @@ document.addEventListener('DOMContentLoaded', async () => {
     } else {
       const nodesContainer = document.getElementById('dag-nodes-container');
       const svgCanvas = document.getElementById('dag-svg-canvas');
+      const edgeLabelsLayer = document.getElementById('dag-edge-labels-layer');
       if (svgCanvas) svgCanvas.innerHTML = '';
+      if (edgeLabelsLayer) edgeLabelsLayer.replaceChildren();
+      closeDagEdgePopover();
       if (nodesContainer) {
         const isEn = typeof getLocale === 'function' && getLocale() === 'en';
         nodesContainer.innerHTML = `<div class="dag-nodes-unavailable" style="padding:18px 20px;border-radius:10px;border:1px dashed var(--border-color,rgba(148,163,184,0.35));color:var(--text-secondary,#64748b);font-size:0.86rem;text-align:center;">${isEn ? 'Node execution details unavailable for this historical round.' : '当前历史轮次的节点执行详情不可用。'}</div>`;
@@ -4461,51 +4499,21 @@ document.addEventListener('DOMContentLoaded', async () => {
           cardClasses += ' is-ghost-card';
         }
 
-        // Dynamic Asset Consumption Receipt
+        // Concise truthful node status cue (asset flow lives on the directed arrows)
         let receiptText = '';
-        if (Array.isArray(n.bound_assets) && n.bound_assets.length > 0) {
-          const labels = n.bound_assets.map(ba => {
-            const ic = ba.modality === 'image' ? '🖼️' : ba.modality === 'audio' ? '🎙️' : '📄';
-            return `${ic} ${ba.filename || ba.asset_id}`;
-          });
-          receiptText = (isEn ? 'Inputs: ' : '依赖: ') + labels.join(' · ');
+        if (n.cache_source === 'deterministic_cache') {
+          receiptText = t('dag.card.status_l2');
+        } else if (n.cache_source === 'historical_asset' || (n.perceptual_cache_hit && !n.is_reducer && n.role_id !== 'role_doc_reader')) {
+          receiptText = t('dag.card.status_l1');
         } else if (n.is_reducer && n.stage_group === 'reducer_merge') {
           const depCount = Array.isArray(n.depends_on) ? n.depends_on.length : 0;
-          receiptText = isEn ? `Converging ${depCount} evidence streams` : `汇入 ${depCount} 路准备证据`;
-        } else if (isStateA) {
-          const hasDoc = assets && assets.some(a => a.modality === 'text_doc' || a.modality === 'text');
-          receiptText = isEn
-            ? (hasDoc ? 'Inputs: 📄 Upstream Output · 📄 Supplement Doc' : 'Inputs: 📄 Upstream Output · 💬 Tweak Directive')
-            : (hasDoc ? '依赖: 📄 上轮产物基底 · 📄 补充文本文档' : '依赖: 📄 上轮产物基底 · 💬 增量指令');
-        } else if (idx === 0) {
-          const hasNewSupplement = assets && assets.some(a => a.isNew);
-          if (isStateB && hasNewSupplement) {
-            receiptText = isEn
-              ? 'Inputs: 📄 Prior Output · 🖼️ Supplement Asset · 💬 Fusion Directive'
-              : '依赖: 📄 上轮基底 · 🖼️ 补充素材 · 💬 联合指令';
-          } else if (isStateB) {
-            receiptText = isEn
-              ? 'Inputs: 🖼️ Raw Assets · 💬 Re-inspection Directive'
-              : '依赖: 🖼️ 原始素材 · 💬 回溯重探指令';
-          } else {
-            const hasImg = assets.some(a => a.previewUrl || (a.type && a.type.startsWith('image/')) || a.modality === 'image');
-            const hasPdf = assets.some(a => (a.name || '').toLowerCase().endsWith('.pdf') || a.modality === 'pdf' || a.modality === 'text_doc');
-            const hasAudio = assets.some(a => (a.name || '').toLowerCase().endsWith('.mp3') || a.modality === 'audio');
-
-            if (hasImg) {
-              receiptText = isEn ? 'Inputs: 🖼️ Raw Image · 💬 Directive' : '依赖: 🖼️ 原始图片 · 💬 提取指令';
-            } else if (hasPdf) {
-              receiptText = isEn ? 'Inputs: 📄 Document · 💬 Directive' : '依赖: 📄 原始文档 · 💬 提取指令';
-            } else if (hasAudio) {
-              receiptText = isEn ? 'Inputs: 🎙️ Audio · 💬 Directive' : '依赖: 🎙️ 原始音频 · 💬 提取指令';
-            } else {
-              receiptText = isEn ? 'Inputs: 💬 Raw Directive' : '依赖: 💬 原始指令';
-            }
-          }
+          receiptText = t('dag.card.status_reducer').replace('{n}', String(depCount));
+        } else if (n.role_id === 'role_doc_reader') {
+          receiptText = t('dag.card.status_doc_reader');
+        } else if (n.was_failover) {
+          receiptText = t('dag.card.status_failover');
         } else {
-          receiptText = isEn
-            ? 'Inputs: 📄 Upstream Draft'
-            : '依赖: 📄 上游结构化草稿';
+          receiptText = t('dag.card.status_ready');
         }
 
         const rawModelId = (n.selected_model && (n.selected_model.id || n.selected_model.model_id)) || n.model_id || '';
@@ -4602,7 +4610,8 @@ document.addEventListener('DOMContentLoaded', async () => {
           const count = nodesContainer.querySelectorAll('.dag-stage-group .dag-work-node').length;
           label.textContent = `🗂️ ${isEn ? `Evidence Prep (${count})` : `证据准备 (${count}路)`} ${window.isEvidenceGroupCollapsed ? '▸' : '▾'}`;
         }
-        requestAnimationFrame(() => renderDagSvgConnectors());
+        closeDagEdgePopover();
+        scheduleDagConnectorsRefresh();
       };
     }
 
@@ -4629,13 +4638,14 @@ document.addEventListener('DOMContentLoaded', async () => {
       };
     });
 
+    closeDagEdgePopover();
     refreshEvidencePrepGroupSummary();
 
     // Multi-phase measurement passes to guarantee connector curves across layout & animation frames
-    requestAnimationFrame(() => renderDagSvgConnectors());
-    setTimeout(() => renderDagSvgConnectors(), 60);
-    setTimeout(() => renderDagSvgConnectors(), 200);
-    setTimeout(() => renderDagSvgConnectors(), 520);
+    scheduleDagConnectorsRefresh();
+    setTimeout(() => scheduleDagConnectorsRefresh(), 60);
+    setTimeout(() => scheduleDagConnectorsRefresh(), 200);
+    setTimeout(() => scheduleDagConnectorsRefresh(), 520);
   }
 
   function refreshEvidencePrepGroupSummary() {
@@ -4663,11 +4673,538 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
   }
 
-  // Stage 3: Smooth Cubic Bézier Connectors on DAG Canvas (Supports Fan-Out & Fan-In Convergence)
+  function scheduleDagConnectorsRefresh(isReverse = false) {
+    if (typeof requestAnimationFrame !== 'function') {
+      try {
+        renderDagSvgConnectors(isReverse);
+      } catch (err) {
+        console.warn('[DAG] Edge render failed safely:', err);
+      }
+      return;
+    }
+    if (_dagConnectorRefreshRaf !== null) return;
+    _dagConnectorRefreshRaf = requestAnimationFrame(() => {
+      _dagConnectorRefreshRaf = null;
+      try {
+        renderDagSvgConnectors(isReverse);
+      } catch (err) {
+        console.warn('[DAG] Edge render failed safely:', err);
+      }
+    });
+  }
+
+  function highlightDagEdge(edgeKey, active) {
+    const svg = document.getElementById('dag-svg-canvas');
+    if (svg && edgeKey) {
+      svg.querySelectorAll('.dag-edge-group').forEach((g) => {
+        if (g.getAttribute('data-edge-key') === edgeKey) {
+          g.classList.toggle('is-highlighted', !!active);
+        }
+      });
+    }
+    const labelsLayer = document.getElementById('dag-edge-labels-layer');
+    if (labelsLayer && edgeKey) {
+      labelsLayer.querySelectorAll('.dag-edge-pill').forEach((btn) => {
+        if (btn.getAttribute('data-edge-key') === edgeKey) {
+          btn.classList.toggle('is-active', !!active || _openDagEdgeKey === edgeKey);
+        }
+      });
+    }
+  }
+
+  function clearDagEdgeHoverTimers() {
+    if (_dagEdgeHoverOpenTimer) {
+      clearTimeout(_dagEdgeHoverOpenTimer);
+      _dagEdgeHoverOpenTimer = null;
+    }
+    if (_dagEdgeHoverCloseTimer) {
+      clearTimeout(_dagEdgeHoverCloseTimer);
+      _dagEdgeHoverCloseTimer = null;
+    }
+  }
+
+  function isNodeInspectorOpen() {
+    const inspector = document.getElementById('node-inspector-popover');
+    return !!(inspector && inspector.style.display && inspector.style.display !== 'none');
+  }
+
+  function closeDagEdgePopover(restoreFocus = false) {
+    clearDagEdgeHoverTimers();
+    const popover = document.getElementById('dag-edge-popover');
+    const prevKey = _openDagEdgeKey;
+    const prevAnchor = _openDagEdgeAnchorEl;
+    _openDagEdgeKey = null;
+    _openDagEdgeMode = null;
+    _openDagEdgeAnchorEl = null;
+    if (prevKey) {
+      highlightDagEdge(prevKey, false);
+    }
+    if (prevAnchor && typeof prevAnchor.setAttribute === 'function') {
+      prevAnchor.setAttribute('aria-expanded', 'false');
+      prevAnchor.classList.remove('is-active');
+    }
+    if (popover) {
+      popover.hidden = true;
+      if (typeof popover.replaceChildren === 'function') {
+        popover.replaceChildren();
+      } else {
+        popover.textContent = '';
+      }
+    }
+    if (restoreFocus && prevAnchor && prevAnchor.isConnected && typeof prevAnchor.focus === 'function') {
+      _isRestoringEdgeFocus = true;
+      try {
+        prevAnchor.focus({ preventScroll: true });
+      } catch {
+        prevAnchor.focus();
+      } finally {
+        _isRestoringEdgeFocus = false;
+      }
+    }
+  }
+
+  function positionDagEdgePopover(popover, anchorBtn) {
+    if (!popover || popover.hidden || !anchorBtn) return;
+    const pane = document.getElementById('workbench-canvas-pane');
+    if (!pane || typeof pane.getBoundingClientRect !== 'function') return;
+    if (typeof window !== 'undefined' && window.innerWidth <= 760) {
+      // Mobile bottom sheet positioning is managed by CSS media query
+      popover.style.left = '';
+      popover.style.top = '';
+      return;
+    }
+    const paneRect = pane.getBoundingClientRect();
+    const anchorRect = anchorBtn.getBoundingClientRect();
+    if (!paneRect.width || !paneRect.height) return;
+
+    const popW = Math.min(340, Math.max(240, popover.offsetWidth || 320));
+    const popH = Math.min(360, Math.max(140, popover.offsetHeight || 220));
+    const pad = 12;
+
+    let left = anchorRect.left - paneRect.left + anchorRect.width / 2 - popW / 2;
+    let top = anchorRect.bottom - paneRect.top + 10;
+
+    if (top + popH > paneRect.height - pad) {
+      const aboveTop = anchorRect.top - paneRect.top - popH - 10;
+      top = aboveTop >= pad ? aboveTop : Math.max(pad, paneRect.height - popH - pad);
+    }
+    left = Math.min(Math.max(pad, left), Math.max(pad, paneRect.width - popW - pad));
+
+    popover.style.left = `${Math.round(left)}px`;
+    popover.style.top = `${Math.round(top)}px`;
+  }
+
+  function resolveAuthorizedAssetPreview(assetId, modality) {
+    if (!assetId || typeof assetId !== 'string') return null;
+    const candidates = [
+      ...(Array.isArray(window._currentRoundGeneratedAssets) ? window._currentRoundGeneratedAssets : []),
+      ...(Array.isArray(window.currentRoundAssets) ? window.currentRoundAssets : []),
+      ...(window.gitState?.assetVault ? Object.values(window.gitState.assetVault) : [])
+    ];
+    for (const item of candidates) {
+      if (!item || typeof item !== 'object') continue;
+      const id = item.assetId || item.asset_id || item.id;
+      if (id !== assetId) continue;
+      const rawUrl =
+        item.previewUrl ||
+        item.url ||
+        (item.r2Key || item.r2_key
+          ? `/api/assets/${encodeURIComponent(id)}?key=${encodeURIComponent(item.r2Key || item.r2_key)}`
+          : '');
+      if (!rawUrl) continue;
+      if (isSafeLocalOrInlineImageSrc(rawUrl) || /^\/api\/assets\//.test(rawUrl)) {
+        return {
+          url: rawUrl,
+          modality: item.modality || modality || 'image',
+          name: item.name || item.filename || assetId
+        };
+      }
+    }
+    return null;
+  }
+
+  function resolveEdgeEndpointDisplayName(rawId, fallbackLabel) {
+    if (rawId === '__ORIGIN__') return t('dag.edge.origin');
+    if (rawId === '__HISTORY__') return t('dag.edge.history_origin');
+    if (rawId === '__SINK__') return t('dag.edge.sink');
+    const node = findActiveDagNode(activeDagNodes, { nodeId: rawId, roleId: rawId });
+    if (node) {
+      return getCompactRoleName(node.role_id, node.name_zh, node.name_en) || node.role_id || rawId;
+    }
+    return fallbackLabel || rawId;
+  }
+
+  function getEdgeFactKindLabel(kind) {
+    const key = `dag.edge.kind.${kind}`;
+    const translated = t(key);
+    return translated && translated !== key ? translated : kind;
+  }
+
+  function getEdgeStateLabel(state) {
+    const key = `dag.edge.state.${state}`;
+    const translated = t(key);
+    return translated && translated !== key ? translated : state;
+  }
+
+  function getEdgeMediaStatusLabel(status) {
+    if (!status) return '';
+    const key = `dag.edge.media_status.${status}`;
+    const translated = t(key);
+    return translated && translated !== key ? translated : status;
+  }
+
+  function getEdgeCoverageLabel(coverage) {
+    if (!coverage) return '';
+    const key = `dag.edge.coverage.${coverage}`;
+    const translated = t(key);
+    return translated && translated !== key ? translated : coverage;
+  }
+
+  function createEdgePopoverFactList(facts) {
+    const list = document.createElement('ul');
+    list.className = 'dag-edge-popover-list';
+    for (const fact of facts) {
+      const li = document.createElement('li');
+      li.className = 'dag-edge-popover-item';
+
+      const main = document.createElement('div');
+      main.className = 'dag-edge-popover-item-main';
+
+      const nameEl = document.createElement('div');
+      nameEl.className = 'dag-edge-popover-item-name';
+      const icon =
+        fact.kind === 'cached_text'
+          ? '⚡'
+          : fact.kind === 'document_text'
+            ? '📄'
+            : fact.kind === 'user_prompt'
+              ? '💬'
+              : fact.kind === 'history_context'
+                ? '🕒'
+                : fact.kind === 'upstream_text' || fact.kind === 'text'
+                  ? '📝'
+                  : fact.kind === 'audio' || fact.modality === 'audio'
+                    ? '🎙️'
+                    : fact.kind === 'image' || fact.modality === 'image'
+                      ? '🖼️'
+                      : '📎';
+      const primaryTitle = fact.displayName || fact.filename || getEdgeFactKindLabel(fact.kind);
+      nameEl.textContent = `${icon} ${primaryTitle}`;
+      main.appendChild(nameEl);
+
+      const metaParts = [getEdgeFactKindLabel(fact.kind)];
+      if (fact.isHistory || fact.source_node_id === '__HISTORY__') {
+        metaParts.push(t('dag.edge.history_origin'));
+      } else if (
+        fact.producer_node_id &&
+        fact.producer_node_id !== '__ORIGIN__' &&
+        fact.producer_node_id !== '__HISTORY__'
+      ) {
+        metaParts.push(resolveEdgeEndpointDisplayName(fact.producer_node_id));
+      } else if (
+        fact.source_node_id &&
+        fact.source_node_id !== '__ORIGIN__' &&
+        fact.source_node_id !== '__HISTORY__'
+      ) {
+        metaParts.push(resolveEdgeEndpointDisplayName(fact.source_node_id));
+      }
+      if (fact.coverage) {
+        metaParts.push(getEdgeCoverageLabel(fact.coverage));
+      }
+      if (fact.status) {
+        metaParts.push(getEdgeMediaStatusLabel(fact.status));
+      }
+
+      const metaEl = document.createElement('div');
+      metaEl.className = 'dag-edge-popover-item-meta';
+      metaEl.textContent = metaParts.filter(Boolean).join(' · ');
+      main.appendChild(metaEl);
+
+      li.appendChild(main);
+
+      // Optional on-demand preview button: uses only already-authorized local/same-origin URLs, never prefetches
+      if (
+        fact.asset_id &&
+        (fact.kind === 'image' ||
+          fact.kind === 'audio' ||
+          fact.kind === 'raw_media' ||
+          fact.kind === 'generated_media')
+      ) {
+        const preview = resolveAuthorizedAssetPreview(fact.asset_id, fact.modality || fact.kind);
+        if (preview && (preview.modality === 'image' || preview.modality === 'audio')) {
+          const previewBtn = document.createElement('button');
+          previewBtn.type = 'button';
+          previewBtn.className = 'dag-edge-popover-preview-btn';
+          previewBtn.setAttribute('data-popover-focus-role', `preview:${fact.asset_id}`);
+          previewBtn.textContent = t('dag.edge.preview');
+          previewBtn.addEventListener('click', (ev) => {
+            ev.stopPropagation();
+            if (typeof window.showModal !== 'function') return;
+            const titleText = fact.displayName || fact.filename || preview.name;
+            window.showModal(titleText, '', null, null, false);
+            const modalBody = document.getElementById('modal-body');
+            if (modalBody) {
+              modalBody.replaceChildren();
+              if (preview.modality === 'audio') {
+                const audio = document.createElement('audio');
+                audio.controls = true;
+                audio.src = preview.url;
+                audio.style.width = '100%';
+                modalBody.appendChild(audio);
+              } else {
+                const img = document.createElement('img');
+                img.src = preview.url;
+                img.alt = titleText;
+                img.style.maxWidth = '100%';
+                img.style.borderRadius = '8px';
+                img.style.display = 'block';
+                img.style.margin = '0 auto';
+                modalBody.appendChild(img);
+              }
+            }
+          });
+          li.appendChild(previewBtn);
+        }
+      }
+
+      list.appendChild(li);
+    }
+    return list;
+  }
+
+  function openDagEdgePopover(edge, anchorBtn, { mode = 'pinned', preserveFocusRole = null } = {}) {
+    const popover = document.getElementById('dag-edge-popover');
+    if (!popover || !edge) return;
+
+    // Preview mode (hover/focus) never steals focus or dismisses an actively open Node Inspector
+    if (mode === 'preview' && isNodeInspectorOpen()) return;
+
+    clearDagEdgeHoverTimers();
+
+    // Pinned mode is mutually exclusive with Node Inspector and route dropdown
+    if (mode === 'pinned') {
+      const inspector = document.getElementById('node-inspector-popover');
+      if (inspector) inspector.style.display = 'none';
+      currentInspectedNodeRoleId = null;
+      const macroDropdown = document.getElementById('macro-dropdown');
+      if (macroDropdown) macroDropdown.style.display = 'none';
+    }
+
+    if (_openDagEdgeKey && _openDagEdgeKey !== edge.edgeKey) {
+      highlightDagEdge(_openDagEdgeKey, false);
+      if (_openDagEdgeAnchorEl && typeof _openDagEdgeAnchorEl.setAttribute === 'function') {
+        _openDagEdgeAnchorEl.setAttribute('aria-expanded', 'false');
+        _openDagEdgeAnchorEl.classList.remove('is-active');
+      }
+    }
+
+    _openDagEdgeKey = edge.edgeKey;
+    _openDagEdgeMode = mode;
+    _openDagEdgeAnchorEl = anchorBtn || null;
+    if (anchorBtn && typeof anchorBtn.setAttribute === 'function') {
+      anchorBtn.setAttribute('aria-expanded', 'true');
+      anchorBtn.classList.add('is-active');
+    }
+    highlightDagEdge(edge.edgeKey, true);
+
+    if (typeof popover.replaceChildren === 'function') {
+      popover.replaceChildren();
+    } else {
+      popover.textContent = '';
+    }
+
+    // Header
+    const header = document.createElement('div');
+    header.className = 'dag-edge-popover-header';
+
+    const titleWrap = document.createElement('div');
+    titleWrap.className = 'dag-edge-popover-title-wrap';
+
+    const routeEl = document.createElement('div');
+    routeEl.className = 'dag-edge-popover-route';
+    const resolvePopoverEndpointTitle = (visKey, rawId, fallbackLabel) => {
+      if (visKey === 'dag-group-evidence-prep') {
+        return getLocale() === 'en' ? 'Evidence Prep' : '证据准备组';
+      }
+      if (visKey === 'dag-stack-collapse') {
+        return t('dag.edge.collapsed_stack');
+      }
+      return resolveEdgeEndpointDisplayName(rawId, fallbackLabel);
+    };
+    const srcText = resolvePopoverEndpointTitle(edge.sourceKey, edge.sourceNodeId, edge.sourceLabel);
+    const tgtText = resolvePopoverEndpointTitle(edge.targetKey, edge.targetNodeId, edge.targetLabel);
+    routeEl.textContent = `${srcText} → ${tgtText}`;
+    titleWrap.appendChild(routeEl);
+
+    const badges = document.createElement('div');
+    badges.className = 'dag-edge-popover-badges';
+    const stateBadge = document.createElement('span');
+    stateBadge.className = `dag-edge-popover-badge is-${edge.state}`;
+    stateBadge.textContent = getEdgeStateLabel(edge.state);
+    badges.appendChild(stateBadge);
+
+    if (edge.edgeKind === 'asset_transfer') {
+      const transferBadge = document.createElement('span');
+      transferBadge.className = 'dag-edge-popover-badge';
+      transferBadge.textContent = t('dag.edge.transfer_badge');
+      badges.appendChild(transferBadge);
+    } else if (edge.edgeKind === 'media_delivery') {
+      const deliveryBadge = document.createElement('span');
+      deliveryBadge.className = 'dag-edge-popover-badge';
+      deliveryBadge.textContent = t('dag.edge.media_delivery_badge');
+      badges.appendChild(deliveryBadge);
+    }
+
+    if (edge.mediaStatus) {
+      const statusBadge = document.createElement('span');
+      statusBadge.className = `dag-edge-popover-badge is-${edge.mediaStatus}`;
+      statusBadge.textContent = getEdgeMediaStatusLabel(edge.mediaStatus);
+      badges.appendChild(statusBadge);
+    }
+    titleWrap.appendChild(badges);
+    header.appendChild(titleWrap);
+
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'dag-edge-popover-close';
+    closeBtn.setAttribute('data-popover-focus-role', 'close');
+    closeBtn.setAttribute('aria-label', t('dag.edge.close'));
+    closeBtn.textContent = '✕';
+    closeBtn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      closeDagEdgePopover(true);
+    });
+    header.appendChild(closeBtn);
+    popover.appendChild(header);
+
+    // Body
+    const body = document.createElement('div');
+    body.className = 'dag-edge-popover-body';
+
+    if (edge.state === 'l2_cached') {
+      const note = document.createElement('p');
+      note.className = 'dag-edge-popover-note';
+      note.textContent = t('dag.edge.l2_note');
+      body.appendChild(note);
+      if (Array.isArray(edge.plannedFacts) && edge.plannedFacts.length > 0) {
+        const subTitle = document.createElement('div');
+        subTitle.className = 'dag-edge-popover-section-title';
+        subTitle.textContent = t('dag.edge.planned_claims_title');
+        body.appendChild(subTitle);
+        body.appendChild(createEdgePopoverFactList(edge.plannedFacts));
+      }
+    } else if (edge.isAggregated && Array.isArray(edge.constituentEdges) && edge.constituentEdges.length > 1) {
+      const breakdownTitle = document.createElement('div');
+      breakdownTitle.className = 'dag-edge-popover-section-title';
+      breakdownTitle.textContent = t('dag.edge.child_breakdown_title');
+      body.appendChild(breakdownTitle);
+
+      for (const sub of edge.constituentEdges) {
+        if (!sub || (!sub.facts?.length && sub.state !== 'l2_cached')) continue;
+        const subHeader = document.createElement('div');
+        subHeader.className = 'dag-edge-popover-section-title';
+        subHeader.textContent = `${resolveEdgeEndpointDisplayName(sub.sourceNodeId, sub.sourceLabel)} → ${resolveEdgeEndpointDisplayName(sub.targetNodeId, sub.targetLabel)}`;
+        body.appendChild(subHeader);
+        if (sub.state === 'l2_cached') {
+          const note = document.createElement('p');
+          note.className = 'dag-edge-popover-note';
+          note.textContent = t('dag.edge.l2_note');
+          body.appendChild(note);
+        } else if (sub.facts?.length) {
+          body.appendChild(createEdgePopoverFactList(sub.facts));
+        }
+      }
+    } else if (Array.isArray(edge.facts) && edge.facts.length > 0) {
+      body.appendChild(createEdgePopoverFactList(edge.facts));
+    }
+
+    if (Array.isArray(edge.originContextFacts) && edge.originContextFacts.length > 0) {
+      const ctxTitle = document.createElement('div');
+      ctxTitle.className = 'dag-edge-popover-section-title';
+      ctxTitle.textContent = t('dag.edge.origin_context_title');
+      body.appendChild(ctxTitle);
+      body.appendChild(createEdgePopoverFactList(edge.originContextFacts));
+    }
+
+    popover.appendChild(body);
+
+    if (edge.omittedCount > 0) {
+      const footer = document.createElement('div');
+      footer.className = 'dag-edge-popover-footer';
+      footer.textContent = t('dag.edge.omitted_footer').replace('{n}', String(edge.omittedCount));
+      popover.appendChild(footer);
+    }
+
+    if (!popover._hasStopPropagation) {
+      popover.addEventListener('click', (ev) => ev.stopPropagation());
+      popover.addEventListener('mousedown', (ev) => ev.stopPropagation());
+      popover.addEventListener('mouseenter', () => {
+        clearDagEdgeHoverTimers();
+      });
+      popover.addEventListener('mouseleave', () => {
+        if (_openDagEdgeMode === 'preview') {
+          clearDagEdgeHoverTimers();
+          _dagEdgeHoverCloseTimer = setTimeout(() => {
+            if (_openDagEdgeMode === 'preview') closeDagEdgePopover(false);
+          }, 200);
+        }
+      });
+      popover.addEventListener('focusout', (ev) => {
+        if (_openDagEdgeMode !== 'preview') return;
+        const next = ev.relatedTarget;
+        if (next && (popover.contains(next) || next === _openDagEdgeAnchorEl)) return;
+        closeDagEdgePopover(false);
+      });
+      popover._hasStopPropagation = true;
+    }
+
+    popover.hidden = false;
+    positionDagEdgePopover(popover, anchorBtn);
+
+    if (preserveFocusRole) {
+      const targetFocusEl = popover.querySelector(
+        `[data-popover-focus-role="${CSS?.escape ? CSS.escape(preserveFocusRole) : preserveFocusRole.replace(/"/g, '\\"')}"]`
+      );
+      if (targetFocusEl && typeof targetFocusEl.focus === 'function') {
+        try {
+          targetFocusEl.focus({ preventScroll: true });
+        } catch {
+          targetFocusEl.focus();
+        }
+      }
+    }
+  }
+
+  function updateNodeCardTruthfulReceipt(card, node) {
+    if (!card || !node) return;
+    if (node.role_id === 'role_edge_firewall' || node.role_id === 'role_unreachable') return;
+    const receiptEl = card.querySelector('.dag-consumption-receipt');
+    if (!receiptEl) return;
+    let text = '';
+    if (node.cache_source === 'deterministic_cache') {
+      text = t('dag.card.status_l2');
+    } else if (node.cache_source === 'historical_asset' || (node.perceptual_cache_hit && !node.is_reducer && node.role_id !== 'role_doc_reader')) {
+      text = t('dag.card.status_l1');
+    } else if (node.is_reducer && node.stage_group === 'reducer_merge') {
+      const depCount = Array.isArray(node.depends_on) ? node.depends_on.length : 0;
+      text = t('dag.card.status_reducer').replace('{n}', String(depCount));
+    } else if (node.role_id === 'role_doc_reader') {
+      text = t('dag.card.status_doc_reader');
+    } else if (node.was_failover) {
+      text = t('dag.card.status_failover');
+    } else {
+      text = t('dag.card.status_ready');
+    }
+    receiptEl.textContent = `↳ ${text}`;
+    receiptEl.setAttribute('title', `↳ ${text}`);
+  }
+
+  // Stage 3/4: Smooth Cubic Bézier Connectors + Directional Arrowheads + Interactive Asset Labels on DAG Canvas
   function renderDagSvgConnectors(isReverse = false) {
     const svg = document.getElementById('dag-svg-canvas');
     const container = document.getElementById('dag-nodes-container');
     const canvasContainer = document.getElementById('dag-canvas-container');
+    const labelsLayer = document.getElementById('dag-edge-labels-layer');
     if (!svg || !container) return;
 
     // Responsive narrow-canvas vertical stack toggle for evidence_prep group
@@ -4680,6 +5217,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     const originAnchor = document.getElementById('dag-origin-anchor');
     const visibleWorkCards = Array.from(container.querySelectorAll('.dag-work-node:not([style*="display: none"]):not([style*="display:none"])'));
     const sinkAnchor = document.getElementById('dag-sink-anchor');
+    const collapseCard = document.getElementById('dag-stack-collapse');
 
     const chain = [];
     if (originAnchor) chain.push(originAnchor);
@@ -4688,16 +5226,26 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     if (chain.length < 2) {
       svg.innerHTML = '';
+      if (labelsLayer) labelsLayer.replaceChildren();
+      _activeDagEdgeMap = new Map();
+      closeDagEdgePopover();
       return;
     }
 
-    // Match SVG dimensions to canvas container's scroll size so edges don't clip on horizontal scroll
+    // Match SVG & label-layer dimensions to canvas container's scroll size so edges don't clip on scroll
+    let canvasW = 0;
+    let canvasH = 0;
     if (canvasContainer) {
-      const scrollW = Math.max(canvasContainer.scrollWidth, canvasContainer.clientWidth);
-      const scrollH = Math.max(canvasContainer.scrollHeight, canvasContainer.clientHeight);
-      if (scrollW > 0 && scrollH > 0) {
-        svg.style.width = scrollW + 'px';
-        svg.style.height = scrollH + 'px';
+      canvasW = Math.max(canvasContainer.scrollWidth || 0, canvasContainer.clientWidth || 0);
+      canvasH = Math.max(canvasContainer.scrollHeight || 0, canvasContainer.clientHeight || 0);
+      if (canvasW > 0 && canvasH > 0) {
+        svg.style.width = canvasW + 'px';
+        svg.style.height = canvasH + 'px';
+        if (labelsLayer) {
+          labelsLayer.style.width = canvasW + 'px';
+          labelsLayer.style.height = canvasH + 'px';
+        }
+        _lastCanvasScrollSize = { w: canvasW, h: canvasH };
       }
     }
 
@@ -4734,116 +5282,286 @@ document.addEventListener('DOMContentLoaded', async () => {
       } catch { return false; }
     }));
 
-    const edges = [];
-    if (hasExplicitDeps) {
-      const elById = new Map();
-      if (originAnchor) elById.set('__ORIGIN__', originAnchor);
-      visibleWorkCards.forEach(card => {
-        const nid = card.getAttribute('data-node-id');
-        if (!nid) return;
-        const insideCollapsedGroup = isGroupCollapsed && card.closest('#dag-group-evidence-prep');
-        elById.set(nid, insideCollapsedGroup ? prepGroup : card);
-      });
-
-      const seenEdgeKeys = new Set();
-      const pushEdge = (srcEl, tgtEl) => {
-        if (!srcEl || !tgtEl || srcEl === tgtEl) return;
-        const srcKey = srcEl.id || srcEl.getAttribute('data-node-id');
-        const tgtKey = tgtEl.id || tgtEl.getAttribute('data-node-id');
-        const key = `${srcKey}->${tgtKey}`;
-        if (seenEdgeKeys.has(key)) return;
-        seenEdgeKeys.add(key);
-        edges.push([srcEl, tgtEl]);
-      };
-
-      const outgoingCounts = new Map();
-      visibleWorkCards.forEach(card => {
-        const tgtEl = (isGroupCollapsed && card.closest('#dag-group-evidence-prep')) ? prepGroup : card;
-        let deps = [];
-        try {
-          deps = JSON.parse(card.getAttribute('data-depends-on') || '[]');
-        } catch { deps = []; }
-        if (!Array.isArray(deps) || deps.length === 0) {
-          deps = ['__ORIGIN__'];
-        }
-        deps.forEach(depId => {
-          const srcEl = elById.get(depId) || originAnchor;
-          pushEdge(srcEl, tgtEl);
-          if (srcEl) outgoingCounts.set(srcEl, (outgoingCounts.get(srcEl) || 0) + 1);
-        });
-      });
-
-      // Connect leaf work card(s) to Sink Anchor
-      if (sinkAnchor) {
-        const leafCards = visibleWorkCards.filter(c => !outgoingCounts.has(c));
-        const finalSources = leafCards.length > 0 ? leafCards : [visibleWorkCards[visibleWorkCards.length - 1]];
-        finalSources.forEach(src => {
-          const srcEl = (isGroupCollapsed && src.closest('#dag-group-evidence-prep')) ? prepGroup : src;
-          pushEdge(srcEl, sinkAnchor);
-        });
-      }
-    } else {
-      for (let i = 0; i < chain.length - 1; i++) {
-        edges.push([chain[i], chain[i + 1]]);
-      }
+    let activeNodesSnapshot = [];
+    try {
+      if (Array.isArray(activeDagNodes)) activeNodesSnapshot = activeDagNodes;
+    } catch {
+      activeNodesSnapshot = [];
     }
+    const nodesForModel =
+      activeNodesSnapshot.length > 0
+        ? activeNodesSnapshot
+        : visibleWorkCards.map((card) => {
+            let deps = [];
+            try {
+              deps = JSON.parse(card.getAttribute('data-depends-on') || '[]');
+            } catch {
+              deps = [];
+            }
+            return {
+              node_id: card.getAttribute('data-node-id') || card.getAttribute('data-role-id'),
+              role_id: card.getAttribute('data-role-id') || '',
+              stage_group: card.getAttribute('data-stage-group') || '',
+              depends_on: deps
+            };
+          });
+
+    const isFirewallOrUnreachable =
+      !!(window.lastDagOptions?.isFirewall || window.lastDagOptions?.isUnreachable);
+    const edgeModel = buildDagEdgeModel(nodesForModel, {
+      hasExplicitDeps,
+      isFirewall: isFirewallOrUnreachable,
+      isUnreachable: isFirewallOrUnreachable,
+      liveGeneratedAssets: window._currentRoundGeneratedAssets || [],
+      activeRunId: window._activeServerRunId || window._activeDagRunId || ''
+    });
+
+    // Map raw node IDs to currently visible DOM endpoints
+    const elementByKey = new Map();
+    if (originAnchor) elementByKey.set('dag-origin-anchor', originAnchor);
+    if (sinkAnchor) elementByKey.set('dag-sink-anchor', sinkAnchor);
+    if (prepGroup) elementByKey.set('dag-group-evidence-prep', prepGroup);
+    if (collapseCard) elementByKey.set('dag-stack-collapse', collapseCard);
+
+    const cardByNodeId = new Map();
+    container.querySelectorAll('.dag-work-node').forEach((card) => {
+      const nid = card.getAttribute('data-node-id');
+      if (nid) cardByNodeId.set(nid, card);
+    });
+
+    const resolveVisibleEndpoint = (rawId) => {
+      if (rawId === '__ORIGIN__' || rawId === '__HISTORY__') {
+        return originAnchor ? { key: 'dag-origin-anchor', label: t('dag.edge.origin') } : null;
+      }
+      if (rawId === '__SINK__') {
+        return sinkAnchor ? { key: 'dag-sink-anchor', label: t('dag.edge.sink') } : null;
+      }
+      const card = cardByNodeId.get(rawId);
+      if (!card) return null;
+      const isHiddenGhost = card.style.display === 'none';
+      if (isHiddenGhost) {
+        return collapseCard ? { key: 'dag-stack-collapse', label: collapseCard.textContent?.trim() || rawId } : null;
+      }
+      if (isGroupCollapsed && prepGroup && card.closest('#dag-group-evidence-prep')) {
+        return {
+          key: 'dag-group-evidence-prep',
+          label: getLocale() === 'en' ? 'Evidence Prep' : '证据准备组'
+        };
+      }
+      const key = card.id || `dag-node-${rawId}`;
+      elementByKey.set(key, card);
+      return { key };
+    };
+
+    const visibleEdges = projectDagEdgesToVisible(edgeModel.rawEdges, resolveVisibleEndpoint);
 
     // Track fan-in counts so converging edges spread cleanly on target port
     const targetEdgeCounts = new Map();
     const targetEdgeIndex = new Map();
-    edges.forEach(([, c2]) => targetEdgeCounts.set(c2, (targetEdgeCounts.get(c2) || 0) + 1));
+    visibleEdges.forEach((edge) => {
+      targetEdgeCounts.set(edge.targetKey, (targetEdgeCounts.get(edge.targetKey) || 0) + 1);
+    });
 
-    let paths = '';
-    for (const [c1, c2] of edges) {
+    // Collect obstacle rects (cards, anchors, group headers) in SVG coordinate space
+    const obstacleRects = [];
+    const registerObstacle = (el) => {
+      if (!el) return;
+      const r = el.getBoundingClientRect();
+      if (!r || r.width === 0 || r.height === 0) return;
+      obstacleRects.push({
+        left: r.left - svgRect.left,
+        right: r.right - svgRect.left,
+        top: r.top - svgRect.top,
+        bottom: r.bottom - svgRect.top,
+        width: r.width,
+        height: r.height
+      });
+    };
+    registerObstacle(originAnchor);
+    registerObstacle(sinkAnchor);
+    registerObstacle(collapseCard);
+    if (isGroupCollapsed && prepGroup) {
+      registerObstacle(prepGroup);
+    } else {
+      if (prepGroup) {
+        registerObstacle(prepGroup.querySelector('.dag-stage-group-header'));
+      }
+      visibleWorkCards.forEach((card) => registerObstacle(card));
+    }
+
+    const locale = typeof getLocale === 'function' ? getLocale() : 'zh';
+    const renderedEdgeRecords = [];
+    let paths = `
+      <defs>
+        <marker id="dag-arrow-default" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="rgba(148, 163, 184, 0.72)" />
+        </marker>
+        <marker id="dag-arrow-executing" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#10b981" />
+        </marker>
+        <marker id="dag-arrow-completed" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="rgba(129, 140, 248, 0.85)" />
+        </marker>
+        <marker id="dag-arrow-transfer" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#38bdf8" />
+        </marker>
+        <marker id="dag-arrow-media" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#10b981" />
+        </marker>
+      </defs>
+    `;
+
+    // Find top-most and bottom-most obstacle y to route cross-stage transfer arcs outside intermediate cards
+    let minObstacleY = Infinity;
+    let maxObstacleY = -Infinity;
+    for (const obs of obstacleRects) {
+      if (obs.top < minObstacleY) minObstacleY = obs.top;
+      if (obs.bottom > maxObstacleY) maxObstacleY = obs.bottom;
+    }
+
+    let transferLaneIdx = 0;
+    let mediaDeliveryLaneIdx = 0;
+
+    for (const edge of visibleEdges) {
+      const c1 = elementByKey.get(edge.sourceKey);
+      const c2 = elementByKey.get(edge.targetKey);
+      if (!c1 || !c2) continue;
       const r1 = c1.getBoundingClientRect();
       const r2 = c2.getBoundingClientRect();
       if (r1.width === 0 || r2.width === 0) continue;
 
-      const fanInTotal = targetEdgeCounts.get(c2) || 1;
-      const fanInIdx = targetEdgeIndex.get(c2) || 0;
-      targetEdgeIndex.set(c2, fanInIdx + 1);
-      const ySpreadOffset = fanInTotal > 1 ? ((fanInIdx - (fanInTotal - 1) / 2) * Math.min(10, (r2.height * 0.5) / fanInTotal)) : 0;
+      const fanInTotal = targetEdgeCounts.get(edge.targetKey) || 1;
+      const fanInIdx = targetEdgeIndex.get(edge.targetKey) || 0;
+      targetEdgeIndex.set(edge.targetKey, fanInIdx + 1);
+      const ySpreadOffset =
+        fanInTotal > 1
+          ? (fanInIdx - (fanInTotal - 1) / 2) * Math.min(12, (r2.height * 0.5) / fanInTotal)
+          : 0;
 
       const x1 = r1.right - svgRect.left;
       const y1 = r1.top + r1.height / 2 - svgRect.top;
-      const x2 = r2.left - svgRect.left;
+      const x2 = r2.left - svgRect.left - 2; // tiny inset for clean arrowhead contact
       const y2 = r2.top + r2.height / 2 - svgRect.top + ySpreadOffset;
 
       const dx = Math.max(32, Math.abs(x2 - x1) * 0.45);
-      const cp1x = x1 + dx;
-      const cp1y = y1;
-      const cp2x = x2 - dx;
-      const cp2y = y2;
+      let cp1x = x1 + dx;
+      let cp1y = y1;
+      let cp2x = x2 - dx;
+      let cp2y = y2;
+
+      if (edge.edgeKind === 'asset_transfer') {
+        const arcOffset = 42 + transferLaneIdx * 28;
+        transferLaneIdx++;
+        const arcY = Number.isFinite(minObstacleY)
+          ? Math.max(24, minObstacleY - arcOffset)
+          : Math.min(y1, y2) - arcOffset;
+        cp1x = x1 + Math.max(40, (x2 - x1) * 0.3);
+        cp2x = x2 - Math.max(40, (x2 - x1) * 0.3);
+        cp1y = arcY;
+        cp2y = arcY;
+      } else if (edge.edgeKind === 'media_delivery') {
+        const arcOffset = 38 + mediaDeliveryLaneIdx * 28;
+        mediaDeliveryLaneIdx++;
+        const arcY = Number.isFinite(maxObstacleY)
+          ? maxObstacleY + arcOffset
+          : Math.max(y1, y2) + arcOffset;
+        cp1x = x1 + Math.max(40, (x2 - x1) * 0.32);
+        cp2x = x2 - Math.max(40, (x2 - x1) * 0.32);
+        cp1y = arcY;
+        cp2y = arcY;
+      }
 
       const d = `M ${x1} ${y1} C ${cp1x} ${cp1y}, ${cp2x} ${cp2y}, ${x2} ${y2}`;
 
-      const isTargetExecuting = c2.classList.contains('running') || c2.classList.contains('is-parallel-running') || c2.classList.contains('is-executing');
-      const isTargetPending = c2.classList.contains('is-pending') || c2.classList.contains('is-waiting-resource');
-      const isTargetCompleted = c2.classList.contains('completed') || c2.classList.contains('cached');
+      const isTargetExecuting =
+        c2.classList.contains('running') ||
+        c2.classList.contains('is-parallel-running') ||
+        c2.classList.contains('is-executing');
+      const isTargetPending =
+        c2.classList.contains('is-pending') || c2.classList.contains('is-waiting-resource');
+      const isTargetCompleted =
+        c2.classList.contains('completed') || c2.classList.contains('cached');
       const isTargetGhost = c2.classList.contains('is-ghost-card');
 
       let groupClass = 'dag-edge-group';
+      let markerId = 'dag-arrow-default';
+      if (edge.edgeKind === 'asset_transfer') {
+        groupClass += ' is-transfer';
+        markerId = 'dag-arrow-transfer';
+      } else if (edge.edgeKind === 'media_delivery') {
+        groupClass += ' is-media-delivery';
+        markerId = 'dag-arrow-media';
+      } else if (edge.state === 'control_only') {
+        groupClass += ' is-control-only';
+      }
       if (isTargetExecuting) {
         groupClass += ' is-executing';
+        if (edge.edgeKind === 'dependency' || edge.edgeKind === 'delivery') {
+          markerId = 'dag-arrow-executing';
+        }
       } else if (isTargetPending) {
         groupClass += ' is-pending';
       } else if (isTargetCompleted) {
         groupClass += ' is-completed';
+        if (edge.edgeKind === 'dependency' || edge.edgeKind === 'delivery') {
+          markerId = 'dag-arrow-completed';
+        }
+      }
+      if (_openDagEdgeKey === edge.edgeKey) {
+        groupClass += ' is-highlighted';
       }
 
+      const safeKeyAttr = escapeHtml(edge.edgeKey);
       if (isTargetGhost) {
         paths += `
-          <g class="${groupClass}">
+          <g class="${groupClass}" data-edge-key="${safeKeyAttr}">
             <path class="dag-edge-ghost" d="${d}" />
           </g>
         `;
       } else {
         paths += `
-          <g class="${groupClass}">
-            <path class="dag-edge-base" d="${d}" />
+          <g class="${groupClass}" data-edge-key="${safeKeyAttr}">
+            <path class="dag-edge-base" d="${d}" marker-end="url(#${markerId})" />
             <path class="dag-edge-flow" d="${d}" />
           </g>
         `;
+      }
+
+      const summary = formatEdgeLabelSummary(edge, { locale, compact: false });
+      const compactSummary = formatEdgeLabelSummary(edge, { locale, compact: true });
+      if (summary) {
+        const estimatePillWidth = (str, cap) => {
+          let units = 0;
+          for (const ch of String(str || '')) {
+            const cp = ch.codePointAt(0) || 0;
+            if (cp === 0xfe0f || cp === 0x200d) continue;
+            units += cp > 255 ? 11.5 : 6.8;
+          }
+          return Math.min(cap, Math.max(50, Math.ceil(units + 20)));
+        };
+        const estWidth = estimatePillWidth(summary.text, 148);
+        const estCompactW = estimatePillWidth(compactSummary?.text || summary.text, 96);
+        renderedEdgeRecords.push({
+          edge,
+          summary,
+          compactSummary: compactSummary || summary,
+          geom: {
+            edgeKey: edge.edgeKey,
+            sourceKey: edge.sourceKey,
+            x1,
+            y1,
+            cp1x,
+            cp1y,
+            cp2x,
+            cp2y,
+            x2,
+            y2,
+            pillWidth: estWidth,
+            compactWidth: estCompactW,
+            pillHeight: 26,
+            isCrossEdge: edge.edgeKind === 'asset_transfer' || edge.edgeKind === 'media_delivery'
+          }
+        });
       }
     }
 
@@ -4866,8 +5584,151 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
 
     svg.innerHTML = paths;
+
+    // Render interactive asset label pills on top of edges with collision avoidance
+    _activeDagEdgeMap = new Map();
+    if (labelsLayer) {
+      // Capture current keyboard focus inside labelsLayer or edge popover before replacing DOM nodes
+      let focusedPillKey = null;
+      let focusedPopoverRole = null;
+      const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+      if (activeEl) {
+        if (typeof labelsLayer.contains === 'function' && labelsLayer.contains(activeEl)) {
+          focusedPillKey = activeEl.getAttribute?.('data-edge-key') || null;
+        } else {
+          const popoverEl = document.getElementById('dag-edge-popover');
+          if (popoverEl && typeof popoverEl.contains === 'function' && popoverEl.contains(activeEl)) {
+            focusedPopoverRole = activeEl.getAttribute?.('data-popover-focus-role') || null;
+          }
+        }
+      }
+
+      labelsLayer.setAttribute('aria-label', t('dag.edge.labels_aria'));
+      const placements = computeEdgeLabelPlacement(
+        renderedEdgeRecords.map((rec) => rec.geom),
+        obstacleRects,
+        {
+          width: canvasW || svgRect.width,
+          height: canvasH || svgRect.height
+        }
+      );
+      const placementByKey = new Map(placements.map((p) => [p.edgeKey, p]));
+      const pillNodes = [];
+      let newOpenAnchor = null;
+      let newFocusedAnchor = null;
+
+      for (const rec of renderedEdgeRecords) {
+        const edge = rec.edge;
+        _activeDagEdgeMap.set(edge.edgeKey, edge);
+        const pos = placementByKey.get(edge.edgeKey);
+        if (!pos) continue;
+        const activeSummary = pos.compact ? rec.compactSummary : rec.summary;
+        const fullTooltip = formatEdgeTooltipSummary(edge, { locale }) || rec.summary.text;
+
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = `dag-edge-pill tone-${activeSummary.tone}${pos.compact ? ' is-compact' : ''}${_openDagEdgeKey === edge.edgeKey ? ' is-active' : ''}`;
+        btn.style.left = `${pos.x}px`;
+        btn.style.top = `${pos.y}px`;
+        btn.setAttribute('data-edge-key', edge.edgeKey);
+        btn.setAttribute('data-edge-kind', edge.edgeKind);
+        btn.setAttribute('data-edge-state', edge.state);
+        btn.setAttribute('aria-expanded', _openDagEdgeKey === edge.edgeKey ? 'true' : 'false');
+        btn.setAttribute('aria-controls', 'dag-edge-popover');
+        btn.setAttribute('aria-label', fullTooltip);
+        btn.setAttribute('title', fullTooltip);
+        btn.textContent = activeSummary.text;
+
+        btn.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          clearDagEdgeHoverTimers();
+          if (_openDagEdgeKey === edge.edgeKey && _openDagEdgeMode === 'pinned') {
+            closeDagEdgePopover(false);
+          } else {
+            openDagEdgePopover(edge, btn, { mode: 'pinned' });
+          }
+        });
+        btn.addEventListener('mouseenter', () => {
+          highlightDagEdge(edge.edgeKey, true);
+          clearDagEdgeHoverTimers();
+          if (_openDagEdgeMode === 'pinned' || isNodeInspectorOpen()) return;
+          if (_openDagEdgeKey === edge.edgeKey && _openDagEdgeMode === 'preview') return;
+          _dagEdgeHoverOpenTimer = setTimeout(() => {
+            if (_openDagEdgeMode === 'pinned' || isNodeInspectorOpen()) return;
+            openDagEdgePopover(edge, btn, { mode: 'preview' });
+          }, 150);
+        });
+        btn.addEventListener('mouseleave', () => {
+          if (_openDagEdgeKey !== edge.edgeKey) highlightDagEdge(edge.edgeKey, false);
+          clearDagEdgeHoverTimers();
+          if (_openDagEdgeMode === 'preview' && _openDagEdgeKey === edge.edgeKey) {
+            _dagEdgeHoverCloseTimer = setTimeout(() => {
+              if (_openDagEdgeMode === 'preview' && _openDagEdgeKey === edge.edgeKey) {
+                closeDagEdgePopover(false);
+              }
+            }, 220);
+          }
+        });
+        btn.addEventListener('focus', () => {
+          highlightDagEdge(edge.edgeKey, true);
+          if (_isRestoringEdgeFocus || _openDagEdgeMode === 'pinned' || isNodeInspectorOpen()) return;
+          openDagEdgePopover(edge, btn, { mode: 'preview' });
+        });
+        btn.addEventListener('blur', (ev) => {
+          if (_openDagEdgeKey !== edge.edgeKey) highlightDagEdge(edge.edgeKey, false);
+          if (_openDagEdgeMode === 'preview' && _openDagEdgeKey === edge.edgeKey) {
+            const popoverEl = document.getElementById('dag-edge-popover');
+            const next = ev.relatedTarget;
+            if (next && popoverEl && typeof popoverEl.contains === 'function' && popoverEl.contains(next)) {
+              return;
+            }
+            closeDagEdgePopover(false);
+          }
+        });
+
+        if (_openDagEdgeKey === edge.edgeKey) {
+          newOpenAnchor = btn;
+        }
+        if (focusedPillKey && focusedPillKey === edge.edgeKey) {
+          newFocusedAnchor = btn;
+        }
+        pillNodes.push(btn);
+      }
+
+      if (typeof labelsLayer.replaceChildren === 'function') {
+        labelsLayer.replaceChildren(...pillNodes);
+      } else {
+        labelsLayer.innerHTML = '';
+        for (const pNode of pillNodes) {
+          labelsLayer.appendChild(pNode);
+        }
+      }
+
+      if (_openDagEdgeKey) {
+        const refreshedEdge = _activeDagEdgeMap.get(_openDagEdgeKey);
+        if (refreshedEdge && newOpenAnchor) {
+          openDagEdgePopover(refreshedEdge, newOpenAnchor, {
+            mode: _openDagEdgeMode || 'pinned',
+            preserveFocusRole: focusedPopoverRole
+          });
+        } else {
+          closeDagEdgePopover(false);
+        }
+      }
+
+      if (newFocusedAnchor && typeof newFocusedAnchor.focus === 'function') {
+        _isRestoringEdgeFocus = true;
+        try {
+          newFocusedAnchor.focus({ preventScroll: true });
+        } catch {
+          newFocusedAnchor.focus();
+        } finally {
+          _isRestoringEdgeFocus = false;
+        }
+      }
+    }
   }
-  window.addEventListener('resize', () => renderDagSvgConnectors());
+  window.addEventListener('resize', () => scheduleDagConnectorsRefresh());
 
   let dagResizeObserver = null;
   function initDagResizeObserver() {
@@ -4877,7 +5738,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     if (dagResizeObserver) return;
     if (window.ResizeObserver) {
       dagResizeObserver = new ResizeObserver(() => {
-        requestAnimationFrame(() => renderDagSvgConnectors());
+        scheduleDagConnectorsRefresh();
       });
       if (container) dagResizeObserver.observe(container);
       if (canvasContainer) dagResizeObserver.observe(canvasContainer);
@@ -4886,13 +5747,22 @@ document.addEventListener('DOMContentLoaded', async () => {
     if (workbenchPane) {
       workbenchPane.addEventListener('transitionend', (e) => {
         if (e.propertyName === 'width' || e.propertyName === 'opacity') {
-          renderDagSvgConnectors();
+          scheduleDagConnectorsRefresh();
         }
       });
     }
     if (canvasContainer) {
       canvasContainer.addEventListener('scroll', () => {
-        renderDagSvgConnectors();
+        const w = Math.max(canvasContainer.scrollWidth || 0, canvasContainer.clientWidth || 0);
+        const h = Math.max(canvasContainer.scrollHeight || 0, canvasContainer.clientHeight || 0);
+        if (w !== _lastCanvasScrollSize.w || h !== _lastCanvasScrollSize.h) {
+          scheduleDagConnectorsRefresh();
+        } else if (_openDagEdgeKey && _openDagEdgeAnchorEl) {
+          const popover = document.getElementById('dag-edge-popover');
+          if (popover && !popover.hidden) {
+            positionDagEdgePopover(popover, _openDagEdgeAnchorEl);
+          }
+        }
       }, { passive: true });
     }
   }
@@ -5251,6 +6121,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   // Stage 3: Node Inspector Popover (Lightweight Properties Panel with Auto-save)
   function openNodeInspector(cardEl, nodeData) {
     if (isWorkflowExecuting || isAwaitingCommitResolution) return;
+    closeDagEdgePopover();
     const popover = document.getElementById('node-inspector-popover');
     if (!popover) return;
 
@@ -6562,9 +7433,10 @@ document.addEventListener('DOMContentLoaded', async () => {
                 ? `⚡ 本地 ${completedNode.duration_ms}ms`
                 : '✓ 已完成';
           }
+          updateNodeCardTruthfulReceipt(card, completedNode);
         }
       }
-      requestAnimationFrame(() => renderDagSvgConnectors());
+      scheduleDagConnectorsRefresh();
       return;
     }
 
@@ -6890,7 +7762,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             : (isEn ? 'Running...' : '执行中...');
       }
       refreshEvidencePrepGroupSummary();
-      requestAnimationFrame(() => renderDagSvgConnectors());
+      scheduleDagConnectorsRefresh();
 
       // Render Step Indicator Badge (decoupling execution step progress from streaming text content)
       const stepsContainer = document.getElementById('assistant-steps-' + currentActiveAssistantId);
@@ -7917,6 +8789,7 @@ document.addEventListener('DOMContentLoaded', async () => {
           mediaGallery.appendChild(audioEl);
         }
       }
+      scheduleDagConnectorsRefresh();
     } else if (event === 'text_chunk') {
       const rawChunk = data.chunk || '';
       const cleanChunk = rawChunk.replace(/【执行输出】\s*/g, '');
@@ -7983,7 +8856,6 @@ document.addEventListener('DOMContentLoaded', async () => {
         meta.textContent = data.cache_hit ? '⚡ 0ms' : `${data.duration_ms}ms`;
       }
       refreshEvidencePrepGroupSummary();
-      requestAnimationFrame(() => renderDagSvgConnectors());
 
       // Record runtime facts & metrics into activeDagNodes (idempotent against duplicate events)
       if (completedNode) {
@@ -8016,7 +8888,9 @@ document.addEventListener('DOMContentLoaded', async () => {
           Array.isArray(data.actual_inputs) || Array.isArray(data.actual_outputs)
             ? 'actual'
             : (completedNode.io_fact_source || 'unknown');
+        updateNodeCardTruthfulReceipt(nodeCard, completedNode);
       }
+      scheduleDagConnectorsRefresh();
 
       // Update Step Indicator Badge with completed status and latency
       const stepsContainer = document.getElementById('assistant-steps-' + currentActiveAssistantId);
@@ -8073,6 +8947,10 @@ document.addEventListener('DOMContentLoaded', async () => {
       window._currentRoundGeneratedAssets = (window._currentRoundGeneratedAssets || []).filter(
         a => a.nodeId !== targetNodeId || a.assetStatus === 'committed'
       );
+      if (targetNode) {
+        updateNodeCardTruthfulReceipt(nodeCard, targetNode);
+      }
+      scheduleDagConnectorsRefresh();
       if (data.fallback_model_id && targetNodeId) {
         window.originalNodeConfigs = window.originalNodeConfigs || {};
         const prevPrompt = window.originalNodeConfigs[targetNodeId]?.custom_prompt ?? '';
@@ -8533,7 +9411,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         window._currentRoundFrozenInput.failedAssistantId = assistantId;
       }
       setWorkflowExecutionLocked(false);
-      requestAnimationFrame(() => renderDagSvgConnectors());
+      scheduleDagConnectorsRefresh();
       if (streamingRafMap.has(assistantId)) {
         cancelAnimationFrame(streamingRafMap.get(assistantId));
         streamingRafMap.delete(assistantId);
@@ -8592,6 +9470,16 @@ document.addEventListener('DOMContentLoaded', async () => {
         }
         inspector.style.display = 'none';
       }
+    }
+    const edgePopover = document.getElementById('dag-edge-popover');
+    if (edgePopover && !edgePopover.hidden && !e.target.closest('#dag-edge-popover') && !e.target.closest('.dag-edge-pill')) {
+      closeDagEdgePopover(false);
+    }
+  });
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && _openDagEdgeKey) {
+      closeDagEdgePopover(true);
     }
   });
 
@@ -9006,6 +9894,8 @@ document.addEventListener('DOMContentLoaded', async () => {
     renderMacroRoute();
     if (window.lastDagNodesToRender) {
       renderDagNodesWithAnchors(window.lastDagNodesToRender, window.lastDagOptions || {});
+    } else {
+      scheduleDagConnectorsRefresh();
     }
   };
   if (getLocale() !== initialLocale) refreshWorkflowLocale();

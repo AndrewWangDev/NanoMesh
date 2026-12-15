@@ -3825,6 +3825,7 @@ async function runUnitTests() {
   console.log("\n[Suite 24] Testing Frontend public/app.js State Machine Closure (VM)...");
   const appJsRaw = fs.readFileSync(path.resolve(process.cwd(), "public/app.js"), "utf8");
   const workspaceJs = fs.readFileSync(path.resolve("public/workspace-view.js"), "utf8");
+  const dagEdgesJsForVm = fs.readFileSync(path.resolve("public/dag-edges.js"), "utf8");
   const rechargeSplitIdx = appJsRaw.indexOf("// --- Recharge & Redeem Modal Logic ---");
   assert.ok(rechargeSplitIdx > 0);
   const appJsMain = appJsRaw
@@ -3832,6 +3833,10 @@ async function runUnitTests() {
     .replace(/\r\n/g, "\n")
     .replace(/import\s*\{[\s\S]*?\}\s*from\s*['"][^'"]+['"];?/, "")
     .replace(/import \{ createWorkspaceView \} from [^;]+;/, workspaceJs.replace(/^export /gm, ""))
+    .replace(
+      /import\s*\{[\s\S]*?\}\s*from\s*['"]\.\/dag-edges\.js[^'"]*['"];?/,
+      dagEdgesJsForVm.replace(/^export /gm, "")
+    )
     .replace(
       "document.addEventListener('DOMContentLoaded', async () => {",
       "window.__bootApp = async () => {"
@@ -6479,6 +6484,7 @@ async function runUnitTests() {
       indexHtmlSrc.includes(`/app.js?v=${appAssetVersion}`) &&
       indexHtmlSrc.includes(`/visualization.css?v=${appAssetVersion}`) &&
       freshAppJs.includes(`./workspace-view.js?v=${appAssetVersion}`) &&
+      freshAppJs.includes(`./dag-edges.js?v=${appAssetVersion}`) &&
       indexHtmlSrc.includes(`/i18n-init.js?v=${appAssetVersion}`) &&
       loginHtmlSrc.includes(`/auth.js?v=${appAssetVersion}`) &&
       loginHtmlSrc.includes(`/i18n-init.js?v=${appAssetVersion}`) &&
@@ -9462,8 +9468,520 @@ async function runUnitTests() {
     "  ✓ Suite 33 (Read-Only Git Session Tree Layout, SVG Edges, Source Refs, Anomalies & 130+ Scale): PASSED"
   );
 
+  // =========================================================================
+  // Suite 34: DAG Edge Asset Labeling Model, Projection, Placement & Guards
+  // =========================================================================
+  console.log("\n[Suite 34] Testing DAG Edge Asset Labeling & Interactive Contract...");
+  {
+    const dagEdgesSrc = fs.readFileSync(path.join(process.cwd(), "public/dag-edges.js"), "utf8");
+    const dagEdgesApi = vm.runInNewContext(
+      dagEdgesSrc.replace(/^export /gm, "") +
+        "\n({ buildDagEdgeModel, projectDagEdgesToVisible, formatEdgeLabelSummary, formatEdgeTooltipSummary, computeEdgeLabelPlacement, disambiguateEdgeFacts });",
+      {}
+    );
+    const {
+      buildDagEdgeModel,
+      projectDagEdgesToVisible,
+      formatEdgeLabelSummary,
+      formatEdgeTooltipSummary,
+      computeEdgeLabelPlacement,
+      disambiguateEdgeFacts
+    } = dagEdgesApi;
+
+    // 1. 2 images (duplicate filename) + 1 audio parallel prep -> reducer -> image generator
+    const multiModalNodes: any[] = [
+      {
+        node_id: "prep-img-0",
+        role_id: "role_image_analyst",
+        name_zh: "图像解析",
+        stage_group: "evidence_prep",
+        depends_on: ["__ORIGIN__"],
+        actual_inputs: [
+          {
+            source_node_id: "__ORIGIN__",
+            kind: "raw_media",
+            asset_id: "img-aaa111",
+            filename: "photo.png",
+            modality: "image"
+          }
+        ],
+        actual_outputs: [{ kind: "text", producer_node_id: "prep-img-0" }],
+        io_fact_source: "actual"
+      },
+      {
+        node_id: "prep-img-1",
+        role_id: "role_image_analyst",
+        name_zh: "图像解析",
+        stage_group: "evidence_prep",
+        depends_on: ["__ORIGIN__"],
+        actual_inputs: [
+          {
+            source_node_id: "__ORIGIN__",
+            kind: "raw_media",
+            asset_id: "img-bbb222",
+            filename: "photo.png",
+            modality: "image"
+          }
+        ],
+        actual_outputs: [{ kind: "text", producer_node_id: "prep-img-1" }],
+        io_fact_source: "actual"
+      },
+      {
+        node_id: "prep-aud-0",
+        role_id: "role_audio_transcriber",
+        name_zh: "语音转录",
+        stage_group: "evidence_prep",
+        depends_on: ["__ORIGIN__"],
+        actual_inputs: [
+          {
+            source_node_id: "__ORIGIN__",
+            kind: "raw_media",
+            asset_id: "aud-ccc333",
+            filename: "voice.wav",
+            modality: "audio"
+          }
+        ],
+        actual_outputs: [{ kind: "text", producer_node_id: "prep-aud-0" }],
+        io_fact_source: "actual"
+      },
+      {
+        node_id: "reduce-0",
+        role_id: "role_evidence_reducer",
+        name_zh: "证据汇聚",
+        stage_group: "reducer_merge",
+        is_reducer: true,
+        depends_on: ["prep-img-0", "prep-img-1", "prep-aud-0"],
+        actual_inputs: [
+          { source_node_id: "prep-img-0", kind: "upstream_text" },
+          { source_node_id: "prep-img-1", kind: "upstream_text" },
+          { source_node_id: "prep-aud-0", kind: "upstream_text" }
+        ],
+        actual_outputs: [{ kind: "text", producer_node_id: "reduce-0" }],
+        io_fact_source: "actual"
+      },
+      {
+        node_id: "synth-img",
+        role_id: "role_image_generator",
+        name_zh: "视觉生成",
+        depends_on: ["reduce-0"],
+        actual_inputs: [
+          { source_node_id: "__ORIGIN__", kind: "user_prompt" },
+          { source_node_id: "reduce-0", kind: "upstream_text" }
+        ],
+        actual_outputs: [
+          {
+            kind: "image",
+            producer_node_id: "synth-img",
+            asset_id: "gen-999111",
+            filename: "poster.png",
+            modality: "image",
+            status: "staging"
+          }
+        ],
+        io_fact_source: "actual"
+      }
+    ];
+
+    const mmModel = buildDagEdgeModel(multiModalNodes, { hasExplicitDeps: true });
+    assert.equal(mmModel.rawEdges.length, 8, "3 prep + 3 reducer + 1 synth + 1 sink edges");
+
+    // Verify each prep edge carries ONLY its own media asset
+    const prep0Edge = mmModel.rawEdges.find(
+      (e: any) => e.sourceNodeId === "__ORIGIN__" && e.targetNodeId === "prep-img-0"
+    );
+    const prep1Edge = mmModel.rawEdges.find(
+      (e: any) => e.sourceNodeId === "__ORIGIN__" && e.targetNodeId === "prep-img-1"
+    );
+    const audEdge = mmModel.rawEdges.find(
+      (e: any) => e.sourceNodeId === "__ORIGIN__" && e.targetNodeId === "prep-aud-0"
+    );
+    assert.equal(prep0Edge.facts.length, 1);
+    assert.equal(prep0Edge.facts[0].asset_id, "img-aaa111");
+    assert.equal(
+      prep0Edge.facts[0].displayName,
+      "photo.png #img-aa",
+      "Expanded sibling edges with duplicate filenames must be disambiguated graph-wide"
+    );
+    assert.equal(prep1Edge.facts.length, 1);
+    assert.equal(prep1Edge.facts[0].asset_id, "img-bbb222");
+    assert.equal(
+      prep1Edge.facts[0].displayName,
+      "photo.png #img-bb",
+      "Expanded sibling edges with duplicate filenames must be disambiguated graph-wide"
+    );
+    assert.equal(audEdge.facts.length, 1);
+    assert.equal(audEdge.facts[0].asset_id, "aud-ccc333");
+    assert.equal(audEdge.facts[0].displayName, "voice.wav");
+
+    // Reducer incoming edges carry ONLY upstream_text
+    const reducerIncoming = mmModel.rawEdges.filter((e: any) => e.targetNodeId === "reduce-0");
+    assert.equal(reducerIncoming.length, 3);
+    for (const re of reducerIncoming) {
+      assert.equal(re.facts.length, 1);
+      assert.equal(re.facts[0].kind, "upstream_text");
+    }
+
+    // Synth edge preserves accompanying user_prompt as originContextFacts without drawing a noisy extra arc
+    const synthEdge = mmModel.rawEdges.find(
+      (e: any) => e.sourceNodeId === "reduce-0" && e.targetNodeId === "synth-img"
+    );
+    assert.equal(synthEdge.facts[0].kind, "upstream_text");
+    assert.equal(synthEdge.originContextFacts[0].kind, "user_prompt");
+
+    // Delivery edge shows staging image first, then switches to committed
+    const sinkEdgeStaging = mmModel.rawEdges.find((e: any) => e.targetNodeId === "__SINK__");
+    assert.equal(sinkEdgeStaging.mediaStatus, "staging");
+    const stagingLabelZh = formatEdgeLabelSummary(sinkEdgeStaging, { locale: "zh" });
+    assert.ok(stagingLabelZh.text.includes("暂存"));
+    assert.equal(stagingLabelZh.tone, "staging");
+
+    multiModalNodes[4].actual_outputs[0].status = "committed";
+    const mmModelCommitted = buildDagEdgeModel(multiModalNodes, { hasExplicitDeps: true });
+    const sinkEdgeCommitted = mmModelCommitted.rawEdges.find(
+      (e: any) => e.targetNodeId === "__SINK__"
+    );
+    assert.equal(sinkEdgeCommitted.mediaStatus, "committed");
+    const committedLabelZh = formatEdgeLabelSummary(sinkEdgeCommitted, { locale: "zh" });
+    assert.ok(committedLabelZh.text.includes("已提交"));
+    assert.equal(committedLabelZh.tone, "committed");
+
+    // Collapsed evidence_prep projection aggregates 3 incoming edges into 1 with full child breakdown and duplicate-name disambiguation
+    const collapsedVisible = projectDagEdgesToVisible(
+      mmModelCommitted.rawEdges,
+      (rawId: string) => {
+        if (rawId === "__ORIGIN__") return { key: "dag-origin-anchor" };
+        if (rawId === "__SINK__") return { key: "dag-sink-anchor" };
+        if (rawId.startsWith("prep-")) return { key: "dag-group-evidence-prep" };
+        return { key: `dag-node-${rawId}` };
+      }
+    );
+    const collapsedIn = collapsedVisible.find(
+      (e: any) => e.sourceKey === "dag-origin-anchor" && e.targetKey === "dag-group-evidence-prep"
+    );
+    assert.ok(collapsedIn, "Collapsed evidence_prep must have 1 aggregated incoming edge");
+    assert.equal(collapsedIn.constituentEdges.length, 3);
+    assert.equal(collapsedIn.facts.length, 3);
+    const disambigNames = collapsedIn.facts.map((f: any) => f.displayName);
+    assert.ok(
+      disambigNames.includes("photo.png #img-aa") && disambigNames.includes("photo.png #img-bb"),
+      "Duplicate filenames with different asset IDs must be disambiguated"
+    );
+    const collapsedSummary = formatEdgeLabelSummary(collapsedIn, { locale: "zh" });
+    assert.equal(collapsedSummary.text, "🖼️×2 🎙️×1");
+    const collapsedTooltip = formatEdgeTooltipSummary(collapsedIn, { locale: "zh" });
+    assert.ok(
+      collapsedTooltip.includes("photo.png #img-aa") &&
+        collapsedTooltip.includes("photo.png #img-bb") &&
+        collapsedTooltip.includes("voice.wav"),
+      "Collapsed edge tooltip must list full disambiguated filenames instead of repeating the compact pill count"
+    );
+
+    // 2. Non-direct cross-node generated media: A generates image -> B passes text -> C reads A's image
+    const crossNodeGraph = [
+      {
+        node_id: "node-A",
+        role_id: "role_image_generator",
+        depends_on: ["__ORIGIN__"],
+        actual_inputs: [{ source_node_id: "__ORIGIN__", kind: "user_prompt" }],
+        actual_outputs: [
+          {
+            kind: "image",
+            producer_node_id: "node-A",
+            asset_id: "img-from-A",
+            filename: "draft.png",
+            modality: "image",
+            status: "committed"
+          }
+        ],
+        io_fact_source: "actual"
+      },
+      {
+        node_id: "node-B",
+        role_id: "role_copywriter",
+        depends_on: ["node-A"],
+        actual_inputs: [{ source_node_id: "node-A", kind: "upstream_text" }],
+        actual_outputs: [{ kind: "text", producer_node_id: "node-B" }],
+        io_fact_source: "actual"
+      },
+      {
+        node_id: "node-C",
+        role_id: "role_image_analyst",
+        depends_on: ["node-B"],
+        actual_inputs: [
+          { source_node_id: "node-B", kind: "upstream_text" },
+          {
+            source_node_id: "node-A",
+            kind: "generated_media",
+            asset_id: "img-from-A",
+            filename: "draft.png",
+            modality: "image"
+          }
+        ],
+        actual_outputs: [{ kind: "text", producer_node_id: "node-C" }],
+        io_fact_source: "actual"
+      }
+    ];
+    const crossModel = buildDagEdgeModel(crossNodeGraph, { hasExplicitDeps: true });
+    const xferEdge = crossModel.rawEdges.find(
+      (e: any) =>
+        e.sourceNodeId === "node-A" &&
+        e.targetNodeId === "node-C" &&
+        e.edgeKind === "asset_transfer"
+    );
+    assert.ok(xferEdge, "Must emit dedicated cross-node asset_transfer edge A -> C");
+    assert.equal(xferEdge.facts[0].asset_id, "img-from-A");
+    assert.equal(
+      crossModel.rawEdges.some(
+        (e: any) => e.sourceNodeId === "node-A" && e.edgeKind === "media_delivery"
+      ),
+      false,
+      "Generated media consumed by downstream node-C must not duplicate an extra media_delivery edge"
+    );
+
+    // Non-leaf unconsumed generated media gets a media_delivery edge to __SINK__
+    const unconsumedGraph = [
+      {
+        node_id: "mid-img",
+        role_id: "role_image_generator",
+        depends_on: ["__ORIGIN__"],
+        actual_inputs: [{ source_node_id: "__ORIGIN__", kind: "user_prompt" }],
+        actual_outputs: [
+          {
+            kind: "image",
+            producer_node_id: "mid-img",
+            asset_id: "img-deliverable",
+            filename: "cover.png",
+            modality: "image",
+            status: "local_uploaded"
+          }
+        ],
+        io_fact_source: "actual"
+      },
+      {
+        node_id: "tail-summary",
+        role_id: "role_general_assistant",
+        depends_on: ["mid-img"],
+        actual_inputs: [], // pure control dependency
+        actual_outputs: [{ kind: "text", producer_node_id: "tail-summary" }],
+        io_fact_source: "actual"
+      }
+    ];
+    const unconsumedModel = buildDagEdgeModel(unconsumedGraph, { hasExplicitDeps: true });
+    const controlEdge = unconsumedModel.rawEdges.find(
+      (e: any) => e.sourceNodeId === "mid-img" && e.targetNodeId === "tail-summary"
+    );
+    assert.equal(controlEdge.state, "control_only");
+    assert.equal(
+      formatEdgeLabelSummary(controlEdge, { locale: "zh" }),
+      null,
+      "Control-only edge must render zero fabricated pills"
+    );
+    const mediaDeliveryEdge = unconsumedModel.rawEdges.find(
+      (e: any) => e.sourceNodeId === "mid-img" && e.edgeKind === "media_delivery"
+    );
+    assert.ok(mediaDeliveryEdge, "Unconsumed non-leaf media must connect to __SINK__");
+    assert.equal(mediaDeliveryEdge.mediaStatus, "local_uploaded");
+    assert.equal(
+      formatEdgeLabelSummary(mediaDeliveryEdge, { locale: "en" }).tone,
+      "local_uploaded"
+    );
+
+    // 3. L1 cached_text reuse, L2 deterministic cache, document direct read (partial), legacy bound_assets, legacy order-only
+    const specialNodes = [
+      {
+        node_id: "l1-node",
+        role_id: "role_image_analyst",
+        depends_on: ["__ORIGIN__"],
+        cache_hit: true,
+        cache_source: "historical_asset",
+        actual_inputs: [
+          {
+            source_node_id: "__HISTORY__",
+            kind: "cached_text",
+            asset_id: "hist-img-1",
+            filename: "old.png",
+            modality: "image"
+          }
+        ],
+        io_fact_source: "actual"
+      },
+      {
+        node_id: "doc-node",
+        role_id: "role_doc_reader",
+        is_reducer: true,
+        perceptual_cache_hit: true,
+        depends_on: ["__ORIGIN__"],
+        actual_inputs: [
+          {
+            source_node_id: "__ORIGIN__",
+            kind: "document_text",
+            asset_id: "doc-1",
+            filename: "report.pdf",
+            modality: "text_doc",
+            coverage: "partial"
+          }
+        ],
+        io_fact_source: "actual"
+      },
+      {
+        node_id: "l2-node",
+        role_id: "role_general_assistant",
+        depends_on: ["__ORIGIN__"],
+        cache_hit: true,
+        cache_source: "deterministic_cache",
+        claimed_inputs: [{ source_node_id: "__ORIGIN__", kind: "user_prompt" }],
+        actual_inputs: [],
+        actual_outputs: [{ kind: "text", producer_node_id: "l2-node" }],
+        io_fact_source: "actual"
+      },
+      {
+        node_id: "legacy-bound",
+        role_id: "role_image_analyst",
+        depends_on: ["__ORIGIN__"],
+        bound_assets: [{ asset_id: "old-a1", filename: "scan.jpg", modality: "image" }]
+      }
+    ];
+    const specialModel = buildDagEdgeModel(specialNodes, { hasExplicitDeps: true });
+    const l1Edge = specialModel.rawEdges.find((e: any) => e.targetNodeId === "l1-node");
+    const docEdge = specialModel.rawEdges.find((e: any) => e.targetNodeId === "doc-node");
+    const l2Edge = specialModel.rawEdges.find((e: any) => e.targetNodeId === "l2-node");
+    const legacyBoundEdge = specialModel.rawEdges.find(
+      (e: any) => e.targetNodeId === "legacy-bound"
+    );
+
+    assert.equal(l1Edge.state, "reused");
+    assert.equal(formatEdgeLabelSummary(l1Edge, { locale: "zh" }).tone, "reused");
+    assert.equal(docEdge.state, "actual", "Document direct read must NOT be misclassified as L1");
+    assert.ok(formatEdgeLabelSummary(docEdge, { locale: "zh" }).text.includes("节选"));
+    assert.equal(l2Edge.state, "l2_cached");
+    assert.equal(l2Edge.plannedFacts.length, 1);
+    assert.equal(formatEdgeLabelSummary(l2Edge, { locale: "en" }).text, "⚡ L2 Cache");
+    assert.equal(legacyBoundEdge.state, "planned");
+    assert.equal(formatEdgeLabelSummary(legacyBoundEdge, { locale: "en" }).tone, "planned");
+
+    // Legacy order-only run without depends_on or any node facts
+    const legacyPlain = buildDagEdgeModel([{ role_id: "role_a" }, { role_id: "role_b" }], {
+      hasExplicitDeps: false
+    });
+    for (const e of legacyPlain.rawEdges) {
+      assert.equal(e.state, "legacy_order");
+      assert.equal(formatEdgeLabelSummary(e, { locale: "zh" }), null);
+    }
+
+    // Direct disambiguation helper check
+    const disamb = disambiguateEdgeFacts([
+      { kind: "raw_media", asset_id: "111111aa", filename: "dup.png" },
+      { kind: "raw_media", asset_id: "222222bb", filename: "dup.png" },
+      { kind: "raw_media", asset_id: "333333cc", filename: "unique.png" }
+    ]);
+    assert.equal(disamb[0].displayName, "dup.png #111111");
+    assert.equal(disamb[1].displayName, "dup.png #222222");
+    assert.equal(disamb[2].displayName, "unique.png");
+
+    // 4. Placement collision avoidance test
+    const obstacles = [
+      { left: 20, right: 180, top: 100, bottom: 200 },
+      { left: 280, right: 480, top: 40, bottom: 130 },
+      { left: 280, right: 480, top: 160, bottom: 250 }
+    ];
+    const placements = computeEdgeLabelPlacement(
+      [
+        {
+          edgeKey: "e1",
+          sourceKey: "s",
+          x1: 180,
+          y1: 150,
+          cp1x: 225,
+          cp1y: 150,
+          cp2x: 235,
+          cp2y: 85,
+          x2: 278,
+          y2: 85,
+          pillWidth: 88,
+          compactWidth: 58,
+          pillHeight: 24
+        },
+        {
+          edgeKey: "e2",
+          sourceKey: "s",
+          x1: 180,
+          y1: 150,
+          cp1x: 225,
+          cp1y: 150,
+          cp2x: 235,
+          cp2y: 205,
+          x2: 278,
+          y2: 205,
+          pillWidth: 88,
+          compactWidth: 58,
+          pillHeight: 24
+        }
+      ],
+      obstacles,
+      { width: 640, height: 320 }
+    );
+    assert.equal(placements.length, 2);
+    assert.equal(placements[0].collided, false);
+    assert.equal(placements[1].collided, false);
+    assert.ok(
+      Math.abs(placements[0].y - placements[1].y) >= 24,
+      "Sibling fan-out pills must not overlap vertically"
+    );
+
+    // 5. Static HTML, i18n key parity, text_chunk isolation, and XSS-safe DOM guards
+    assert.ok(
+      indexHtmlSrc.includes('id="dag-edge-labels-layer"') &&
+        indexHtmlSrc.includes('id="dag-edge-popover"'),
+      "index.html must mount #dag-edge-labels-layer and #dag-edge-popover"
+    );
+    const i18nModule = vm.runInNewContext(
+      i18nJsSrc.replace(/^export /gm, "") + "\n({ translations });",
+      { window: {} }
+    );
+    const dagEdgeKeysZh = Object.keys(i18nModule.translations.zh).filter(
+      (k) => k.startsWith("dag.edge.") || k.startsWith("dag.card.")
+    );
+    const dagEdgeKeysEn = Object.keys(i18nModule.translations.en).filter(
+      (k) => k.startsWith("dag.edge.") || k.startsWith("dag.card.")
+    );
+    assert.ok(dagEdgeKeysZh.length >= 30, "Must provide complete localized DAG edge keys");
+    assert.deepEqual(
+      dagEdgeKeysZh.sort(),
+      dagEdgeKeysEn.sort(),
+      "zh and en DAG edge/card i18n keys must match symmetrically"
+    );
+    const textChunkStart = freshAppJs.indexOf("} else if (event === 'text_chunk') {");
+    const nodeCompleteStart = freshAppJs.indexOf(
+      "} else if (event === 'node_complete') {",
+      textChunkStart
+    );
+    assert.ok(textChunkStart > 0 && nodeCompleteStart > textChunkStart);
+    const textChunkBlock = freshAppJs.slice(textChunkStart, nodeCompleteStart);
+    assert.equal(
+      textChunkBlock.includes("renderDagSvgConnectors") ||
+        textChunkBlock.includes("scheduleDagConnectorsRefresh"),
+      false,
+      "text_chunk streaming handler must never rebuild DAG SVG connectors or edge labels"
+    );
+    const openEdgePopoverStart = freshAppJs.indexOf("function openDagEdgePopover(");
+    const openEdgePopoverEnd = freshAppJs.indexOf(
+      "function updateNodeCardTruthfulReceipt(",
+      openEdgePopoverStart
+    );
+    assert.ok(openEdgePopoverStart > 0 && openEdgePopoverEnd > openEdgePopoverStart);
+    const openEdgePopoverBlock = freshAppJs.slice(openEdgePopoverStart, openEdgePopoverEnd);
+    assert.equal(
+      openEdgePopoverBlock.includes("innerHTML"),
+      false,
+      "openDagEdgePopover must render untrusted names via textContent only, never innerHTML"
+    );
+  }
+  console.log(
+    "  ✓ Suite 34 (DAG Edge Asset Labeling Model, Projection, Disambiguation, Placement & Safety Guards): PASSED"
+  );
+
   console.log("\n==================================================");
-  console.log("   🎉 ALL 33 UNIT TEST SUITES PASSED (100%)!      ");
+  console.log("   🎉 ALL 34 UNIT TEST SUITES PASSED (100%)!      ");
   console.log("==================================================");
 }
 
