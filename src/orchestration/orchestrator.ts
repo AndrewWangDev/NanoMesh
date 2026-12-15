@@ -1,4 +1,5 @@
 import { Env } from "../types";
+import { objectiveCache } from "./assetRecall";
 import { BranchCatalogItem, classifyMultiRoundIntent, IntentState } from "./intent";
 import {
   hardFilterModels,
@@ -17,6 +18,7 @@ import {
   AssetBindingDecision,
   AssetDescriptor,
   ClarificationPromptInfo,
+  CommitNode,
   DAGRole,
   DAGTemplate,
   InheritedContextSlice,
@@ -44,6 +46,7 @@ export interface OrchestrationOptions {
   hasNewUploads?: boolean;
   newUploadModalities?: string[];
   sessionAssetLedger?: SessionAssetLedgerItem[];
+  sessionCommits?: Record<string, CommitNode>;
   activeBranchId?: string;
   activeBranchSummary?: string;
   branchCatalog?: BranchCatalogItem[];
@@ -68,27 +71,8 @@ function hydrateManifestFromBindings(
   perceptualCache: Record<string, PerceptualCacheEntry>,
   intentState: IntentState | null
 ): AssetDescriptor[] {
-  const findObjectiveCacheHit = (digest?: string): string => {
-    if (!digest) return "";
-    const direct = perceptualCache[digest];
-    if (
-      direct &&
-      direct.extracted_text &&
-      (!direct.task_scope || direct.task_scope === "objective_full")
-    ) {
-      return direct.extracted_text;
-    }
-    const matches = Object.values(perceptualCache)
-      .filter(
-        (entry) =>
-          entry &&
-          entry.source_digest === digest &&
-          entry.extracted_text &&
-          (!entry.task_scope || entry.task_scope === "objective_full")
-      )
-      .sort((a, b) => (b.updated_at || 0) - (a.updated_at || 0));
-    return matches[0]?.extracted_text || "";
-  };
+  const findObjectiveCacheHit = (digest?: string) =>
+    objectiveCache(perceptualCache, digest)?.extracted_text || "";
 
   const bindingMap = new Map<string, AssetBindingDecision["bind_mode"]>();
   mountedAssetBindings.forEach((b) => bindingMap.set(b.asset_id, b.bind_mode));
@@ -147,6 +131,14 @@ function hydrateManifestFromBindings(
     }
   }
 
+  // Preserve the selected chronology even when the client sent a different order.
+  // A frozen reroute already has a manifest, and must keep its original ordering.
+  if (intentState !== null) {
+    const position = new Map(mountedAssetBindings.map((b, i) => [b.asset_id, i]));
+    boundManifest.sort(
+      (a, b) => (position.get(a.asset_id) ?? Infinity) - (position.get(b.asset_id) ?? Infinity)
+    );
+  }
   return boundManifest;
 }
 
@@ -692,6 +684,7 @@ export async function runOrchestrationPipeline(
         newUploadModalities: options.newUploadModalities,
         assets: envelope.assets_manifest,
         sessionAssetLedger: options.sessionAssetLedger,
+        sessionCommits: options.sessionCommits,
         activeBranchSummary: options.activeBranchSummary,
         activeBranchId: options.activeBranchId,
         branchCatalog: options.branchCatalog,
@@ -765,21 +758,6 @@ export async function runOrchestrationPipeline(
                 ? "recalled"
                 : "active"
               : "evidence"
-        });
-      }
-    }
-    if (
-      inheritedContextSlices.length === 0 &&
-      intentState !== "DETACH_RESET" &&
-      intentState !== "REBIND_ROOT"
-    ) {
-      const fallbackSummary = options.activeBranchSummary || options.previousRoundSummary || "";
-      if (fallbackSummary.trim().length > 0) {
-        inheritedContextSlices.push({
-          branch_id: targetBranchId || options.activeBranchId || "main",
-          topic: "前序任务产物",
-          summary: fallbackSummary.trim(),
-          relation: "active"
         });
       }
     }
@@ -1083,7 +1061,8 @@ export async function runOrchestrationPipeline(
     // Keep competent browser perception models eligible alongside edge/cloud models; if ANY branch
     // selects a browser model, downgrade the ENTIRE prep batch to serial execution. Otherwise, keep
     // the batch parallel and exclude browser standbys so parallel members never trigger concurrent handover.
-    const sensoryPrepAssets = [...rawSensoryAssets, ...cachedSensoryAssets];
+    const sensorySet = new Set([...rawSensoryAssets, ...cachedSensoryAssets]);
+    const sensoryPrepAssets = envelope.assets_manifest.filter((a) => sensorySet.has(a));
     const prepBatchNodes: InstantiatedDAGNode[] = [];
     let mustSerializePrepBatch = false;
     for (let i = 0; i < sensoryPrepAssets.length; i++) {
@@ -1120,6 +1099,7 @@ export async function runOrchestrationPipeline(
         mustSerializePrepBatch = true;
       }
       prepBatchNodes.push(prepNode);
+      if (asset.introduced_round && !asset.is_new) prepNode.evidence_round = asset.introduced_round;
       instantiatedNodes.push(prepNode);
       prepNodeIds.push(nodeId);
     }

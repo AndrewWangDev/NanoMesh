@@ -16,6 +16,50 @@ export type NodeExecutionState =
   | "completed"
   | "failed";
 
+export type NodeInputFactKind =
+  | "user_prompt"
+  | "raw_media"
+  | "cached_text"
+  | "document_text"
+  | "upstream_text"
+  | "generated_media"
+  | "history_context";
+
+export type NodeOutputFactKind = "text" | "image" | "audio";
+export type NodeInputCoverage = "full" | "partial" | "unknown";
+export type NodeMediaAssetStatus = "local_uploaded" | "staging" | "committed";
+export type NodeCacheSource = "historical_asset" | "deterministic_cache";
+
+export interface NodeInputFact {
+  source_node_id: string;
+  kind: NodeInputFactKind;
+  asset_id?: string;
+  filename?: string;
+  modality?: Modality;
+  coverage?: NodeInputCoverage;
+}
+
+export interface NodeOutputFact {
+  producer_node_id?: string;
+  kind: NodeOutputFactKind;
+  asset_id?: string;
+  filename?: string;
+  modality?: Modality;
+  status?: NodeMediaAssetStatus;
+  cache_source?: NodeCacheSource;
+}
+
+export interface CompletedBrowserNodeReceipt {
+  node_id: string;
+  role_id: string;
+  model_id?: string;
+  model_name?: string;
+  was_failover?: boolean;
+  step_index?: number;
+  handshake_id?: string;
+  outputs: NodeOutputFact[];
+}
+
 export interface AssetDescriptor {
   asset_id: string;
   modality: Modality;
@@ -29,6 +73,7 @@ export interface AssetDescriptor {
   is_new?: boolean; // Whether uploaded in the current round
   filename?: string; // Original filename for display and receipt
   origin?: AssetOrigin;
+  producer_node_id?: string; // True producing node ID for current-run generated media
   branch_id?: string;
   introduced_round?: number;
   introduced_commit_id?: string;
@@ -205,6 +250,7 @@ export interface ScoredModel {
 }
 
 export interface InstantiatedDAGNode {
+  evidence_round?: number; // Present only on newly planned historical media nodes.
   node_id?: string; // Unique execution instance ID (prevents role_id collisions in parallel fan-out)
   stage_group?: TopologyStageGroup;
   depends_on?: string[];
@@ -255,6 +301,8 @@ export interface MediaArtifact {
   file_size: number;
   r2_key: string;
   source_digest: string;
+  producer_node_id?: string;
+  filename?: string;
   url?: string;
   metadata?: Record<string, any>;
 }
