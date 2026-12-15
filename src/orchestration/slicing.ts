@@ -12,7 +12,16 @@ export const HANDOVER_KEY_MEDIA = "__nm_generated_media";
 const HANDOVER_KEY_CONSUMED = "__nm_consumed_assets";
 const HANDOVER_KEY_PERCEPTUAL = "__nm_perceptual_updates";
 const HANDOVER_KEY_ALLOW_FAILOVER = "__nm_allow_standby_failover";
-const HANDOVER_KEY_FAILED_MODELS = "__nm_failed_model_ids_by_node";
+export const HANDOVER_KEY_FAILED_MODELS = "__nm_failed_model_ids_by_node";
+export const HANDOVER_KEY_DISPATCHED_BROWSER = "__nm_dispatched_browser_by_handshake";
+
+export interface DispatchedBrowserHandshakeMeta {
+  node_id: string;
+  step_index: number;
+  model_id: string;
+  model_name?: string;
+  was_failover: boolean;
+}
 
 export interface ExtractedHandoverBundle {
   nodeTextOutputs: Record<string, string>;
@@ -21,11 +30,13 @@ export interface ExtractedHandoverBundle {
   perceptualUpdates: PerceptualCacheEntry[];
   allowStandbyFailover?: boolean;
   failedModelIdsByNode?: Record<string, string[]>;
+  dispatchedBrowserByHandshake?: Record<string, DispatchedBrowserHandshakeMeta>;
 }
 
 /**
  * Serializes node text outputs together with Phase 1 generated media, consumed asset IDs,
- * perceptual cache updates, standby failover policy, and server-authoritative failed model IDs per node.
+ * perceptual cache updates, standby failover policy, server-authoritative failed model IDs per node,
+ * and server-selected browser candidate metadata keyed by handshake_id.
  */
 export function serializeHandoverBundleToStepOutputs(params: {
   nodeTextOutputs: Record<string, string>;
@@ -34,6 +45,7 @@ export function serializeHandoverBundleToStepOutputs(params: {
   perceptualUpdates: PerceptualCacheEntry[];
   allowStandbyFailover: boolean;
   failedModelIdsByNode?: Record<string, string[]>;
+  dispatchedBrowserByHandshake?: Record<string, DispatchedBrowserHandshakeMeta>;
 }): Record<string, string> {
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(params.nodeTextOutputs || {})) {
@@ -54,6 +66,12 @@ export function serializeHandoverBundleToStepOutputs(params: {
   if (params.failedModelIdsByNode && Object.keys(params.failedModelIdsByNode).length > 0) {
     out[HANDOVER_KEY_FAILED_MODELS] = JSON.stringify(params.failedModelIdsByNode);
   }
+  if (
+    params.dispatchedBrowserByHandshake &&
+    Object.keys(params.dispatchedBrowserByHandshake).length > 0
+  ) {
+    out[HANDOVER_KEY_DISPATCHED_BROWSER] = JSON.stringify(params.dispatchedBrowserByHandshake);
+  }
   return out;
 }
 
@@ -69,6 +87,7 @@ export function extractHandoverBundleFromStepOutputs(
   let perceptualUpdates: PerceptualCacheEntry[] = [];
   let allowStandbyFailover: boolean | undefined = undefined;
   let failedModelIdsByNode: Record<string, string[]> = {};
+  let dispatchedBrowserByHandshake: Record<string, DispatchedBrowserHandshakeMeta> = {};
 
   if (!stepOutputs || typeof stepOutputs !== "object") {
     return {
@@ -77,7 +96,8 @@ export function extractHandoverBundleFromStepOutputs(
       consumedAssetIds,
       perceptualUpdates,
       allowStandbyFailover,
-      failedModelIdsByNode
+      failedModelIdsByNode,
+      dispatchedBrowserByHandshake
     };
   }
 
@@ -114,6 +134,33 @@ export function extractHandoverBundleFromStepOutputs(
           failedModelIdsByNode = normalized;
         }
       } catch {}
+    } else if (k === HANDOVER_KEY_DISPATCHED_BROWSER) {
+      try {
+        const parsed = JSON.parse(v);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          const normalized: Record<string, DispatchedBrowserHandshakeMeta> = {};
+          for (const [handshakeId, meta] of Object.entries(parsed)) {
+            if (
+              meta &&
+              typeof meta === "object" &&
+              typeof (meta as any).node_id === "string" &&
+              typeof (meta as any).model_id === "string" &&
+              typeof (meta as any).step_index === "number"
+            ) {
+              normalized[handshakeId] = {
+                node_id: (meta as any).node_id,
+                step_index: (meta as any).step_index,
+                model_id: (meta as any).model_id,
+                ...(typeof (meta as any).model_name === "string"
+                  ? { model_name: (meta as any).model_name }
+                  : {}),
+                was_failover: Boolean((meta as any).was_failover)
+              };
+            }
+          }
+          dispatchedBrowserByHandshake = normalized;
+        }
+      } catch {}
     } else if (!k.startsWith("__nm_") && typeof v === "string") {
       nodeTextOutputs[k] = v;
     }
@@ -125,7 +172,8 @@ export function extractHandoverBundleFromStepOutputs(
     consumedAssetIds,
     perceptualUpdates,
     allowStandbyFailover,
-    failedModelIdsByNode
+    failedModelIdsByNode,
+    dispatchedBrowserByHandshake
   };
 }
 
@@ -192,7 +240,10 @@ export function sliceEnvelopeForNode(
           file_size: media.file_size,
           r2_key: media.r2_key,
           consumed: true,
-          source_digest: media.source_digest
+          source_digest: media.source_digest,
+          origin: "generated",
+          ...(media.filename ? { filename: media.filename } : {}),
+          ...(media.producer_node_id ? { producer_node_id: media.producer_node_id } : {})
         });
         requiredInModalities.delete(media.modality);
       }

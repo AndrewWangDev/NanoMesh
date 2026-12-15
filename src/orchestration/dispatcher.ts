@@ -1,6 +1,7 @@
 // src/orchestration/dispatcher.ts
 import { Env } from "../types";
 import {
+  DispatchedBrowserHandshakeMeta,
   extractHandoverBundleFromStepOutputs,
   serializeHandoverBundleToStepOutputs,
   sliceEnvelopeForNode
@@ -13,10 +14,14 @@ import {
 import {
   ArtifactBundle,
   AssetDescriptor,
+  CompletedBrowserNodeReceipt,
   InstantiatedDAG,
   InstantiatedDAGNode,
   MediaArtifact,
   ModelMetadata,
+  NodeInputCoverage,
+  NodeInputFact,
+  NodeOutputFact,
   PerceptualCacheEntry,
   PerceptualTaskScope,
   UnifiedProtocolEnvelope
@@ -37,6 +42,7 @@ export interface ExecutionOptions {
   startStepIndex?: number;
   injectedUpstreamText?: string;
   continuationHandshakeId?: string;
+  completedBrowserNode?: CompletedBrowserNodeReceipt;
   billingPhaseLabel?: string;
   billingRunId?: string;
   allowStandbyFailover?: boolean;
@@ -798,6 +804,171 @@ export function applyAttentionSinkCompaction(text: string, maxChars: number = 16
   const tail = tailLen > 0 ? text.slice(-tailLen) : "";
   const omitted = text.length - headLen - tailLen;
   return `${head}\n\n[=== 平台协同优化：中间过程性细节共 ${omitted} 字已智能折叠，核心前提与最终事实完整保留 ===]\n\n${tail}`;
+}
+
+function truncateShortFilename(name?: string, maxLen: number = 80): string | undefined {
+  if (!name || typeof name !== "string") return undefined;
+  const cleaned = name.trim();
+  if (!cleaned) return undefined;
+  if (cleaned.length <= maxLen) return cleaned;
+  const dotIdx = cleaned.lastIndexOf(".");
+  if (dotIdx > 0 && cleaned.length - dotIdx <= 12) {
+    const ext = cleaned.slice(dotIdx);
+    const baseBudget = Math.max(1, maxLen - ext.length - 1);
+    return `${cleaned.slice(0, baseBudget)}…${ext}`;
+  }
+  return `${cleaned.slice(0, maxLen - 1)}…`;
+}
+
+function computeAttentionSinkRanges(
+  text: string,
+  maxChars: number = 1600
+): Array<[number, number]> {
+  if (!text) return [];
+  if (text.length <= maxChars) return [[0, text.length]];
+  let headLen = Math.floor(maxChars * 0.3);
+  let tailLen = Math.floor(maxChars * 0.7);
+  if (headLen > 0 && headLen < text.length) {
+    const code = text.charCodeAt(headLen - 1);
+    if (code >= 0xd800 && code <= 0xdbff) headLen -= 1;
+  }
+  if (tailLen > 0 && tailLen < text.length) {
+    const tailStart = text.length - tailLen;
+    const code = text.charCodeAt(tailStart);
+    if (code >= 0xdc00 && code <= 0xdfff) tailLen -= 1;
+  }
+  const ranges: Array<[number, number]> = [];
+  if (headLen > 0) ranges.push([0, headLen]);
+  if (tailLen > 0) ranges.push([text.length - tailLen, text.length]);
+  return ranges;
+}
+
+function computeContextWindowKeptRange(
+  systemPrompt: string,
+  promptContent: string,
+  contextWindow: number = 4096,
+  reserveOutputTokens: number = 1024
+): [number, number] {
+  if (!promptContent) return [0, 0];
+  const maxAllowedInputChars = Math.max(
+    1000,
+    Math.floor((contextWindow - reserveOutputTokens) * 3.5)
+  );
+  if (systemPrompt.length + promptContent.length <= maxAllowedInputChars) {
+    return [0, promptContent.length];
+  }
+  const availableForPrompt = Math.max(500, maxAllowedInputChars - systemPrompt.length);
+  if (promptContent.length > availableForPrompt) {
+    return [promptContent.length - availableForPrompt, promptContent.length];
+  }
+  return [0, promptContent.length];
+}
+
+function evaluateSpanCoverage(
+  span: [number, number],
+  keptRanges: Array<[number, number]>
+): NodeInputCoverage | null {
+  const spanLen = span[1] - span[0];
+  if (spanLen <= 0) return null;
+  let overlap = 0;
+  for (const [rStart, rEnd] of keptRanges) {
+    const start = Math.max(span[0], rStart);
+    const end = Math.min(span[1], rEnd);
+    if (end > start) overlap += end - start;
+  }
+  if (overlap <= 0) return null;
+  return overlap >= spanLen ? "full" : "partial";
+}
+
+function mergeCoverage(
+  a?: NodeInputCoverage,
+  b?: NodeInputCoverage
+): NodeInputCoverage | undefined {
+  if (!a) return b;
+  if (!b) return a;
+  if (a === "full" && b === "full") return "full";
+  if (a === "unknown" || b === "unknown") return "unknown";
+  return "partial";
+}
+
+function dedupeNodeInputFacts(facts: NodeInputFact[]): NodeInputFact[] {
+  const rank: Record<NodeInputCoverage, number> = { full: 3, partial: 2, unknown: 1 };
+  const map = new Map<string, NodeInputFact>();
+  for (const raw of facts) {
+    if (!raw || !raw.source_node_id || !raw.kind) continue;
+    const isTextualNonAsset =
+      raw.kind === "user_prompt" || raw.kind === "upstream_text" || raw.kind === "history_context";
+    const assetId = isTextualNonAsset ? undefined : raw.asset_id || undefined;
+    const filename = isTextualNonAsset ? undefined : truncateShortFilename(raw.filename);
+    const key = `${raw.source_node_id}\0${raw.kind}\0${assetId || ""}`;
+    const existing = map.get(key);
+    if (!existing) {
+      map.set(key, {
+        source_node_id: raw.source_node_id,
+        kind: raw.kind,
+        ...(assetId ? { asset_id: assetId } : {}),
+        ...(filename ? { filename } : {}),
+        ...(raw.modality ? { modality: raw.modality } : {}),
+        ...(raw.coverage ? { coverage: raw.coverage } : {})
+      });
+    } else {
+      if (!existing.filename && filename) existing.filename = filename;
+      if (!existing.modality && raw.modality) existing.modality = raw.modality;
+      if (raw.coverage && (!existing.coverage || rank[raw.coverage] > rank[existing.coverage])) {
+        existing.coverage = raw.coverage;
+      }
+    }
+  }
+  return Array.from(map.values());
+}
+
+function dedupeNodeOutputFacts(facts: NodeOutputFact[]): NodeOutputFact[] {
+  const map = new Map<string, NodeOutputFact>();
+  for (const raw of facts) {
+    if (!raw || !raw.kind) continue;
+    const isText = raw.kind === "text";
+    const assetId = isText ? undefined : raw.asset_id || undefined;
+    const filename = isText ? undefined : truncateShortFilename(raw.filename);
+    const key = `${raw.producer_node_id || ""}\0${raw.kind}\0${assetId || ""}`;
+    if (!map.has(key)) {
+      map.set(key, {
+        ...(raw.producer_node_id ? { producer_node_id: raw.producer_node_id } : {}),
+        kind: raw.kind,
+        ...(assetId ? { asset_id: assetId } : {}),
+        ...(filename ? { filename } : {}),
+        ...(raw.modality ? { modality: raw.modality } : {}),
+        ...(raw.status ? { status: raw.status } : {}),
+        ...(raw.cache_source ? { cache_source: raw.cache_source } : {})
+      });
+    }
+  }
+  return Array.from(map.values());
+}
+
+function resolveAssetInputOrigin(
+  asset: AssetDescriptor,
+  currentRoundGeneratedMap: Map<string, MediaArtifact>,
+  roundIndex: number
+): { source_node_id: string; kind: "raw_media" | "generated_media" | "document_text" } {
+  const currentGen = currentRoundGeneratedMap.get(asset.asset_id);
+  if (currentGen) {
+    return {
+      source_node_id: asset.producer_node_id || currentGen.producer_node_id || "unknown",
+      kind: "generated_media"
+    };
+  }
+  if (asset.origin === "generated") {
+    return { source_node_id: "__HISTORY__", kind: "generated_media" };
+  }
+  const isHistorical =
+    asset.is_new === false ||
+    !!asset.introduced_commit_id ||
+    (typeof asset.introduced_round === "number" &&
+      asset.introduced_round < Math.max(1, roundIndex || 1));
+  const source_node_id = isHistorical ? "__HISTORY__" : "__ORIGIN__";
+  const kind =
+    asset.modality === "text_doc" || asset.modality === "text" ? "document_text" : "raw_media";
+  return { source_node_id, kind };
 }
 
 /**
@@ -1627,19 +1798,39 @@ export async function executeDAGStream(
         } else {
           // Resumed DAG from client-side WebGPU handover
           sendEvent("dag_resume", {
+            run_id: options.runId,
             resumed_step: startIdx,
             handshake_id: options.continuationHandshakeId,
-            nodes: dag.nodes.map((n) => ({
-              node_id: n.node_id || n.role.role_id,
-              role_id: n.role.role_id,
-              name_zh: n.role.name_zh,
-              name_en: n.role.name_en,
-              selected_model: {
-                model_id: n.selected_model.model_id,
-                display_name: n.selected_model.display_name,
-                inference_target: n.selected_model.inference_target || "cloud"
-              }
-            }))
+            ...(options.completedBrowserNode
+              ? { completed_browser_node: options.completedBrowserNode }
+              : {}),
+            nodes: dag.nodes.map((n, nodeIdx) => {
+              const nId = n.node_id || n.role.role_id;
+              const completedBrowser =
+                options.completedBrowserNode &&
+                options.completedBrowserNode.node_id === nId &&
+                (options.completedBrowserNode.step_index === undefined ||
+                  options.completedBrowserNode.step_index === nodeIdx)
+                  ? options.completedBrowserNode
+                  : undefined;
+              const resolvedSelectedModel = completedBrowser?.model_id
+                ? [n.selected_model, ...(n.standby_models || [])].find(
+                    (m) => m && m.model_id === completedBrowser.model_id
+                  ) || n.selected_model
+                : n.selected_model;
+              return {
+                node_id: nId,
+                role_id: n.role.role_id,
+                name_zh: n.role.name_zh,
+                name_en: n.role.name_en,
+                selected_model: {
+                  model_id: resolvedSelectedModel.model_id,
+                  display_name: resolvedSelectedModel.display_name,
+                  inference_target: resolvedSelectedModel.inference_target || "cloud"
+                },
+                ...(completedBrowser?.was_failover ? { was_failover: true } : {})
+              };
+            })
           });
         }
 
@@ -1757,6 +1948,12 @@ export async function executeDAGStream(
             }
           }
         }
+        const dispatchedBrowserByHandshake: Record<string, DispatchedBrowserHandshakeMeta> = {};
+        if (initialBundle.dispatchedBrowserByHandshake) {
+          for (const [hk, meta] of Object.entries(initialBundle.dispatchedBrowserByHandshake)) {
+            dispatchedBrowserByHandshake[hk] = { ...meta };
+          }
+        }
         const recordNodeFailedModel = (failedNodeId: string, failedModelId: string) => {
           if (!failedNodeId || !failedModelId) return;
           const existing = failedModelIdsByNode[failedNodeId] || [];
@@ -1816,10 +2013,18 @@ export async function executeDAGStream(
         for (const [storedNodeId, storedText] of Object.entries(initialBundle.nodeTextOutputs)) {
           const matchedNode = dag.nodes.find((n) => (n.node_id || n.role.role_id) === storedNodeId);
           if (matchedNode && typeof storedText === "string" && storedText.trim()) {
+            const completedMatch =
+              options.completedBrowserNode &&
+              options.completedBrowserNode.node_id === storedNodeId &&
+              options.completedBrowserNode.model_id
+                ? [matchedNode.selected_model, ...(matchedNode.standby_models || [])].find(
+                    (m) => m && m.model_id === options.completedBrowserNode?.model_id
+                  )
+                : undefined;
             nodeOutputs.set(storedNodeId, {
               text: storedText,
               node: matchedNode,
-              model: matchedNode.selected_model
+              model: completedMatch || matchedNode.selected_model
             });
           }
         }
@@ -1902,21 +2107,26 @@ export async function executeDAGStream(
             consumedAssetIds: consumedIds,
             perceptualUpdates: perceptualCacheUpdates,
             allowStandbyFailover: options.allowStandbyFailover !== false,
-            failedModelIdsByNode
+            failedModelIdsByNode,
+            dispatchedBrowserByHandshake
           });
           await options.onStepOutputsPersist(serialized);
         }
 
         async function issueHandoverCredentials(
           nextStepIdx: number,
-          expiresIn: number
+          expiresIn: number,
+          dispatchedBrowserMeta?: DispatchedBrowserHandshakeMeta
         ): Promise<{
           handshakeId: string;
           continuationToken: string;
         }> {
+          const handshakeId = crypto.randomUUID();
+          if (dispatchedBrowserMeta) {
+            dispatchedBrowserByHandshake[handshakeId] = { ...dispatchedBrowserMeta };
+          }
           await persistHandoverBundleState();
 
-          const handshakeId = crypto.randomUUID();
           const expiresAt = new Date(Date.now() + expiresIn * 1000).toISOString();
           await env.DB.prepare(
             `INSERT INTO dag_handshakes 
@@ -2086,10 +2296,58 @@ export async function executeDAGStream(
             }
           };
 
-          // Fast path A: L1 Perceptual Cache Hit / Deterministic Document Reader in Evidence Prep
+          // Fast path A: L1 Perceptual Cache Hit (reuses historical image/audio text without reading raw media)
           if (node.perceptual_cache_hit && !node.is_reducer) {
             markClaimedAssetsConsumed(node.claimed_assets);
             const cachedStr = node.cached_output || "";
+            const isHistoricalSensoryCache = !!node.claimed_assets?.some(
+              (asset) =>
+                asset.bind_mode === "CACHED_TEXT" &&
+                (asset.modality === "image" || asset.modality === "audio")
+            );
+            const currentRoundGenMap = new Map(
+              currentBundle.generated_media.map((gm) => [gm.asset_id, gm])
+            );
+            const l1Inputs = dedupeNodeInputFacts(
+              (node.claimed_assets || [])
+                .filter((a) => a.asset_id && a.asset_id !== "virtual-text-asset")
+                .map((a) => {
+                  const isSensoryCached =
+                    a.bind_mode === "CACHED_TEXT" &&
+                    (a.modality === "image" || a.modality === "audio");
+                  if (isSensoryCached) {
+                    return {
+                      source_node_id: "__HISTORY__",
+                      kind: "cached_text" as const,
+                      asset_id: a.asset_id,
+                      filename: truncateShortFilename(a.filename),
+                      modality: a.modality
+                    };
+                  }
+                  const resolved = resolveAssetInputOrigin(
+                    a,
+                    currentRoundGenMap,
+                    envelope.round_index
+                  );
+                  return {
+                    source_node_id: resolved.source_node_id,
+                    kind:
+                      resolved.kind === "document_text"
+                        ? ("document_text" as const)
+                        : ("cached_text" as const),
+                    asset_id: a.asset_id,
+                    filename: truncateShortFilename(a.filename),
+                    modality: a.modality
+                  };
+                })
+            );
+            const l1Outputs = dedupeNodeOutputFacts([
+              {
+                producer_node_id: nodeId,
+                kind: "text",
+                ...(isHistoricalSensoryCache ? { cache_source: "historical_asset" as const } : {})
+              }
+            ]);
             sendEvent("node_start", {
               node_id: nodeId,
               role_id: node.role.role_id,
@@ -2100,7 +2358,8 @@ export async function executeDAGStream(
               model_id: node.selected_model.model_id,
               inference_target: node.selected_model.inference_target || "cloud",
               exec_mode: "cached",
-              claimed_assets_count: (node.claimed_assets || []).length
+              claimed_assets_count: (node.claimed_assets || []).length,
+              claimed_inputs: l1Inputs
             });
             sendEvent("node_complete", {
               node_id: nodeId,
@@ -2108,16 +2367,15 @@ export async function executeDAGStream(
               role_name: node.role.name_zh,
               role_name_en: node.role.name_en,
               model_id: node.selected_model.model_id,
+              model_name: node.selected_model.display_name,
+              exec_mode: "cached",
+              was_failover: (failedModelIdsByNode[nodeId]?.length ?? 0) > 0,
               node_index: idx,
               duration_ms: 0,
               cache_hit: true,
-              ...(node.claimed_assets?.some(
-                (asset) =>
-                  asset.bind_mode === "CACHED_TEXT" &&
-                  (asset.modality === "image" || asset.modality === "audio")
-              )
-                ? { cache_source: "historical_asset" }
-                : {}),
+              ...(isHistoricalSensoryCache ? { cache_source: "historical_asset" } : {}),
+              actual_inputs: l1Inputs,
+              actual_outputs: l1Outputs,
               cost: 0
             });
             nodeOutputs.set(nodeId, { text: cachedStr, node, model: node.selected_model });
@@ -2127,6 +2385,44 @@ export async function executeDAGStream(
           // Fast path B: Deterministic Evidence Reducer / Doc Reader node
           if (node.is_reducer) {
             markClaimedAssetsConsumed(node.claimed_assets);
+            const isReducerMerge = node.stage_group === "reducer_merge";
+            const currentRoundGenMap = new Map(
+              currentBundle.generated_media.map((gm) => [gm.asset_id, gm])
+            );
+            const reducerClaimedInputs = dedupeNodeInputFacts(
+              isReducerMerge
+                ? (node.depends_on || []).map((depId) => ({
+                    source_node_id: depId,
+                    kind: "upstream_text" as const
+                  }))
+                : (node.claimed_assets || [])
+                    .filter((a) => a.asset_id && a.asset_id !== "virtual-text-asset")
+                    .map((a) => {
+                      const resolved = resolveAssetInputOrigin(
+                        a,
+                        currentRoundGenMap,
+                        envelope.round_index
+                      );
+                      const rawTextLen = a.in_memory_text?.trim().length || 0;
+                      const cachedLen = (node.cached_output || "").trim().length;
+                      const coverage: NodeInputCoverage =
+                        rawTextLen > 0 && cachedLen > 0
+                          ? cachedLen < rawTextLen
+                            ? "partial"
+                            : "full"
+                          : cachedLen > 0
+                            ? "full"
+                            : "unknown";
+                      return {
+                        source_node_id: resolved.source_node_id,
+                        kind: "document_text" as const,
+                        asset_id: a.asset_id,
+                        filename: truncateShortFilename(a.filename),
+                        modality: a.modality,
+                        coverage
+                      };
+                    })
+            );
             sendEvent("node_start", {
               node_id: nodeId,
               role_id: node.role.role_id,
@@ -2137,10 +2433,12 @@ export async function executeDAGStream(
               model_id: node.selected_model.model_id,
               inference_target: "cloud",
               exec_mode: node.stage_group === "evidence_prep" ? "cached" : "reducer",
-              claimed_assets_count: (node.claimed_assets || []).length
+              claimed_assets_count: (node.claimed_assets || []).length,
+              claimed_inputs: reducerClaimedInputs
             });
             let reducedText = node.cached_output || "";
-            if (node.stage_group === "reducer_merge") {
+            const reducerActualInputs: NodeInputFact[] = [];
+            if (isReducerMerge) {
               const depIds = node.depends_on || [];
               const evidenceBlocks: string[] = [];
               let evIdx = 1;
@@ -2151,14 +2449,23 @@ export async function executeDAGStream(
                     `多源证据归约失败：必需前置节点 [${depId}] 缺失有效输出，已中止后续执行以防止缺漏输入交付。`
                   );
                 }
+                reducerActualInputs.push({
+                  source_node_id: depId,
+                  kind: "upstream_text"
+                });
                 const bound = depOut.node.claimed_assets?.[0];
+                const round = depOut.node.evidence_round
+                  ? " | 轮次: " + depOut.node.evidence_round
+                  : "";
                 const label = bound
-                  ? `[证据 #${evIdx} | 文件: ${bound.filename || bound.asset_id} | 模态: ${bound.modality} | 来源: ${bound.origin === "generated" ? "AI生成产物" : "用户上传"} (分支: ${bound.branch_id || "当前"})]`
+                  ? `[证据 #${evIdx} | 文件: ${bound.filename || bound.asset_id}${round} | 模态: ${bound.modality} | 来源: ${bound.origin === "generated" ? "AI生成产物" : "用户上传"} (分支: ${bound.branch_id || "当前"})]`
                   : `[证据 #${evIdx} | 来源节点: ${depOut.node.role.name_zh}]`;
                 evidenceBlocks.push(`${label}\n${depOut.text.trim()}`);
                 evIdx++;
               }
               reducedText = evidenceBlocks.join("\n\n");
+            } else {
+              reducerActualInputs.push(...reducerClaimedInputs);
             }
             sendEvent("node_complete", {
               node_id: nodeId,
@@ -2166,9 +2473,13 @@ export async function executeDAGStream(
               role_name: node.role.name_zh,
               role_name_en: node.role.name_en,
               model_id: node.selected_model.model_id,
+              model_name: node.selected_model.display_name,
+              exec_mode: isReducerMerge ? "reducer" : "doc_reader",
               node_index: idx,
               duration_ms: Date.now() - nodeStartTime,
               cache_hit: !!node.perceptual_cache_hit,
+              actual_inputs: dedupeNodeInputFacts(reducerActualInputs),
+              actual_outputs: dedupeNodeOutputFacts([{ producer_node_id: nodeId, kind: "text" }]),
               cost: 0
             });
             nodeOutputs.set(nodeId, { text: reducedText, node, model: node.selected_model });
@@ -2203,14 +2514,37 @@ export async function executeDAGStream(
             node.role.out_modalities?.some((m) => m === "image" || m === "audio") ||
             node.selected_model.out_modalities?.some((m) => m === "image" || m === "audio");
 
-          const docTextBlocks = nodeCtx.claimed_assets
+          const docAssetEntries = nodeCtx.claimed_assets
             .filter((a) => a.in_memory_text && a.in_memory_text.trim())
-            .map((a) => a.in_memory_text!.trim());
+            .map((a) => ({ asset: a, text: a.in_memory_text!.trim() }));
+          const docTextBlocks = docAssetEntries.map((d) => d.text);
 
+          const docSectionHeader = "【文档材料】\n";
           let attachedDocsSection =
             !isGenerativeMediaNode && docTextBlocks.length > 0
-              ? `【文档材料】\n${docTextBlocks.join("\n\n")}`
+              ? `${docSectionHeader}${docTextBlocks.join("\n\n")}`
               : "";
+
+          const docSpansInAttachedSection: Array<{
+            asset: AssetDescriptor;
+            start: number;
+            end: number;
+            preGuardCoverage: NodeInputCoverage;
+          }> = [];
+          if (attachedDocsSection) {
+            let cursor = docSectionHeader.length;
+            for (const entry of docAssetEntries) {
+              const start = cursor;
+              const end = start + entry.text.length;
+              docSpansInAttachedSection.push({
+                asset: entry.asset,
+                start,
+                end,
+                preGuardCoverage: "full"
+              });
+              cursor = end + 2; // "\n\n"
+            }
+          }
 
           // Sliding window token budget guard: cap attached docs to 50% of model context window
           if (attachedDocsSection && node.selected_model?.context_window) {
@@ -2219,6 +2553,15 @@ export async function executeDAGStream(
               attachedDocsSection =
                 attachedDocsSection.slice(0, maxDocChars) +
                 "\n\n[提示：附带文档材料过长，已根据模型上下文预算自动截断]";
+              for (let dIdx = docSpansInAttachedSection.length - 1; dIdx >= 0; dIdx--) {
+                const sp = docSpansInAttachedSection[dIdx];
+                if (sp.start >= maxDocChars) {
+                  docSpansInAttachedSection.splice(dIdx, 1);
+                } else if (sp.end > maxDocChars) {
+                  sp.end = maxDocChars;
+                  sp.preGuardCoverage = "partial";
+                }
+              }
             }
           }
 
@@ -2248,6 +2591,12 @@ export async function executeDAGStream(
             }
           }
 
+          let isSensoryMaskedHead = false;
+          let userPromptSpan: [number, number] | null = null;
+          let upstreamTextSpan: [number, number] | null = null;
+          let historyContextSpan: [number, number] | null = null;
+          let docsBaseOffsetInPrompt: number | null = null;
+
           if (nodeCtx.is_head_masked) {
             // Case A: Head Node (in_degree === 0 && out_degree > 0)
             const hasSensoryHead =
@@ -2257,6 +2606,7 @@ export async function executeDAGStream(
               node.role.in_modalities.includes("image") ||
               node.role.in_modalities.includes("audio");
             if (hasSensoryHead) {
+              isSensoryMaskedHead = true;
               // Strictly MASK user prompt for sensory perception head! Pure physical/perceptual feature extraction!
               const assetModality = nodeCtx.claimed_assets[0]?.modality || "image";
               systemPrompt =
@@ -2277,9 +2627,20 @@ export async function executeDAGStream(
                 `You are NanoMesh Worker Role: ${node.role.name_zh}.\n` +
                 `你当前处于多节点协作工作流的起始解析节点，请结合输入材料客观完成本岗位的前置提炼与结构化拆解，供下游节点继续加工。` +
                 (nodeCtx.compensation_prompt ? `\n${nodeCtx.compensation_prompt}` : "");
-              promptContent = attachedDocsSection
-                ? `${attachedDocsSection}\n\n【用户指令】\n${envelope.instruction_payload}`
-                : envelope.instruction_payload;
+              if (attachedDocsSection) {
+                const sep = "\n\n【用户指令】\n";
+                docsBaseOffsetInPrompt = 0;
+                const uStart = attachedDocsSection.length + sep.length;
+                promptContent = `${attachedDocsSection}${sep}${envelope.instruction_payload}`;
+                if (envelope.instruction_payload.trim()) {
+                  userPromptSpan = [uStart, uStart + envelope.instruction_payload.length];
+                }
+              } else {
+                promptContent = envelope.instruction_payload;
+                if (envelope.instruction_payload.trim()) {
+                  userPromptSpan = [0, envelope.instruction_payload.length];
+                }
+              }
               if (nodeCtx.custom_prompt) {
                 promptContent += `\n\n[User Custom Directive]:\n${nodeCtx.custom_prompt}`;
               }
@@ -2318,13 +2679,30 @@ export async function executeDAGStream(
             currentStepDirective =
               nodeTweak || `请作为【${node.role.name_zh}】，基于前置提炼素材执行当前任务。`;
 
-            promptContent = `【用户当轮最高优先级指令 (Highest Priority Command)】\n${allDirectives}\n\n【前置提炼素材】\n${upstreamSections}`;
+            const pfx = "【用户当轮最高优先级指令 (Highest Priority Command)】\n";
+            const mid = "\n\n【前置提炼素材】\n";
+            if (finalUserDirective.trim()) {
+              userPromptSpan = [pfx.length, pfx.length + finalUserDirective.length];
+            }
+            const upSecStart = pfx.length + allDirectives.length + mid.length;
+            if (nodeCtx.upstream_text) {
+              upstreamTextSpan = [upSecStart, upSecStart + nodeCtx.upstream_text.length];
+              if (attachedDocsSection) {
+                docsBaseOffsetInPrompt = upSecStart + nodeCtx.upstream_text.length + 2;
+              }
+            } else if (attachedDocsSection) {
+              docsBaseOffsetInPrompt = upSecStart;
+            }
+            promptContent = `${pfx}${allDirectives}${mid}${upstreamSections}`;
             if (
               isIncrementalRefinement &&
               refinementBackground &&
               !upstreamSections.includes(refinementBackground)
             ) {
-              promptContent += `\n\n【跨轮/跨分支历史背景补充】\n${refinementBackground}`;
+              const histPfx = "\n\n【跨轮/跨分支历史背景补充】\n";
+              const histStart = promptContent.length + histPfx.length;
+              promptContent += `${histPfx}${refinementBackground}`;
+              historyContextSpan = [histStart, histStart + refinementBackground.length];
             }
           } else {
             // Case C: Single-Node DAG (in_degree === 0 && out_degree === 0)
@@ -2351,9 +2729,21 @@ export async function executeDAGStream(
                   : "";
               const userDirectives = [refinementUserQuery, nodeTweak].filter(Boolean).join("\n");
 
+              const p1 = "【用户当轮最高优先级指令 (Highest Priority Command)】\n";
+              const p2 = "\n\n【前序产物基础素材 (待处理素材)】\n";
+              if (refinementUserQuery.trim()) {
+                userPromptSpan = [p1.length, p1.length + refinementUserQuery.length];
+              }
+              const histStart = p1.length + userDirectives.length + p2.length;
+              if (refinementBackground.trim()) {
+                historyContextSpan = [histStart, histStart + refinementBackground.length];
+              }
+              if (attachedDocsSection) {
+                docsBaseOffsetInPrompt = histStart + refinementBackground.length + 2;
+              }
               promptContent =
-                `【用户当轮最高优先级指令 (Highest Priority Command)】\n${userDirectives}\n\n` +
-                `【前序产物基础素材 (待处理素材)】\n${refinementBackground}` +
+                `${p1}${userDirectives}` +
+                `${p2}${refinementBackground}` +
                 (attachedDocsSection ? `\n\n${attachedDocsSection}` : "");
             } else {
               systemPrompt =
@@ -2370,14 +2760,64 @@ export async function executeDAGStream(
                 nodeCtx.output_style
               );
 
-              promptContent = attachedDocsSection
-                ? `${attachedDocsSection}\n\n【用户指令】\n${envelope.instruction_payload}`
-                : envelope.instruction_payload;
+              if (attachedDocsSection) {
+                const sep = "\n\n【用户指令】\n";
+                docsBaseOffsetInPrompt = 0;
+                const uStart = attachedDocsSection.length + sep.length;
+                promptContent = `${attachedDocsSection}${sep}${envelope.instruction_payload}`;
+                if (envelope.instruction_payload.trim()) {
+                  userPromptSpan = [uStart, uStart + envelope.instruction_payload.length];
+                }
+              } else {
+                promptContent = envelope.instruction_payload;
+                if (envelope.instruction_payload.trim()) {
+                  userPromptSpan = [0, envelope.instruction_payload.length];
+                }
+              }
               if (nodeCtx.custom_prompt) {
                 promptContent += `\n\n[User Custom Directive]:\n${nodeCtx.custom_prompt}`;
               }
             }
           }
+
+          const currentRoundGeneratedMap = new Map(
+            currentBundle.generated_media.map((gm) => [gm.asset_id, gm])
+          );
+          const upstreamTextSourceNodeIds: string[] = [];
+          if (nodeCtx.is_downstream && nodeCtx.upstream_text && nodeCtx.upstream_text.trim()) {
+            if (Array.isArray(node.depends_on) && node.depends_on.length > 0) {
+              upstreamTextSourceNodeIds.push(...node.depends_on);
+            } else if (parentNode) {
+              upstreamTextSourceNodeIds.push(parentNode.node_id || parentNode.role.role_id);
+            }
+          }
+
+          const claimedInputsList: NodeInputFact[] = [];
+          if (userPromptSpan) {
+            claimedInputsList.push({ source_node_id: "__ORIGIN__", kind: "user_prompt" });
+          }
+          for (const depId of upstreamTextSourceNodeIds) {
+            claimedInputsList.push({ source_node_id: depId, kind: "upstream_text" });
+          }
+          if (historyContextSpan) {
+            claimedInputsList.push({ source_node_id: "__HISTORY__", kind: "history_context" });
+          }
+          for (const claimedAsset of nodeCtx.claimed_assets) {
+            if (!claimedAsset.asset_id || claimedAsset.asset_id === "virtual-text-asset") continue;
+            const resolved = resolveAssetInputOrigin(
+              claimedAsset,
+              currentRoundGeneratedMap,
+              envelope.round_index
+            );
+            claimedInputsList.push({
+              source_node_id: resolved.source_node_id,
+              kind: resolved.kind,
+              asset_id: claimedAsset.asset_id,
+              filename: truncateShortFilename(claimedAsset.filename),
+              modality: claimedAsset.modality
+            });
+          }
+          const claimedInputs = dedupeNodeInputFacts(claimedInputsList);
 
           // Compute input digest including mounted asset provenance & inherited context slices
           const assetDigests = nodeCtx.claimed_assets
@@ -2439,7 +2879,8 @@ export async function executeDAGStream(
             inference_target: node.selected_model.inference_target || "cloud",
             exec_mode: isParallelMember ? "parallel" : "sequential",
             parallel_group: node.parallel_group,
-            claimed_assets_count: nodeCtx.claimed_assets.length
+            claimed_assets_count: nodeCtx.claimed_assets.length,
+            claimed_inputs: claimedInputs
           });
 
           async function persistAndEmitGeneratedImage(
@@ -2447,7 +2888,8 @@ export async function executeDAGStream(
             sourceLabel: string,
             usedPrompt: string,
             executingModel: ModelMetadata,
-            assertCandidateRunning: () => void
+            assertCandidateRunning: () => void,
+            onProducedMedia?: (artifact: MediaArtifact) => void
           ): Promise<string> {
             assertBatchRunning();
             const { mimeType, extension } = getSupportedImageFormat(imageBuffer);
@@ -2483,15 +2925,21 @@ export async function executeDAGStream(
             });
             assertCandidateRunning();
             assertBatchRunning();
+            const shortFilename =
+              truncateShortFilename(`${generatedAssetId}.${extension}`) ||
+              `${generatedAssetId}.${extension}`;
             const mediaArtifact: MediaArtifact = {
               asset_id: generatedAssetId,
               modality: "image",
               mime_type: mimeType,
               file_size: imageBuffer.byteLength,
               r2_key: newAssetKey,
-              source_digest: imgDigestHex
+              source_digest: imgDigestHex,
+              producer_node_id: nodeId,
+              filename: shortFilename
             };
             currentBundle.generated_media.push(mediaArtifact);
+            if (onProducedMedia) onProducedMedia(mediaArtifact);
 
             hasEmittedTokens = true;
             hasBillableWork = true;
@@ -2500,13 +2948,16 @@ export async function executeDAGStream(
               calculateExpectedNodeCost(executingModel)
             );
             sendEvent("asset_chunk", {
+              node_id: nodeId,
               role_id: node.role.role_id,
               role_name: node.role.name_zh,
               asset_id: generatedAssetId,
+              filename: shortFilename,
               modality: "image",
               mime_type: mimeType,
               file_size: imageBuffer.byteLength,
               r2_key: newAssetKey,
+              asset_status: "staging",
               preview_url: `/api/assets/${generatedAssetId}?key=${encodeURIComponent(newAssetKey)}`
             });
 
@@ -2525,14 +2976,36 @@ export async function executeDAGStream(
                 browserModel.context_window || 4096,
                 512
               );
-            const serializedClaimed = nodeCtx.claimed_assets.map((a) => ({
-              asset_id: a.asset_id,
-              modality: a.modality,
-              mime_type: a.mime_type,
-              file_size: a.file_size,
-              r2_key: a.r2_key,
-              source_digest: a.source_digest
-            }));
+            const serializedClaimed = nodeCtx.claimed_assets.map((a) => {
+              const resolved = resolveAssetInputOrigin(
+                a,
+                currentRoundGeneratedMap,
+                envelope.round_index
+              );
+              return {
+                asset_id: a.asset_id,
+                modality: a.modality,
+                mime_type: a.mime_type,
+                file_size: a.file_size,
+                r2_key: a.r2_key,
+                source_digest: a.source_digest,
+                ...(a.filename ? { filename: truncateShortFilename(a.filename) } : {}),
+                ...(a.origin ? { origin: a.origin } : {}),
+                source_node_id: resolved.source_node_id,
+                input_kind: resolved.kind
+              };
+            });
+
+            const dispatchedBrowserMeta: DispatchedBrowserHandshakeMeta = {
+              node_id: nodeId,
+              step_index: idx,
+              model_id: browserModel.model_id,
+              model_name: browserModel.display_name,
+              was_failover:
+                isFailoverDispatch ||
+                browserModel.model_id !== node.selected_model.model_id ||
+                (failedModelIdsByNode[nodeId]?.length ?? 0) > 0
+            };
 
             const handoverSeconds = browserModel.model_id === "browser-janus-pro-1b" ? 900 : 300;
             if (leaseLost) throw new Error("会话执行占用已失效");
@@ -2541,7 +3014,11 @@ export async function executeDAGStream(
               let continuationToken: string | undefined = undefined;
               let handshakeId: string | undefined = undefined;
               if (remainingStandbyCount > 0) {
-                const creds = await issueHandoverCredentials(idx + 1, handoverSeconds);
+                const creds = await issueHandoverCredentials(
+                  idx + 1,
+                  handoverSeconds,
+                  dispatchedBrowserMeta
+                );
                 handshakeId = creds.handshakeId;
                 continuationToken = creds.continuationToken;
               } else if (
@@ -2571,12 +3048,13 @@ export async function executeDAGStream(
                 user_prompt: guardedBrowserPrompt,
                 raw_upstream_output: nodeCtx.upstream_text,
                 is_tail_node: true,
-                ...(isFailoverDispatch ? { was_failover: true } : {}),
+                ...(dispatchedBrowserMeta.was_failover ? { was_failover: true } : {}),
                 run_id: options.runId,
                 client_commit_token: clientCommitToken,
                 handshake_id: handshakeId,
                 continuation_token: continuationToken,
-                claimed_assets: serializedClaimed
+                claimed_assets: serializedClaimed,
+                claimed_inputs: claimedInputs
               });
               return { handedOver: false };
             }
@@ -2584,7 +3062,8 @@ export async function executeDAGStream(
             await settlePhaseCreditsBeforeHandover(idx);
             const { handshakeId, continuationToken } = await issueHandoverCredentials(
               idx + 1,
-              handoverSeconds
+              handoverSeconds,
+              dispatchedBrowserMeta
             );
             sendEvent("dag_handover", {
               handshake_id: handshakeId,
@@ -2605,10 +3084,11 @@ export async function executeDAGStream(
               user_prompt: guardedBrowserPrompt,
               raw_upstream_output: nodeCtx.upstream_text,
               is_tail_node: false,
-              ...(isFailoverDispatch ? { was_failover: true } : {}),
+              ...(dispatchedBrowserMeta.was_failover ? { was_failover: true } : {}),
               run_id: options.runId,
               expires_in: handoverSeconds,
-              claimed_assets: serializedClaimed
+              claimed_assets: serializedClaimed,
+              claimed_inputs: claimedInputs
             });
             return { handedOver: true };
           }
@@ -2722,9 +3202,21 @@ export async function executeDAGStream(
               role_name: node.role.name_zh,
               role_name_en: node.role.name_en,
               model_id: node.selected_model.model_id,
+              model_name: node.selected_model.display_name,
+              exec_mode: "cached",
+              was_failover: (failedModelIdsByNode[nodeId]?.length ?? 0) > 0,
               node_index: idx,
               duration_ms: Date.now() - nodeStartTime,
               cache_hit: true,
+              cache_source: "deterministic_cache",
+              actual_inputs: [],
+              actual_outputs: dedupeNodeOutputFacts([
+                {
+                  producer_node_id: nodeId,
+                  kind: "text",
+                  cache_source: "deterministic_cache"
+                }
+              ]),
               cost: 0
             });
           } else {
@@ -2733,11 +3225,14 @@ export async function executeDAGStream(
             let imageBytes: Uint8Array | null = null;
             const imageAssets = nodeCtx.claimed_assets.filter((a) => a.modality === "image");
             const imageAsset = imageAssets[0];
+            const loadedImageAssets: AssetDescriptor[] = [];
             const extraImageRaws: Array<{ bytes: Uint8Array; mimeType: string }> = [];
             let nodeHeldMediaBytes = 0;
             let totalImageBytes = 0;
             let isExecutionSuccess = false;
             let didStreamChunks = false;
+            let winningActualInputs: NodeInputFact[] = [];
+            let winningActualOutputs: NodeOutputFact[] = [];
 
             try {
               for (let imgIdx = 0; imgIdx < imageAssets.length; imgIdx++) {
@@ -2748,6 +3243,7 @@ export async function executeDAGStream(
                   15 * 1024 * 1024
                 );
                 if (fetchedImg) {
+                  loadedImageAssets.push(curImgAsset);
                   totalImageBytes += fetchedImg.bytes.byteLength;
                   nodeHeldMediaBytes += fetchedImg.reservedBytes;
                   if (!imageBytes) {
@@ -3087,6 +3583,189 @@ export async function executeDAGStream(
                   const builtMessages = buildDownstreamMessages(downstreamParts, currentCandidate);
                   assertBatchRunning();
 
+                  const attemptGeneratedMedia: MediaArtifact[] = [];
+                  const buildAttemptActualInputs = (
+                    branch:
+                      | "http_chat"
+                      | "http_google_ai"
+                      | "http_openai_image"
+                      | "workers_ai_image_gen"
+                      | "workers_ai_vision"
+                      | "workers_ai_whisper"
+                      | "workers_ai_text"
+                  ): NodeInputFact[] => {
+                    const facts: NodeInputFact[] = [];
+                    const pushMediaAsset = (asset?: AssetDescriptor) => {
+                      if (!asset || !asset.asset_id || asset.asset_id === "virtual-text-asset") {
+                        return;
+                      }
+                      const resolved = resolveAssetInputOrigin(
+                        asset,
+                        currentRoundGeneratedMap,
+                        envelope.round_index
+                      );
+                      facts.push({
+                        source_node_id: resolved.source_node_id,
+                        kind: resolved.kind,
+                        asset_id: asset.asset_id,
+                        filename: truncateShortFilename(asset.filename),
+                        modality: asset.modality
+                      });
+                    };
+
+                    if (branch === "workers_ai_whisper") {
+                      if (audioBytes && audioAsset) pushMediaAsset(audioAsset);
+                      return dedupeNodeInputFacts(facts);
+                    }
+
+                    const usesHeavyStructured =
+                      (branch === "http_chat" ||
+                        branch === "http_google_ai" ||
+                        branch === "workers_ai_text") &&
+                      currentCandidate.inference_target === "heavy" &&
+                      compactedUpstream.trim().length > 0;
+
+                    if (usesHeavyStructured) {
+                      if (!isSensoryMaskedHead && initialUserDirective.trim()) {
+                        facts.push({ source_node_id: "__ORIGIN__", kind: "user_prompt" });
+                      }
+                      for (const depId of upstreamTextSourceNodeIds) {
+                        facts.push({ source_node_id: depId, kind: "upstream_text" });
+                      }
+                      if (
+                        budgetedRefinementBg.trim() &&
+                        !compactedUpstream.includes(budgetedRefinementBg)
+                      ) {
+                        facts.push({ source_node_id: "__HISTORY__", kind: "history_context" });
+                      }
+                      if (attachedDocsSection && docSpansInAttachedSection.length > 0) {
+                        const docRanges =
+                          totalVariableChars > variableBudgetChars && rawDocsLen > 0
+                            ? computeAttentionSinkRanges(
+                                attachedDocsSection,
+                                Math.max(
+                                  400,
+                                  Math.floor(
+                                    (variableBudgetChars * rawDocsLen) / totalVariableChars
+                                  )
+                                )
+                              )
+                            : ([[0, attachedDocsSection.length]] as Array<[number, number]>);
+                        for (const sp of docSpansInAttachedSection) {
+                          const cov = evaluateSpanCoverage([sp.start, sp.end], docRanges);
+                          if (!cov) continue;
+                          const resolved = resolveAssetInputOrigin(
+                            sp.asset,
+                            currentRoundGeneratedMap,
+                            envelope.round_index
+                          );
+                          facts.push({
+                            source_node_id: resolved.source_node_id,
+                            kind: "document_text",
+                            asset_id: sp.asset.asset_id,
+                            filename: truncateShortFilename(sp.asset.filename),
+                            modality: sp.asset.modality,
+                            coverage: mergeCoverage(sp.preGuardCoverage, cov) || cov
+                          });
+                        }
+                      }
+                    } else {
+                      const keptPromptRanges: Array<[number, number]> = [
+                        computeContextWindowKeptRange(
+                          systemPrompt,
+                          promptContent,
+                          candidateContextWindow,
+                          1024
+                        )
+                      ];
+                      if (
+                        userPromptSpan &&
+                        evaluateSpanCoverage(userPromptSpan, keptPromptRanges)
+                      ) {
+                        facts.push({ source_node_id: "__ORIGIN__", kind: "user_prompt" });
+                      }
+                      if (
+                        upstreamTextSpan &&
+                        evaluateSpanCoverage(upstreamTextSpan, keptPromptRanges)
+                      ) {
+                        for (const depId of upstreamTextSourceNodeIds) {
+                          facts.push({ source_node_id: depId, kind: "upstream_text" });
+                        }
+                      }
+                      if (
+                        historyContextSpan &&
+                        evaluateSpanCoverage(historyContextSpan, keptPromptRanges)
+                      ) {
+                        facts.push({ source_node_id: "__HISTORY__", kind: "history_context" });
+                      }
+                      if (docsBaseOffsetInPrompt !== null && docSpansInAttachedSection.length > 0) {
+                        for (const sp of docSpansInAttachedSection) {
+                          const cov = evaluateSpanCoverage(
+                            [docsBaseOffsetInPrompt + sp.start, docsBaseOffsetInPrompt + sp.end],
+                            keptPromptRanges
+                          );
+                          if (!cov) continue;
+                          const resolved = resolveAssetInputOrigin(
+                            sp.asset,
+                            currentRoundGeneratedMap,
+                            envelope.round_index
+                          );
+                          facts.push({
+                            source_node_id: resolved.source_node_id,
+                            kind: "document_text",
+                            asset_id: sp.asset.asset_id,
+                            filename: truncateShortFilename(sp.asset.filename),
+                            modality: sp.asset.modality,
+                            coverage: mergeCoverage(sp.preGuardCoverage, cov) || cov
+                          });
+                        }
+                      }
+                    }
+
+                    if (branch === "http_chat" || branch === "http_google_ai") {
+                      if (lazyImgB64 && loadedImageAssets[0]) {
+                        pushMediaAsset(loadedImageAssets[0]);
+                      }
+                      for (let extraIdx = 0; extraIdx < lazyExtraB64.length; extraIdx++) {
+                        if (loadedImageAssets[extraIdx + 1]) {
+                          pushMediaAsset(loadedImageAssets[extraIdx + 1]);
+                        }
+                      }
+                      if (lazyAudB64 && audioAsset) {
+                        pushMediaAsset(audioAsset);
+                      }
+                    } else if (branch === "workers_ai_vision") {
+                      if (loadedImageAssets[0]) pushMediaAsset(loadedImageAssets[0]);
+                    }
+                    return dedupeNodeInputFacts(facts);
+                  };
+
+                  const recordCandidateSuccess = (
+                    branch:
+                      | "http_chat"
+                      | "http_google_ai"
+                      | "http_openai_image"
+                      | "workers_ai_image_gen"
+                      | "workers_ai_vision"
+                      | "workers_ai_whisper"
+                      | "workers_ai_text"
+                  ) => {
+                    winningActualInputs = buildAttemptActualInputs(branch);
+                    winningActualOutputs =
+                      attemptGeneratedMedia.length > 0
+                        ? dedupeNodeOutputFacts(
+                            attemptGeneratedMedia.map((gm) => ({
+                              producer_node_id: nodeId,
+                              kind: gm.modality,
+                              asset_id: gm.asset_id,
+                              filename: gm.filename,
+                              modality: gm.modality,
+                              status: "staging" as const
+                            }))
+                          )
+                        : dedupeNodeOutputFacts([{ producer_node_id: nodeId, kind: "text" }]);
+                  };
+
                   if (roleRequiresImage && !candidateProducesImage) {
                     throw new Error("该模型未声明图像输出，无法完成生图岗位");
                   }
@@ -3172,7 +3851,8 @@ export async function executeDAGStream(
                             "外部商业生图模型已存入账本",
                             guardedPromptContent,
                             currentCandidate,
-                            assertCandidateRunning
+                            assertCandidateRunning,
+                            (artifact) => attemptGeneratedMedia.push(artifact)
                           )
                       );
                       if (abortController.signal.aborted) {
@@ -3180,6 +3860,9 @@ export async function executeDAGStream(
                         abortErr.name = "AbortError";
                         throw abortErr;
                       }
+                      recordCandidateSuccess(
+                        apiFormat === "google_ai" ? "http_google_ai" : "http_openai_image"
+                      );
                       actualExecutingModel = currentCandidate;
                       isExecutionSuccess = true;
                       break;
@@ -3288,6 +3971,9 @@ export async function executeDAGStream(
                         (candidateDidStreamChunks && parsed.trim().length > 0))
                     ) {
                       nodeOutput = parsed;
+                      recordCandidateSuccess(
+                        apiFormat === "google_ai" ? "http_google_ai" : "http_chat"
+                      );
                       actualExecutingModel = currentCandidate;
                       isExecutionSuccess = true;
                       break;
@@ -3315,7 +4001,8 @@ export async function executeDAGStream(
                           "系统生成图像资产已存入会话账本",
                           guardedPromptContent,
                           currentCandidate,
-                          assertCandidateRunning
+                          assertCandidateRunning,
+                          (artifact) => attemptGeneratedMedia.push(artifact)
                         )
                     );
                     if (abortController.signal.aborted) {
@@ -3323,6 +4010,7 @@ export async function executeDAGStream(
                       abortErr.name = "AbortError";
                       throw abortErr;
                     }
+                    recordCandidateSuccess("workers_ai_image_gen");
                     actualExecutingModel = currentCandidate;
                     isExecutionSuccess = true;
                     break;
@@ -3357,6 +4045,7 @@ export async function executeDAGStream(
                     }
                     if (parsed && parsed.length > 5) {
                       nodeOutput = parsed;
+                      recordCandidateSuccess("workers_ai_vision");
                       actualExecutingModel = currentCandidate;
                       isExecutionSuccess = true;
                       break;
@@ -3401,6 +4090,7 @@ export async function executeDAGStream(
                     const parsed = await parseAIResponse(aiRes);
                     if (parsed && parsed.length > 5) {
                       nodeOutput = parsed;
+                      recordCandidateSuccess("workers_ai_vision");
                       actualExecutingModel = currentCandidate;
                       isExecutionSuccess = true;
                       break;
@@ -3445,6 +4135,7 @@ export async function executeDAGStream(
                     const parsed = await parseAIResponse(aiRes);
                     if (parsed && parsed.length > 5) {
                       nodeOutput = parsed;
+                      recordCandidateSuccess("workers_ai_vision");
                       actualExecutingModel = currentCandidate;
                       isExecutionSuccess = true;
                       break;
@@ -3487,6 +4178,7 @@ export async function executeDAGStream(
                         : await parseAIResponse(aiRes);
                     if (parsed && parsed.length > 2) {
                       nodeOutput = parsed;
+                      recordCandidateSuccess("workers_ai_whisper");
                       actualExecutingModel = currentCandidate;
                       isExecutionSuccess = true;
                       break;
@@ -3573,6 +4265,7 @@ export async function executeDAGStream(
                         (candidateDidStreamChunks && parsed.trim().length > 0))
                     ) {
                       nodeOutput = parsed;
+                      recordCandidateSuccess("workers_ai_text");
                       actualExecutingModel = currentCandidate;
                       isExecutionSuccess = true;
                       break;
@@ -3720,13 +4413,18 @@ export async function executeDAGStream(
               role_name_en: node.role.name_en,
               model_id: actualExecutingModel.model_id,
               model_name: actualExecutingModel.display_name,
+              exec_mode: isParallelMember ? "parallel" : "sequential",
               execution_backend: actualExecutingModel.endpoint.startsWith("@cf/")
                 ? "workers_ai"
                 : "external",
-              was_failover: actualExecutingModel.model_id !== node.selected_model.model_id,
+              was_failover:
+                actualExecutingModel.model_id !== node.selected_model.model_id ||
+                (failedModelIdsByNode[nodeId]?.length ?? 0) > 0,
               node_index: idx,
               duration_ms: Date.now() - nodeStartTime,
               cache_hit: false,
+              actual_inputs: winningActualInputs,
+              actual_outputs: winningActualOutputs,
               cost: nodeCost
             });
           }
@@ -4051,6 +4749,17 @@ export async function executeDAGStream(
           state_committed: stateCommitted,
           can_retry_commit: canRetryCommit,
           awaiting_commit: awaitingCommit,
+          ...(stateCommitted
+            ? {
+                committed_generated_asset_ids: Array.from(
+                  new Set(
+                    currentBundle.generated_media
+                      .map((m) => m.asset_id)
+                      .filter((id): id is string => typeof id === "string" && id.length > 0)
+                  )
+                )
+              }
+            : {}),
           ...(commitErrorCode ? { commit_error_code: commitErrorCode } : {}),
           ...(commitErrorMessage ? { commit_error: commitErrorMessage } : {}),
           ...(authoritativeGitState ? { authoritative_git_state: authoritativeGitState } : {})

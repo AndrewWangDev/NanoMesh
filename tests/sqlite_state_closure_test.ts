@@ -2514,6 +2514,8 @@ async function runRealSqliteClosureSuite() {
           return {
             response: JSON.stringify({
               intent_op: "DETACH_RESET",
+              summary_branch_ids: [],
+              needs_wider_recall: false,
               target_branch_id: "main",
               source_branch_ids: [],
               asset_bindings: [],
@@ -2910,6 +2912,8 @@ async function runRealSqliteClosureSuite() {
               return {
                 response: JSON.stringify({
                   intent_op: "REBIND_ROOT",
+                  summary_branch_ids: [],
+                  needs_wider_recall: false,
                   target_branch_id: "main",
                   source_branch_ids: ["main"],
                   asset_bindings: [{ asset_id: recalledImgId, bind_mode: "RAW_MEDIA" }],
@@ -2920,6 +2924,8 @@ async function runRealSqliteClosureSuite() {
             return {
               response: JSON.stringify({
                 intent_op: "ANCHOR_TAIL",
+                summary_branch_ids: ["main"],
+                needs_wider_recall: false,
                 target_branch_id: "main",
                 source_branch_ids: ["main"],
                 asset_bindings: [],
@@ -5156,6 +5162,7 @@ async function runRealSqliteClosureSuite() {
   await verifyWave2SecurityAndCronRegressions(db, env, r2);
   await verifyWave3RuntimeAndFailoverRegressions(db, env, r2);
   await verifyFinalTargetedClosureRegressions(db, env, r2);
+  await verifyBatch3RuntimeClosureRegressions(db, env, r2);
   console.log("\n==================================================");
   console.log("   🎉 REAL SQLITE STATE CLOSURE SUITE PASSED!     ");
   console.log("==================================================");
@@ -7557,6 +7564,770 @@ async function verifyFinalTargetedClosureRegressions(
 
   console.log(
     "  ✓ Final Targeted Closure SQLite Regressions (32-doc CAS <=24 binds, Missing-Origin CSRF, Closed No-RID Continue & Pre-Claim Rate Limit, AWAITING_COMMIT Late-Commit Invariants, Browser Tail Cancel Lock Release): PASSED"
+  );
+}
+
+async function verifyBatch3RuntimeClosureRegressions(
+  db: DatabaseSync,
+  env: Env,
+  r2: { objects: Map<string, any> }
+) {
+  const b3User = "user_b3_closure";
+  db.prepare(
+    "INSERT OR IGNORE INTO users (user_id, email, username, credits, token_version) VALUES (?, ?, ?, 500, 1)"
+  ).run(b3User, "b3_closure@example.com", "B3ClosureUser");
+  const b3Token = await signJWT({ userId: b3User, tokenVersion: 1 }, env.JWT_SECRET!, 3600);
+
+  const parseSseEvents = (raw: string): Array<{ event: string; data: any }> => {
+    const out: Array<{ event: string; data: any }> = [];
+    for (const block of raw.split("\n\n")) {
+      const evMatch = block.match(/^event: (.+)$/m);
+      const dataMatch = block.match(/^data: (.+)$/m);
+      if (evMatch && dataMatch) {
+        try {
+          out.push({ event: evMatch[1].trim(), data: JSON.parse(dataMatch[1]) });
+        } catch {
+          out.push({ event: evMatch[1].trim(), data: dataMatch[1] });
+        }
+      }
+    }
+    return out;
+  };
+
+  const makeModel = (
+    modelId: string,
+    target: "edge" | "browser" | "heavy",
+    endpoint: string,
+    outModalities: string[] = ["text"]
+  ) => ({
+    model_id: modelId,
+    display_name: modelId,
+    provider: "test",
+    endpoint,
+    modalities: ["text"],
+    in_modalities: ["text"],
+    out_modalities: outModalities,
+    tags: ["#general"],
+    context_window: 8192,
+    max_concurrency: 10,
+    active_connections: 0,
+    precision: 0.9,
+    user_rating: 4.8,
+    usage_count: 1,
+    cost_per_1k_tokens: target === "browser" ? 0 : 1,
+    status: "active",
+    is_generalist: 1,
+    prior_score: 0.25,
+    scenario_anchors: [],
+    inference_target: target,
+    auth_mode: "none" as const,
+    api_format: "workers_ai" as const
+  });
+
+  const makeSimpleDag = (modelId = "m_b3_edge"): InstantiatedDAG =>
+    buildSampleDag({
+      nodes: [
+        {
+          node_id: "node_tail",
+          stage_group: "synthesis_output",
+          depends_on: ["__ORIGIN__"],
+          role: {
+            role_id: "role_tail",
+            name_zh: "终稿",
+            name_en: "Tail",
+            in_modalities: ["text"],
+            out_modalities: ["text", "image"],
+            in_degree: 0,
+            out_degree: 0,
+            requisition_tags: ["#general"]
+          },
+          selected_model: makeModel(modelId, "edge", `@cf/test/${modelId}`, ["text", "image"]),
+          standby_models: [],
+          score_details: {
+            model: makeModel(modelId, "edge", `@cf/test/${modelId}`, ["text", "image"]),
+            score: 1,
+            sim: 1,
+            concurrency_penalty: 0,
+            specialist_score: 0
+          },
+          downgraded: false,
+          claimed_assets: []
+        }
+      ]
+    });
+
+  const buildB3Env = (sessionId: string, prompt: string): UnifiedProtocolEnvelope => ({
+    envelope_id: `env_${sessionId}_${Math.random().toString(36).slice(2, 8)}`,
+    session_id: sessionId,
+    user_id: b3User,
+    round_index: 1,
+    instruction_payload: prompt,
+    assets_manifest: [],
+    constraint_context: { target_language: "zh", output_style: "concise" },
+    metadata: {
+      client_timestamp: Date.now(),
+      char_count_total: prompt.length,
+      estimated_input_tokens: 10
+    }
+  });
+
+  const makeMedia = (assetId: string): MediaArtifact => {
+    const key = `tmp/${b3User}/${assetId}.png`;
+    const pngBytes = Uint8Array.from(
+      Buffer.from(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+        "base64"
+      )
+    );
+    r2.objects.set(key, {
+      body: pngBytes,
+      httpMetadata: { contentType: "image/png" }
+    });
+    return {
+      asset_id: assetId,
+      modality: "image",
+      r2_key: key,
+      mime_type: "image/png",
+      file_size: pngBytes.length,
+      source_digest: `sha256_${assetId}`,
+      filename: `${assetId}.png`,
+      producer_node_id: "node_tail"
+    };
+  };
+
+  const commitRun = async (opts: {
+    sessionId: string;
+    runId: string;
+    isReRun: boolean;
+    baseCommitId?: string;
+    expectedBaseRevision?: number | null;
+    media: MediaArtifact[];
+    output: string;
+  }) => {
+    const dag = makeSimpleDag();
+    const sEnv = buildB3Env(opts.sessionId, "Generate or revise output");
+    const acq = await acquireSessionExecutionLock(env, {
+      userId: b3User,
+      sessionId: opts.sessionId,
+      runId: opts.runId,
+      clientOpId: `op_${opts.runId}`
+    });
+    assert.equal(acq.ok, true);
+    await registerAndFreezeDagRunPlan(env, {
+      runId: opts.runId,
+      userId: b3User,
+      sessionId: opts.sessionId,
+      clientOpId: `op_${opts.runId}`,
+      requestDigest: `dig_${opts.runId}`,
+      planHash: await computePlanHash(dag, sEnv),
+      dag,
+      originalEnvelope: sEnv,
+      resolvedEnvelope: sEnv,
+      isReRun: opts.isReRun,
+      baseCommitId: opts.baseCommitId,
+      expectedParentCommitId: null,
+      expectedBaseRevision: opts.expectedBaseRevision ?? null
+    });
+    const res = await commitAuthoritativeSessionTurn(env, {
+      userId: b3User,
+      sessionId: opts.sessionId,
+      runId: opts.runId,
+      envelope: sEnv,
+      dag,
+      finalOutput: opts.output,
+      generatedMedia: opts.media,
+      perceptualCacheUpdates: [],
+      authMode: "cloud",
+      isReRun: opts.isReRun,
+      baseCommitId: opts.baseCommitId,
+      expectedParentCommitId: null,
+      expectedBaseRevision: opts.expectedBaseRevision ?? null
+    });
+    assert.equal(res.ok, true, `Commit failed for ${opts.runId}: ${res.ok ? "" : res.code}`);
+  };
+
+  // -------------------------------------------------------------------------
+  // 1. Per-run revision generated media isolation across all 5 cases
+  // -------------------------------------------------------------------------
+  // 1a. Rev-1 [] vs Rev-2 [B]
+  const sessEmptyToImg = "sess_b3_rev_empty_to_img";
+  await commitRun({
+    sessionId: sessEmptyToImg,
+    runId: "run_b3_e2i_v1",
+    isReRun: false,
+    media: [],
+    output: "Rev 1 text only"
+  });
+  await commitRun({
+    sessionId: sessEmptyToImg,
+    runId: "run_b3_e2i_v2",
+    isReRun: true,
+    baseCommitId: "run_b3_e2i_v1",
+    expectedBaseRevision: 1,
+    media: [makeMedia("img_b3_b")],
+    output: "Rev 2 with image B"
+  });
+  const stateE2I = (await (
+    await handleGetSessionState(
+      new Request(`https://nanomesh.local/api/session/${sessEmptyToImg}/state?history_media=1`, {
+        headers: { Cookie: `session=${b3Token}` }
+      }),
+      env,
+      sessEmptyToImg
+    )
+  ).json()) as any;
+  assert.deepEqual(
+    stateE2I.history_generated_asset_ids_by_run["run_b3_e2i_v1"],
+    [],
+    "Rev-1 explicit empty generatedAssetIds must stay [] even after Rev-2 adds image B"
+  );
+  assert.deepEqual(stateE2I.history_generated_asset_ids_by_run["run_b3_e2i_v2"], ["img_b3_b"]);
+  const rrE2I1 = (await (
+    await handleGetSessionRunResult(
+      new Request(
+        `https://nanomesh.local/api/session/${sessEmptyToImg}/run-result?runId=run_b3_e2i_v1`,
+        { headers: { Cookie: `session=${b3Token}` } }
+      ),
+      env,
+      sessEmptyToImg
+    )
+  ).json()) as any;
+  assert.deepEqual(rrE2I1.generated_media, [], "/run-result for Rev-1 must remain empty");
+
+  // 1b. Rev-1 [A] vs Rev-2 []
+  const sessImgToEmpty = "sess_b3_rev_img_to_empty";
+  await commitRun({
+    sessionId: sessImgToEmpty,
+    runId: "run_b3_i2e_v1",
+    isReRun: false,
+    media: [makeMedia("img_b3_a")],
+    output: "Rev 1 with image A"
+  });
+  await commitRun({
+    sessionId: sessImgToEmpty,
+    runId: "run_b3_i2e_v2",
+    isReRun: true,
+    baseCommitId: "run_b3_i2e_v1",
+    expectedBaseRevision: 1,
+    media: [],
+    output: "Rev 2 text only"
+  });
+  const stateI2E = (await (
+    await handleGetSessionState(
+      new Request(`https://nanomesh.local/api/session/${sessImgToEmpty}/state?history_media=1`, {
+        headers: { Cookie: `session=${b3Token}` }
+      }),
+      env,
+      sessImgToEmpty
+    )
+  ).json()) as any;
+  assert.deepEqual(stateI2E.history_generated_asset_ids_by_run["run_b3_i2e_v1"], ["img_b3_a"]);
+  assert.deepEqual(stateI2E.history_generated_asset_ids_by_run["run_b3_i2e_v2"], []);
+
+  // 1c. Legacy run missing generatedAssetIds after Rev-2 [B] + filtered-to-empty [] preservation
+  const sessLegacy = "sess_b3_rev_legacy_missing";
+  await commitRun({
+    sessionId: sessLegacy,
+    runId: "run_b3_leg_v1",
+    isReRun: false,
+    media: [],
+    output: "Legacy rev 1"
+  });
+  // Simulate legacy plan row whose step_outputs_json has no __nm_tail_result.generatedAssetIds
+  db.prepare("UPDATE dag_run_plans SET step_outputs_json = ? WHERE run_id = ? AND user_id = ?").run(
+    JSON.stringify({ node_tail: "Legacy rev 1" }),
+    "run_b3_leg_v1",
+    b3User
+  );
+  await commitRun({
+    sessionId: sessLegacy,
+    runId: "run_b3_leg_v2",
+    isReRun: true,
+    baseCommitId: "run_b3_leg_v1",
+    expectedBaseRevision: 1,
+    media: [makeMedia("img_b3_leg_b")],
+    output: "Rev 2 with image B"
+  });
+  const stateLeg = (await (
+    await handleGetSessionState(
+      new Request(`https://nanomesh.local/api/session/${sessLegacy}/state?history_media=1`, {
+        headers: { Cookie: `session=${b3Token}` }
+      }),
+      env,
+      sessLegacy
+    )
+  ).json()) as any;
+  assert.deepEqual(
+    stateLeg.history_generated_asset_ids_by_run["run_b3_leg_v1"] ?? [],
+    [],
+    "Legacy run missing generatedAssetIds must NOT inherit Rev-2 commit's image B"
+  );
+  assert.deepEqual(stateLeg.history_generated_asset_ids_by_run["run_b3_leg_v2"], ["img_b3_leg_b"]);
+
+  // Filtered-to-empty preservation (e.g., foreign/non-committed ID filtered out -> still [])
+  db.prepare("UPDATE dag_run_plans SET step_outputs_json = ? WHERE run_id = ? AND user_id = ?").run(
+    JSON.stringify({
+      __nm_tail_result: {
+        finalOutput: "Legacy rev 1",
+        generatedAssetIds: ["foreign_uncommitted_img"],
+        savedAt: new Date().toISOString()
+      }
+    }),
+    "run_b3_leg_v1",
+    b3User
+  );
+  const stateFiltered = (await (
+    await handleGetSessionState(
+      new Request(`https://nanomesh.local/api/session/${sessLegacy}/state?history_media=1`, {
+        headers: { Cookie: `session=${b3Token}` }
+      }),
+      env,
+      sessLegacy
+    )
+  ).json()) as any;
+  assert.deepEqual(
+    stateFiltered.history_generated_asset_ids_by_run["run_b3_leg_v1"],
+    [],
+    "Explicit generatedAssetIds that filter down to empty must still be preserved as []"
+  );
+
+  // 1d. /commit and /commit-retry return exact committed_run_id & committed_generated_asset_ids
+  const sessTailCommit = "sess_b3_tail_commit_ids";
+  const runTailCommit = "run_b3_tail_commit_ids";
+  const tailDag = makeSimpleDag("m_b3_browser_tail");
+  tailDag.nodes[0].selected_model = makeModel("m_b3_browser_tail", "browser", "onnx/b3_tail", [
+    "text",
+    "image"
+  ]);
+  const tailEnv = buildB3Env(sessTailCommit, "Browser tail media commit");
+  await acquireSessionExecutionLock(env, {
+    userId: b3User,
+    sessionId: sessTailCommit,
+    runId: runTailCommit,
+    clientOpId: "op_b3_tail_commit"
+  });
+  await registerAndFreezeDagRunPlan(env, {
+    runId: runTailCommit,
+    userId: b3User,
+    sessionId: sessTailCommit,
+    clientOpId: "op_b3_tail_commit",
+    requestDigest: "dig_b3_tail_commit",
+    planHash: await computePlanHash(tailDag, tailEnv),
+    dag: tailDag,
+    originalEnvelope: tailEnv,
+    resolvedEnvelope: tailEnv,
+    isReRun: false,
+    expectedParentCommitId: null,
+    expectedBaseRevision: null
+  });
+  const tailCred = await acquireBrowserTailCredential(env, b3User, sessTailCommit, runTailCommit);
+  assert.ok(tailCred);
+  const tailImg = makeMedia("img_b3_tail_only");
+  await registerPresignedAssetTicket(env, {
+    userId: b3User,
+    assetId: tailImg.asset_id,
+    modality: "image",
+    mimeType: "image/png",
+    r2Key: tailImg.r2_key,
+    fileSize: tailImg.file_size,
+    filename: tailImg.filename || "img_b3_tail_only.png",
+    origin: "generated"
+  });
+  const commitApiRes = await handleCommitSessionTurn(
+    new Request(`https://nanomesh.local/api/session/${sessTailCommit}/commit`, {
+      method: "POST",
+      headers: {
+        Cookie: `session=${b3Token}`,
+        Origin: "https://nanomesh.local",
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({
+        run_id: runTailCommit,
+        client_commit_token: tailCred,
+        final_output: "Browser tail output",
+        output_asset_id: tailImg.asset_id
+      })
+    }),
+    env,
+    sessTailCommit
+  );
+  assert.equal(commitApiRes.status, 200);
+  const commitApiJson = (await commitApiRes.json()) as any;
+  assert.equal(commitApiJson.committed_run_id, runTailCommit);
+  assert.deepEqual(commitApiJson.committed_generated_asset_ids, ["img_b3_tail_only"]);
+
+  // /commit-retry returns committed_run_id & committed_generated_asset_ids
+  const sessRetryCommit = "sess_b3_retry_commit_ids";
+  const runRetryCommit = "run_b3_retry_commit_ids";
+  const retryDag = makeSimpleDag("m_b3_cloud_retry");
+  const retryEnv = buildB3Env(sessRetryCommit, "Cloud retry media commit");
+  await acquireSessionExecutionLock(env, {
+    userId: b3User,
+    sessionId: sessRetryCommit,
+    runId: runRetryCommit,
+    clientOpId: "op_b3_retry_commit"
+  });
+  await registerAndFreezeDagRunPlan(env, {
+    runId: runRetryCommit,
+    userId: b3User,
+    sessionId: sessRetryCommit,
+    clientOpId: "op_b3_retry_commit",
+    requestDigest: "dig_b3_retry_commit",
+    planHash: await computePlanHash(retryDag, retryEnv),
+    dag: retryDag,
+    originalEnvelope: retryEnv,
+    resolvedEnvelope: retryEnv,
+    isReRun: false,
+    expectedParentCommitId: null,
+    expectedBaseRevision: null
+  });
+  const retryImg = makeMedia("img_b3_retry_only");
+  await registerStagingGeneratedAsset(env, {
+    userId: b3User,
+    sessionId: sessRetryCommit,
+    assetId: retryImg.asset_id,
+    modality: "image",
+    mimeType: "image/png",
+    r2Key: retryImg.r2_key
+  });
+  await saveCloudTailResult(env, {
+    userId: b3User,
+    sessionId: sessRetryCommit,
+    runId: runRetryCommit,
+    finalOutput: "Retry output",
+    generatedMedia: [retryImg],
+    perceptualCacheUpdates: []
+  });
+  await markSessionAwaitingCommit(env, b3User, sessRetryCommit, runRetryCommit);
+  const retryApiRes = await handleCommitRetrySessionTurn(
+    new Request(`https://nanomesh.local/api/session/${sessRetryCommit}/commit-retry`, {
+      method: "POST",
+      headers: {
+        Cookie: `session=${b3Token}`,
+        Origin: "https://nanomesh.local",
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({ run_id: runRetryCommit })
+    }),
+    env,
+    sessRetryCommit
+  );
+  assert.equal(retryApiRes.status, 200);
+  const retryApiJson = (await retryApiRes.json()) as any;
+  assert.equal(retryApiJson.committed_run_id, runRetryCommit);
+  assert.deepEqual(retryApiJson.committed_generated_asset_ids, ["img_b3_retry_only"]);
+
+  // -------------------------------------------------------------------------
+  // 2. Browser standby failover receipt: cloud_1_fail -> cloud_2_fail -> browser_1_mid (success)
+  //    AND frozen plan immutability + client model spoof resistance
+  // -------------------------------------------------------------------------
+  const mCloud1 = makeModel("cloud_1_fail", "edge", "@cf/test/cloud1_fail");
+  const mCloud2 = makeModel("cloud_2_fail", "edge", "@cf/test/cloud2_fail");
+  const mBrowser1 = makeModel("browser_1_mid", "browser", "onnx/browser1");
+  const mCloud3 = makeModel("cloud_3_ok", "edge", "@cf/test/cloud3_ok");
+  const mNode2Ok = makeModel("cloud_node2_ok", "edge", "@cf/test/node2_ok");
+
+  const buildBrowserFailoverDag = (): InstantiatedDAG =>
+    buildSampleDag({
+      nodes: [
+        {
+          node_id: "node_1",
+          stage_group: "evidence_prep",
+          depends_on: ["__ORIGIN__"],
+          role: {
+            role_id: "role_1",
+            name_zh: "节点1",
+            name_en: "Node 1",
+            in_modalities: ["text"],
+            out_modalities: ["text"],
+            in_degree: 0,
+            out_degree: 1,
+            requisition_tags: ["#general"]
+          },
+          selected_model: mCloud1,
+          standby_models: [mCloud2, mBrowser1, mCloud3],
+          score_details: {
+            model: mCloud1,
+            score: 1,
+            sim: 1,
+            concurrency_penalty: 0,
+            specialist_score: 0
+          },
+          downgraded: false,
+          claimed_assets: []
+        },
+        {
+          node_id: "node_2",
+          stage_group: "synthesis_output",
+          depends_on: ["node_1"],
+          role: {
+            role_id: "role_2",
+            name_zh: "节点2",
+            name_en: "Node 2",
+            in_modalities: ["text"],
+            out_modalities: ["text"],
+            in_degree: 1,
+            out_degree: 0,
+            requisition_tags: ["#general"]
+          },
+          selected_model: mNode2Ok,
+          standby_models: [],
+          score_details: {
+            model: mNode2Ok,
+            score: 1,
+            sim: 1,
+            concurrency_penalty: 0,
+            specialist_score: 0
+          },
+          downgraded: false,
+          claimed_assets: []
+        }
+      ]
+    });
+
+  const bfSess = "sess_b3_browser_standby_ok";
+  const bfRun = "run_b3_browser_standby_ok";
+  const bfDag = buildBrowserFailoverDag();
+  const bfEnv = buildB3Env(bfSess, "Browser standby succeeds after two cloud failures");
+  await acquireSessionExecutionLock(env, {
+    userId: b3User,
+    sessionId: bfSess,
+    runId: bfRun,
+    clientOpId: "op_b3_bf_ok"
+  });
+  await registerAndFreezeDagRunPlan(env, {
+    runId: bfRun,
+    userId: b3User,
+    sessionId: bfSess,
+    clientOpId: "op_b3_bf_ok",
+    requestDigest: "dig_b3_bf_ok",
+    planHash: await computePlanHash(bfDag, bfEnv),
+    dag: bfDag,
+    originalEnvelope: bfEnv,
+    resolvedEnvelope: bfEnv,
+    isReRun: false,
+    expectedParentCommitId: null,
+    expectedBaseRevision: null
+  });
+  await reservePhaseCredits(env, b3User, bfRun, "initial_stream", "initial", 1);
+
+  const bfPhase1Env: Env = {
+    ...env,
+    AI: {
+      run: async (endpoint: string) => {
+        if (endpoint.includes("cloud1_fail") || endpoint.includes("cloud2_fail")) {
+          throw new Error("Simulated cloud outage");
+        }
+        return { response: "Unexpected" };
+      }
+    } as any
+  };
+  const bfP1Stream = await executeDAGStream(bfPhase1Env, bfDag, bfEnv, {
+    userId: b3User,
+    sessionId: bfSess,
+    runId: bfRun,
+    hasPreDeducted: true,
+    preDeductedCredits: 1,
+    onSettlePhaseBilling: ({ phase, actualCost, reservedCredits, detailLabel }) =>
+      settleOrQueueBillingPhase(env, {
+        userId: b3User,
+        runId: bfRun,
+        phase,
+        reservedCredits,
+        actualCost,
+        templateNameZh: detailLabel
+      }),
+    onStepOutputsPersist: (stepOutputs) => persistDagStepOutputs(env, bfRun, b3User, stepOutputs),
+    clientCapabilities: { webgpu_handover_v3: true }
+  });
+  const bfP1Events = parseSseEvents(await new Response(bfP1Stream).text());
+  const bfHandover = bfP1Events.find((e) => e.event === "dag_handover")?.data;
+  assert.ok(bfHandover, "Phase 1 must emit dag_handover to browser_1_mid");
+  assert.equal(bfHandover.model_id, "browser_1_mid");
+  assert.equal(bfHandover.was_failover, true);
+  assert.ok(Array.isArray(bfHandover.claimed_inputs));
+
+  const bfPhase2Env: Env = {
+    ...env,
+    AI: {
+      run: async (endpoint: string) => {
+        if (endpoint.includes("node2_ok")) {
+          return { response: "Final synthesis using browser_1_mid output" };
+        }
+        throw new Error(`Unexpected endpoint: ${endpoint}`);
+      }
+    } as any
+  };
+  const bfContRes = await handleChatContinue(
+    new Request("https://nanomesh.local/api/chat/continue", {
+      method: "POST",
+      headers: {
+        Cookie: `session=${b3Token}`,
+        Origin: "https://nanomesh.local",
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({
+        continuation_token: bfHandover.continuation_token,
+        status: "success",
+        model_id: "spoofed_client_model_id",
+        output: "Browser standby node_1 result",
+        envelope: bfEnv,
+        capabilities: { webgpu_handover_v3: true }
+      })
+    }),
+    bfPhase2Env
+  );
+  assert.equal(bfContRes.status, 200);
+  const bfP2Events = parseSseEvents(await bfContRes.text());
+  const bfResume = bfP2Events.find((e) => e.event === "dag_resume")?.data;
+  assert.ok(bfResume, "Phase 2 must emit dag_resume");
+  assert.equal(
+    bfResume.completed_browser_node?.node_id,
+    "node_1",
+    "dag_resume must include completed_browser_node for node_1"
+  );
+  assert.equal(
+    bfResume.completed_browser_node?.model_id,
+    "browser_1_mid",
+    "completed_browser_node.model_id must reflect server-dispatched browser_1_mid (not cloud_1_fail or spoofed client ID)"
+  );
+  assert.equal(bfResume.completed_browser_node?.was_failover, true);
+  assert.equal(
+    bfResume.nodes?.[0]?.selected_model?.model_id,
+    "browser_1_mid",
+    "dag_resume.nodes[0].selected_model must project server-verified browser_1_mid"
+  );
+  assert.equal(bfResume.nodes?.[0]?.was_failover, true);
+  const bfComplete = bfP2Events.find((e) => e.event === "dag_complete")?.data;
+  assert.equal(bfComplete?.state_committed, true);
+  assert.deepEqual(bfComplete?.committed_generated_asset_ids, []);
+
+  // Verify frozen DB dag_json was NEVER mutated
+  const frozenPlanRow = db
+    .prepare("SELECT dag_json FROM dag_run_plans WHERE run_id = ? AND user_id = ?")
+    .get(bfRun, b3User) as { dag_json: string };
+  const frozenPlan = JSON.parse(frozenPlanRow.dag_json) as InstantiatedDAG;
+  assert.equal(
+    frozenPlan.nodes[0].selected_model.model_id,
+    "cloud_1_fail",
+    "Frozen dag_run_plans.plan_json must keep original primary selected_model untouched"
+  );
+  assert.deepEqual(
+    frozenPlan.nodes[0].standby_models.map((m) => m.model_id),
+    ["cloud_2_fail", "browser_1_mid", "cloud_3_ok"],
+    "Frozen standby_models order and versions must remain immutable"
+  );
+
+  // -------------------------------------------------------------------------
+  // 3. Browser standby candidate_failed -> cloud_3_ok takeover preserves was_failover: true
+  //    and emits NO completed_browser_node
+  // -------------------------------------------------------------------------
+  const bfFailSess = "sess_b3_browser_standby_fail";
+  const bfFailRun = "run_b3_browser_standby_fail";
+  const bfFailDag = buildBrowserFailoverDag();
+  const bfFailEnv = buildB3Env(bfFailSess, "Browser standby fails then cloud_3_ok takes over");
+  await acquireSessionExecutionLock(env, {
+    userId: b3User,
+    sessionId: bfFailSess,
+    runId: bfFailRun,
+    clientOpId: "op_b3_bf_fail"
+  });
+  await registerAndFreezeDagRunPlan(env, {
+    runId: bfFailRun,
+    userId: b3User,
+    sessionId: bfFailSess,
+    clientOpId: "op_b3_bf_fail",
+    requestDigest: "dig_b3_bf_fail",
+    planHash: await computePlanHash(bfFailDag, bfFailEnv),
+    dag: bfFailDag,
+    originalEnvelope: bfFailEnv,
+    resolvedEnvelope: bfFailEnv,
+    isReRun: false,
+    expectedParentCommitId: null,
+    expectedBaseRevision: null
+  });
+  await reservePhaseCredits(env, b3User, bfFailRun, "initial_stream", "initial", 1);
+
+  const bfFailP1 = parseSseEvents(
+    await new Response(
+      await executeDAGStream(bfPhase1Env, bfFailDag, bfFailEnv, {
+        userId: b3User,
+        sessionId: bfFailSess,
+        runId: bfFailRun,
+        hasPreDeducted: true,
+        preDeductedCredits: 1,
+        onSettlePhaseBilling: ({ phase, actualCost, reservedCredits, detailLabel }) =>
+          settleOrQueueBillingPhase(env, {
+            userId: b3User,
+            runId: bfFailRun,
+            phase,
+            reservedCredits,
+            actualCost,
+            templateNameZh: detailLabel
+          }),
+        onStepOutputsPersist: (stepOutputs) =>
+          persistDagStepOutputs(env, bfFailRun, b3User, stepOutputs),
+        clientCapabilities: { webgpu_handover_v3: true }
+      })
+    ).text()
+  );
+  const bfFailHandover = bfFailP1.find((e) => e.event === "dag_handover")?.data;
+  assert.equal(bfFailHandover?.model_id, "browser_1_mid");
+
+  const bfFailPhase2Env: Env = {
+    ...env,
+    AI: {
+      run: async (endpoint: string) => {
+        if (endpoint.includes("cloud3_ok")) return { response: "cloud_3_ok takeover result" };
+        if (endpoint.includes("node2_ok")) return { response: "node2 final after cloud_3_ok" };
+        throw new Error(`Unexpected endpoint: ${endpoint}`);
+      }
+    } as any
+  };
+  const bfFailContRes = await handleChatContinue(
+    new Request("https://nanomesh.local/api/chat/continue", {
+      method: "POST",
+      headers: {
+        Cookie: `session=${b3Token}`,
+        Origin: "https://nanomesh.local",
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({
+        continuation_token: bfFailHandover.continuation_token,
+        status: "candidate_failed",
+        failed_model_id: "browser_1_mid",
+        envelope: bfFailEnv,
+        capabilities: { webgpu_handover_v3: false }
+      })
+    }),
+    bfFailPhase2Env
+  );
+  assert.equal(bfFailContRes.status, 200);
+  const bfFailP2Events = parseSseEvents(await bfFailContRes.text());
+  const bfFailResume = bfFailP2Events.find((e) => e.event === "dag_resume")?.data;
+  const bfFailPlan = bfFailP2Events.find((e) => e.event === "dag_plan")?.data;
+  assert.ok(
+    bfFailPlan || bfFailResume,
+    "Step-0 candidate_failed Phase 2 resumes via dag_plan (or dag_resume for step > 0)"
+  );
+  assert.equal(
+    bfFailResume?.completed_browser_node,
+    undefined,
+    "candidate_failed must NOT emit completed_browser_node"
+  );
+  const node1Complete = bfFailP2Events.find(
+    (e) => e.event === "node_complete" && e.data?.node_id === "node_1"
+  )?.data;
+  assert.ok(node1Complete, "node_1 must complete via cloud_3_ok");
+  assert.equal(node1Complete.model_id, "cloud_3_ok");
+  assert.equal(
+    node1Complete.was_failover,
+    true,
+    "Cloud standby takeover after browser candidate_failed must preserve was_failover=true"
+  );
+
+  console.log(
+    "  ✓ Batch 3 SQLite Closure Regressions (Per-Run Revision Media Isolation, /commit & /commit-retry Run-Scoped Media IDs, Server-Verified Browser Standby Failover Receipt & Frozen Plan Immutability, Cloud Takeover was_failover): PASSED"
   );
 }
 

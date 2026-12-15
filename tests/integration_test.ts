@@ -43,7 +43,7 @@ import {
   handleCommitSessionTurn
 } from "../src/api/session";
 import type { Env } from "../src/types";
-import type { UnifiedProtocolEnvelope } from "../src/orchestration/types";
+import type { InstantiatedDAG, UnifiedProtocolEnvelope } from "../src/orchestration/types";
 import bcrypt from "bcryptjs";
 
 // =========================================================================
@@ -9374,6 +9374,7 @@ async function runIntegrationTests() {
             response: JSON.stringify({
               intent_op: "CROSS_FUSION",
               target_branch_id: "branch_b",
+              summary_branch_ids: ["branch_b"],
               source_branch_ids: ["branch_a"],
               asset_bindings: [{ asset_id: "ast_a_poster", bind_mode: "RAW_MEDIA" }],
               delivery_confidence: "ambiguous",
@@ -10453,6 +10454,7 @@ async function runIntegrationTests() {
           assert.equal(handover?.model_id, head, userId);
           assert.equal(handover.endpoint, expectedEndpoint, userId);
           assert.equal(handover.browser_revision, expectedRevision, userId);
+          assert.ok(Array.isArray(handover.claimed_inputs), `${userId} handover claimed_inputs`);
           if (tail === "browser-matrix") {
             // This run's tail must still use the revision saved before this edit.
             browserModel.endpoint = "onnx-community/fixture-updated";
@@ -10484,9 +10486,17 @@ async function runIntegrationTests() {
           );
           assert.equal(resumed.status, 200, userId);
           output = await resumed.text();
+          const [resumeEv] = events(output, "dag_resume");
+          assert.equal(
+            resumeEv?.completed_browser_node?.model_id,
+            head,
+            `${userId} dag_resume completed_browser_node.model_id`
+          );
         } else {
           assert.ok(
-            events(output, "node_start").some((e) => e.model_id === head),
+            events(output, "node_start").some(
+              (e) => e.model_id === head && Array.isArray(e.claimed_inputs)
+            ),
             userId
           );
         }
@@ -10495,6 +10505,10 @@ async function runIntegrationTests() {
           assert.equal(browserTail?.model_id, tail, userId);
           assert.equal(browserTail.endpoint, expectedEndpoint, userId);
           assert.equal(browserTail.browser_revision, expectedRevision, userId);
+          assert.ok(
+            Array.isArray(browserTail.claimed_inputs),
+            `${userId} client_exec_request claimed_inputs`
+          );
           const commit = await handleCommitS25(
             call("/api/session/" + envelope.session_id + "/commit", {
               run_id: browserTail.run_id,
@@ -10507,7 +10521,12 @@ async function runIntegrationTests() {
           assert.equal(commit.status, 200, userId);
         } else
           assert.ok(
-            events(output, "node_complete").some((e) => e.model_id === tail),
+            events(output, "node_complete").some(
+              (e) =>
+                e.model_id === tail &&
+                Array.isArray(e.actual_inputs) &&
+                Array.isArray(e.actual_outputs)
+            ),
             userId
           );
         assert.equal(events(output, "dag_complete").length, 1, userId);
@@ -10918,6 +10937,14 @@ async function runIntegrationTests() {
         if (qKeys.includes("intent_op")) {
           const answers: Record<string, any> = {
             intent_op: { choice: s25MockIntentOp },
+            summary_dependency: {
+              choice: s25MockIntentOp === "ANCHOR_TAIL" ? "ACTIVE_SUMMARY" : "NO_SUMMARY"
+            },
+            reference_group: { choice: "CONTENT" },
+            reference_range: { choice: "INDIVIDUAL" },
+            history_coverage: {
+              choice: s25MockBindings.some((b) => b.bind_mode !== "DROP") ? "SUFFICIENT" : "NONE"
+            },
             target_branch: { choice: "main" }
           };
           for (const qk of qKeys) {
@@ -13037,8 +13064,1026 @@ async function runIntegrationTests() {
 
   console.log("  ✓ Scenario 28 (Follow-up Security & State Closure Regressions): PASSED");
 
+  // =========================================================================
+  // Scenario 29: Batch 3 Per-Node Actual IO, Cache/Reducer Paths, Doc Truncation & Cross-Node Lineage
+  // =========================================================================
+  console.log(
+    "\n[Scenario 29] Batch 3 Per-Node Actual IO, Cache/Reducer Paths, Overlong Doc Truncation & Cross-Node Lineage..."
+  );
+  const parseS29Sse = (raw: string): Array<{ event: string; data: any }> => {
+    const eventsOut: Array<{ event: string; data: any }> = [];
+    for (const block of raw.split("\n\n")) {
+      const ev = block.match(/^event: (.+)$/m)?.[1]?.trim();
+      const dt = block.match(/^data: (.+)$/m)?.[1];
+      if (ev && dt) {
+        try {
+          eventsOut.push({ event: ev, data: JSON.parse(dt) });
+        } catch {
+          eventsOut.push({ event: ev, data: dt });
+        }
+      }
+    }
+    return eventsOut;
+  };
+
+  const s29MakeModel = (modelId: string, endpoint: string, inMod: string[], outMod: string[]) => ({
+    model_id: modelId,
+    display_name: modelId,
+    provider: "cloudflare",
+    endpoint,
+    modalities: Array.from(new Set([...inMod, ...outMod])),
+    in_modalities: inMod,
+    out_modalities: outMod,
+    tags: ["#general"],
+    context_window: 32768,
+    max_concurrency: 10,
+    active_connections: 0,
+    precision: 0.9,
+    user_rating: 4.8,
+    usage_count: 1,
+    cost_per_1k_tokens: 1,
+    status: "active",
+    is_generalist: 1,
+    prior_score: 0.25,
+    scenario_anchors: [],
+    inference_target: "edge" as const,
+    auth_mode: "none" as const,
+    api_format: "workers_ai" as const
+  });
+
+  const s29User = "user_s29_batch3";
+  const s29R2Map = new Map<string, Uint8Array>();
+  let s29R2Reads = 0;
+  let s29AiCalls: Array<{ endpoint: string; payload: any }> = [];
+  const pngMagic = Uint8Array.from(
+    Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+      "base64"
+    )
+  );
+  const wavMagic = new Uint8Array([0x52, 0x49, 0x46, 0x46, 0x24, 0, 0, 0, 0x57, 0x41, 0x56, 0x45]);
+  const s29KeyImgA = `tmp/${s29User}/sess_s29_parallel/img_a.png`;
+  const s29KeyImgB = `tmp/${s29User}/sess_s29_parallel/img_b.png`;
+  const s29KeyWav = `tmp/${s29User}/sess_s29_parallel/clip.wav`;
+  const s29KeyHistGen = `tmp/${s29User}/sess_s29_hist_gen/hist_gen.png`;
+  s29R2Map.set(s29KeyImgA, pngMagic);
+  s29R2Map.set(s29KeyImgB, pngMagic);
+  s29R2Map.set(s29KeyWav, wavMagic);
+  s29R2Map.set(s29KeyHistGen, pngMagic);
+  const s29OwnedAssets = new Map<
+    string,
+    { user_id: string; session_id: string; status: string; asset_id: string }
+  >([
+    [
+      s29KeyImgA,
+      {
+        user_id: s29User,
+        session_id: "sess_s29_parallel",
+        status: "UPLOADED",
+        asset_id: "blob_img_0"
+      }
+    ],
+    [
+      s29KeyImgB,
+      {
+        user_id: s29User,
+        session_id: "sess_s29_parallel",
+        status: "UPLOADED",
+        asset_id: "blob_img_1"
+      }
+    ],
+    [
+      s29KeyWav,
+      {
+        user_id: s29User,
+        session_id: "sess_s29_parallel",
+        status: "UPLOADED",
+        asset_id: "blob_asr_0"
+      }
+    ],
+    [
+      s29KeyHistGen,
+      {
+        user_id: s29User,
+        session_id: "sess_s29_hist_gen",
+        status: "COMMITTED",
+        asset_id: "hist_img_gen_prev"
+      }
+    ]
+  ]);
+
+  const s29CacheStore = new Map<string, string>();
+  const s29Env: Env = {
+    ...env,
+    DB: {
+      prepare: (sql: string) => ({
+        run: async () => ({ success: true, meta: { changes: 0 } }),
+        bind: (...args: any[]) => ({
+          first: async () => {
+            if (sql.includes("FROM session_assets")) {
+              const r2k = String(args[1] || "");
+              return s29OwnedAssets.get(r2k) || null;
+            }
+            if (sql.includes("dag_execution_cache")) {
+              const key = `${args[0]}::${args[1]}::${args[2]}`;
+              const out = s29CacheStore.get(key);
+              return out !== undefined ? { output_text: out } : null;
+            }
+            return null;
+          },
+          run: async () => {
+            if (sql.includes("INSERT") && sql.includes("session_assets")) {
+              // registerStagingGeneratedAsset inserts (asset_id, user_id, session_id, ..., r2_key, ...)
+              const r2k = args.find(
+                (a) => typeof a === "string" && a.startsWith(`tmp/${s29User}/`)
+              );
+              if (r2k) {
+                s29OwnedAssets.set(r2k, {
+                  user_id: s29User,
+                  session_id: String(args[2] || "sess_s29_lineage"),
+                  status: "STAGING",
+                  asset_id: String(args[0] || "")
+                });
+              }
+            }
+            if (sql.includes("INSERT") && sql.includes("dag_execution_cache")) {
+              // (cache_key, user_id, session_id, role_id, model_id, input_digest, injected_prompt, output_text)
+              const key = `${args[0]}::${args[1]}::${args[2]}`;
+              s29CacheStore.set(key, String(args[7] || ""));
+            }
+            return { success: true, meta: { changes: 1 } };
+          },
+          all: async () => ({ results: [] })
+        })
+      }),
+      batch: async () => []
+    } as any,
+    R2: {
+      get: async (key: string) => {
+        s29R2Reads += 1;
+        const bytes = s29R2Map.get(key);
+        if (!bytes) return null;
+        return {
+          body: new ReadableStream({
+            start(c) {
+              c.enqueue(bytes);
+              c.close();
+            }
+          }),
+          arrayBuffer: async () =>
+            bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength),
+          httpMetadata: { contentType: key.endsWith(".wav") ? "audio/wav" : "image/png" }
+        };
+      },
+      put: async (key: string, value: any) => {
+        const bytes =
+          value instanceof Uint8Array
+            ? value
+            : value instanceof ArrayBuffer
+              ? new Uint8Array(value)
+              : new Uint8Array(pngMagic);
+        s29R2Map.set(key, bytes);
+      },
+      delete: async (key: string) => {
+        s29R2Map.delete(key);
+      },
+      list: async () => ({ objects: [] })
+    } as any,
+    AI: {
+      run: async (endpoint: string, payload: any) => {
+        s29AiCalls.push({ endpoint, payload });
+        if (endpoint.includes("flux")) {
+          return { image: Buffer.from(pngMagic).toString("base64") };
+        }
+        if (endpoint.includes("whisper")) {
+          return { text: "Transcribed audio content" };
+        }
+        if (endpoint.includes("vision")) {
+          return { description: `Vision description (${s29AiCalls.length})` };
+        }
+        return { response: `LLM response (${endpoint})` };
+      }
+    } as any
+  };
+
+  const s29MakeDag = (
+    templateId: string,
+    nameZh: string,
+    nodes: InstantiatedDAG["nodes"],
+    extraTrace?: Partial<InstantiatedDAG["reasoning_trace"]>
+  ): InstantiatedDAG => ({
+    template: {
+      template_id: templateId,
+      name_zh: nameZh,
+      name_en: templateId,
+      desc_zh: nameZh,
+      desc_en: templateId,
+      head_modalities: ["text"],
+      tail_modalities: ["text"],
+      roles: nodes.map((n) => n.role),
+      priority: 1,
+      status: "active"
+    },
+    candidate_templates: [],
+    nodes,
+    reasoning_trace: {
+      intent_state: null,
+      is_multi_round: false,
+      subsistence_filtered_count: 0,
+      selected_template_id: templateId,
+      downgrade_events: [],
+      ...extraTrace
+    }
+  });
+
+  // 29a. 2 duplicate-name images + 1 audio + 1 doc parallel -> reducer_merge -> tail
+  s29R2Reads = 0;
+  s29AiCalls = [];
+  const visionModel = s29MakeModel("m_s29_vis", "@cf/llava-hf/vision-test", ["image"], ["text"]);
+  const whisperModel = s29MakeModel("m_s29_asr", "@cf/openai/whisper-test", ["audio"], ["text"]);
+  const textModel = s29MakeModel("m_s29_llm", "@cf/meta/llm-test", ["text"], ["text"]);
+  const s29Img0 = {
+    asset_id: "blob_img_0",
+    modality: "image" as const,
+    r2_key: s29KeyImgA,
+    mime_type: "image/png",
+    filename: "photo.png",
+    file_size: pngMagic.length,
+    consumed: false,
+    source_digest: "dig_img_0",
+    is_new: true
+  };
+  const s29Img1 = {
+    asset_id: "blob_img_1",
+    modality: "image" as const,
+    r2_key: s29KeyImgB,
+    mime_type: "image/png",
+    filename: "photo.png",
+    file_size: pngMagic.length,
+    consumed: false,
+    source_digest: "dig_img_1",
+    is_new: true
+  };
+  const s29Asr0 = {
+    asset_id: "blob_asr_0",
+    modality: "audio" as const,
+    r2_key: s29KeyWav,
+    mime_type: "audio/wav",
+    filename: "clip.wav",
+    file_size: wavMagic.length,
+    consumed: false,
+    source_digest: "dig_asr_0",
+    is_new: true
+  };
+  const s29Doc0 = {
+    asset_id: "doc_0",
+    modality: "text_doc" as const,
+    in_memory_text: "Document spec body",
+    mime_type: "text/markdown",
+    filename: "spec.md",
+    file_size: 18,
+    consumed: false,
+    source_digest: "dig_doc_0",
+    is_new: true
+  };
+  const s29ParallelDag = s29MakeDag("tpl_s29_parallel", "并发多模态", [
+    {
+      node_id: "prep-img-0",
+      stage_group: "evidence_prep",
+      depends_on: ["__ORIGIN__"],
+      parallel_group: "pg_prep",
+      role: {
+        role_id: "role_vision",
+        name_zh: "识图",
+        name_en: "Vision",
+        in_modalities: ["image"],
+        out_modalities: ["text"],
+        in_degree: 0,
+        out_degree: 1,
+        requisition_tags: ["#vision"]
+      },
+      selected_model: visionModel,
+      standby_models: [],
+      score_details: {
+        model: visionModel,
+        score: 1,
+        sim: 1,
+        concurrency_penalty: 0,
+        specialist_score: 0
+      },
+      downgraded: false,
+      claimed_assets: [s29Img0]
+    },
+    {
+      node_id: "prep-img-1",
+      stage_group: "evidence_prep",
+      depends_on: ["__ORIGIN__"],
+      parallel_group: "pg_prep",
+      role: {
+        role_id: "role_vision",
+        name_zh: "识图",
+        name_en: "Vision",
+        in_modalities: ["image"],
+        out_modalities: ["text"],
+        in_degree: 0,
+        out_degree: 1,
+        requisition_tags: ["#vision"]
+      },
+      selected_model: visionModel,
+      standby_models: [],
+      score_details: {
+        model: visionModel,
+        score: 1,
+        sim: 1,
+        concurrency_penalty: 0,
+        specialist_score: 0
+      },
+      downgraded: false,
+      claimed_assets: [s29Img1]
+    },
+    {
+      node_id: "prep-asr-0",
+      stage_group: "evidence_prep",
+      depends_on: ["__ORIGIN__"],
+      parallel_group: "pg_prep",
+      role: {
+        role_id: "role_asr",
+        name_zh: "语音转录",
+        name_en: "ASR",
+        in_modalities: ["audio"],
+        out_modalities: ["text"],
+        in_degree: 0,
+        out_degree: 1,
+        requisition_tags: ["#asr"]
+      },
+      selected_model: whisperModel,
+      standby_models: [],
+      score_details: {
+        model: whisperModel,
+        score: 1,
+        sim: 1,
+        concurrency_penalty: 0,
+        specialist_score: 0
+      },
+      downgraded: false,
+      claimed_assets: [s29Asr0]
+    },
+    {
+      node_id: "prep-doc-0",
+      stage_group: "evidence_prep",
+      depends_on: ["__ORIGIN__"],
+      parallel_group: "pg_prep",
+      is_reducer: true,
+      perceptual_cache_hit: true,
+      cached_output: "Document spec body",
+      role: {
+        role_id: "role_doc",
+        name_zh: "文档直读",
+        name_en: "Doc Reader",
+        in_modalities: ["text"],
+        out_modalities: ["text"],
+        in_degree: 0,
+        out_degree: 1,
+        requisition_tags: ["#doc"]
+      },
+      selected_model: textModel,
+      standby_models: [],
+      score_details: {
+        model: textModel,
+        score: 1,
+        sim: 1,
+        concurrency_penalty: 0,
+        specialist_score: 0
+      },
+      downgraded: false,
+      claimed_assets: [s29Doc0]
+    },
+    {
+      node_id: "reducer_merge",
+      stage_group: "reducer_merge",
+      is_reducer: true,
+      depends_on: ["prep-img-0", "prep-img-1", "prep-asr-0", "prep-doc-0"],
+      role: {
+        role_id: "reducer_merge",
+        name_zh: "汇总",
+        name_en: "Reducer",
+        in_modalities: ["text"],
+        out_modalities: ["text"],
+        in_degree: 4,
+        out_degree: 1,
+        requisition_tags: ["#general"]
+      },
+      selected_model: textModel,
+      standby_models: [],
+      score_details: {
+        model: textModel,
+        score: 1,
+        sim: 1,
+        concurrency_penalty: 0,
+        specialist_score: 0
+      },
+      downgraded: false,
+      claimed_assets: []
+    },
+    {
+      node_id: "tail-write",
+      stage_group: "synthesis_output",
+      depends_on: ["reducer_merge"],
+      role: {
+        role_id: "role_writer",
+        name_zh: "终稿",
+        name_en: "Writer",
+        in_modalities: ["text"],
+        out_modalities: ["text"],
+        in_degree: 1,
+        out_degree: 0,
+        requisition_tags: ["#general"]
+      },
+      selected_model: textModel,
+      standby_models: [],
+      score_details: {
+        model: textModel,
+        score: 1,
+        sim: 1,
+        concurrency_penalty: 0,
+        specialist_score: 0
+      },
+      downgraded: false,
+      claimed_assets: []
+    }
+  ]);
+  const s29ParallelEnv: UnifiedProtocolEnvelope = {
+    envelope_id: "env_s29_parallel",
+    session_id: "sess_s29_parallel",
+    user_id: s29User,
+    round_index: 1,
+    instruction_payload: "SECRET_USER_PROMPT_S29",
+    assets_manifest: [s29Img0, s29Img1, s29Asr0, s29Doc0],
+    constraint_context: { target_language: "zh", output_style: "concise" },
+    metadata: { client_timestamp: Date.now(), char_count_total: 40, estimated_input_tokens: 20 }
+  };
+  const s29ParallelEvents = parseS29Sse(
+    await new Response(
+      await executeDAGStream(s29Env, s29ParallelDag, s29ParallelEnv, {
+        userId: s29User,
+        sessionId: "sess_s29_parallel",
+        runId: "run_s29_parallel"
+      })
+    ).text()
+  );
+  assert.equal(s29AiCalls.length, 4, "Parallel multimodal must invoke exactly 4 AI calls");
+  assert.equal(s29R2Reads, 3, "Parallel multimodal must read R2 exactly 3 times (2 img + 1 audio)");
+  for (const ns of s29ParallelEvents.filter((e) => e.event === "node_start")) {
+    assert.ok(Array.isArray(ns.data.claimed_inputs), "node_start must carry claimed_inputs");
+    assert.equal(ns.data.actual_inputs, undefined, "node_start must not emit actual_inputs");
+  }
+  const byComplete = (id: string) =>
+    s29ParallelEvents.find((e) => e.event === "node_complete" && e.data?.node_id === id)?.data;
+  assert.deepEqual(
+    byComplete("prep-img-0")?.actual_inputs?.map((x: any) => `${x.kind}:${x.asset_id}`),
+    ["raw_media:blob_img_0"]
+  );
+  assert.deepEqual(
+    byComplete("prep-img-1")?.actual_inputs?.map((x: any) => `${x.kind}:${x.asset_id}`),
+    ["raw_media:blob_img_1"]
+  );
+  assert.deepEqual(
+    byComplete("prep-asr-0")?.actual_inputs?.map((x: any) => `${x.kind}:${x.asset_id}`),
+    ["raw_media:blob_asr_0"]
+  );
+  assert.equal(byComplete("prep-doc-0")?.actual_inputs?.[0]?.kind, "document_text");
+  assert.equal(byComplete("prep-doc-0")?.actual_inputs?.[0]?.asset_id, "doc_0");
+  assert.equal(byComplete("prep-doc-0")?.cache_source, undefined);
+  assert.deepEqual(
+    byComplete("reducer_merge")
+      ?.actual_inputs?.filter((x: any) => x.kind === "upstream_text")
+      .map((x: any) => x.source_node_id)
+      .sort(),
+    ["prep-asr-0", "prep-doc-0", "prep-img-0", "prep-img-1"]
+  );
+  assert.ok(
+    byComplete("tail-write")?.actual_inputs?.some((x: any) => x.kind === "user_prompt") &&
+      byComplete("tail-write")?.actual_inputs?.some(
+        (x: any) => x.kind === "upstream_text" && x.source_node_id === "reducer_merge"
+      )
+  );
+  const visionAndAsrCalls = s29AiCalls.filter(
+    (c) => c.endpoint.includes("vision") || c.endpoint.includes("whisper")
+  );
+  for (const call of visionAndAsrCalls) {
+    assert.ok(
+      !JSON.stringify(call.payload).includes("SECRET_USER_PROMPT_S29"),
+      `Masked prep call ${call.endpoint} must not receive raw user prompt`
+    );
+  }
+
+  // 29b. Overlong 2-doc truncation + history_context present vs absent
+  s29AiCalls = [];
+  const docLong1 = {
+    asset_id: "doc_long_1",
+    modality: "text_doc" as const,
+    in_memory_text: "A".repeat(20000),
+    mime_type: "text/plain",
+    filename: "first_long.txt",
+    file_size: 20000,
+    consumed: false,
+    source_digest: "dig_long_1",
+    is_new: true
+  };
+  const docDropped2 = {
+    asset_id: "doc_dropped_2",
+    modality: "text_doc" as const,
+    in_memory_text: "SECOND_DOC_UNIQUE_TOKEN_SHOULD_BE_DROPPED",
+    mime_type: "text/plain",
+    filename: "second_dropped.txt",
+    file_size: 41,
+    consumed: false,
+    source_digest: "dig_dropped_2",
+    is_new: true
+  };
+  const shortCtxTextModel = { ...textModel, context_window: 8192 };
+  const singleTextDag = s29MakeDag(
+    "tpl_s29_doc",
+    "文档分析",
+    [
+      {
+        node_id: "doc-llm",
+        stage_group: "synthesis_output",
+        depends_on: ["__ORIGIN__"],
+        role: {
+          role_id: "role_writer",
+          name_zh: "写作",
+          name_en: "Writer",
+          in_modalities: ["text"],
+          out_modalities: ["text"],
+          in_degree: 0,
+          out_degree: 0,
+          requisition_tags: ["#general"]
+        },
+        selected_model: shortCtxTextModel,
+        standby_models: [],
+        score_details: {
+          model: shortCtxTextModel,
+          score: 1,
+          sim: 1,
+          concurrency_penalty: 0,
+          specialist_score: 0
+        },
+        downgraded: false,
+        claimed_assets: []
+      }
+    ],
+    {
+      is_multi_round: true,
+      inherited_context_slices: [
+        { branch_id: "main", topic: "T", summary: "Prior summary slice", relation: "active" }
+      ]
+    }
+  );
+  const longDocEnv: UnifiedProtocolEnvelope = {
+    envelope_id: "env_s29_longdoc",
+    session_id: "sess_s29_longdoc",
+    user_id: s29User,
+    round_index: 2,
+    instruction_payload: "Summarize documents",
+    assets_manifest: [docLong1, docDropped2],
+    constraint_context: { target_language: "zh", output_style: "concise" },
+    metadata: {
+      client_timestamp: Date.now(),
+      char_count_total: 20060,
+      estimated_input_tokens: 5000
+    }
+  };
+  const longDocEvents = parseS29Sse(
+    await new Response(
+      await executeDAGStream(s29Env, singleTextDag, longDocEnv, {
+        userId: s29User,
+        sessionId: "sess_s29_longdoc",
+        runId: "run_s29_longdoc"
+      })
+    ).text()
+  );
+  const longDocComplete = longDocEvents.find((e) => e.event === "node_complete")?.data;
+  const doc1Fact = longDocComplete?.actual_inputs?.find((x: any) => x.asset_id === "doc_long_1");
+  const doc2Fact = longDocComplete?.actual_inputs?.find((x: any) => x.asset_id === "doc_dropped_2");
+  assert.equal(doc1Fact?.kind, "document_text");
+  assert.equal(doc1Fact?.coverage, "partial", "Overlong first doc must be marked partial");
+  assert.equal(doc2Fact, undefined, "Truncated second doc must be omitted from actual_inputs");
+  assert.ok(
+    longDocComplete?.actual_inputs?.some((x: any) => x.kind === "history_context"),
+    "When inherited_context_slices is present, actual_inputs must record history_context"
+  );
+  assert.ok(
+    !JSON.stringify(s29AiCalls[0]?.payload).includes("SECOND_DOC_UNIQUE_TOKEN_SHOULD_BE_DROPPED"),
+    "Dropped second doc must not appear in actual model request"
+  );
+
+  // Without inherited_context_slices -> no history_context
+  const noHistDag = s29MakeDag("tpl_s29_nohist", "无历史", [
+    { ...singleTextDag.nodes[0], claimed_assets: [] }
+  ]);
+  const noHistEnv: UnifiedProtocolEnvelope = {
+    ...longDocEnv,
+    envelope_id: "env_s29_nohist",
+    assets_manifest: []
+  };
+  const noHistEvents = parseS29Sse(
+    await new Response(
+      await executeDAGStream(s29Env, noHistDag, noHistEnv, {
+        userId: s29User,
+        sessionId: "sess_s29_nohist",
+        runId: "run_s29_nohist"
+      })
+    ).text()
+  );
+  const noHistComplete = noHistEvents.find((e) => e.event === "node_complete")?.data;
+  assert.equal(
+    noHistComplete?.actual_inputs?.some((x: any) => x.kind === "history_context"),
+    false,
+    "Without inherited_context_slices, actual_inputs must not contain history_context"
+  );
+
+  // 29c. L1 perceptual cache reuse (0 AI, 0 R2, cached_text) + L2 deterministic cache (0 AI, actual_inputs: []) + reducer_merge missing input fail-fast
+  s29AiCalls = [];
+  s29R2Reads = 0;
+  const histCachedImg = {
+    asset_id: "hist_img_cached",
+    modality: "image" as const,
+    r2_key: s29KeyImgA,
+    mime_type: "image/png",
+    filename: "cached.png",
+    file_size: pngMagic.length,
+    consumed: false,
+    source_digest: "dig_hist_cached",
+    is_new: false,
+    bind_mode: "CACHED_TEXT" as const,
+    cached_perceptual_text: "Previously extracted vision text"
+  };
+  const l1Dag = s29MakeDag("tpl_s29_l1", "L1复用", [
+    {
+      node_id: "prep-img-l1",
+      stage_group: "evidence_prep",
+      depends_on: ["__ORIGIN__"],
+      perceptual_cache_hit: true,
+      cached_output: "Previously extracted vision text",
+      role: {
+        role_id: "role_vision",
+        name_zh: "识图",
+        name_en: "Vision",
+        in_modalities: ["image"],
+        out_modalities: ["text"],
+        in_degree: 0,
+        out_degree: 0,
+        requisition_tags: ["#vision"]
+      },
+      selected_model: visionModel,
+      standby_models: [],
+      score_details: {
+        model: visionModel,
+        score: 1,
+        sim: 1,
+        concurrency_penalty: 0,
+        specialist_score: 0
+      },
+      downgraded: false,
+      claimed_assets: [histCachedImg]
+    }
+  ]);
+  const l1Env: UnifiedProtocolEnvelope = {
+    envelope_id: "env_s29_l1",
+    session_id: "sess_s29_l1",
+    user_id: s29User,
+    round_index: 2,
+    instruction_payload: "Reuse cached image description",
+    assets_manifest: [histCachedImg],
+    constraint_context: { target_language: "zh", output_style: "concise" },
+    metadata: { client_timestamp: Date.now(), char_count_total: 30, estimated_input_tokens: 15 }
+  };
+  const l1Events = parseS29Sse(
+    await new Response(
+      await executeDAGStream(s29Env, l1Dag, l1Env, {
+        userId: s29User,
+        sessionId: "sess_s29_l1",
+        runId: "run_s29_l1"
+      })
+    ).text()
+  );
+  assert.equal(s29AiCalls.length, 0, "L1 perceptual reuse must make 0 AI calls");
+  assert.equal(s29R2Reads, 0, "L1 perceptual reuse must make 0 R2 reads");
+  const l1Complete = l1Events.find((e) => e.event === "node_complete")?.data;
+  assert.equal(l1Complete?.cache_source, "historical_asset");
+  assert.equal(l1Complete?.actual_inputs?.[0]?.kind, "cached_text");
+  assert.equal(l1Complete?.actual_inputs?.[0]?.source_node_id, "__HISTORY__");
+
+  // L2 deterministic cache hit -> 0 AI calls, claimed_inputs preserved, actual_inputs: []
+  s29AiCalls = [];
+  const l2Dag = s29MakeDag("tpl_s29_l2", "L2缓存", [
+    {
+      node_id: "l2-node",
+      stage_group: "synthesis_output",
+      depends_on: ["__ORIGIN__"],
+      role: {
+        role_id: "role_writer",
+        name_zh: "写作",
+        name_en: "Writer",
+        in_modalities: ["text"],
+        out_modalities: ["text"],
+        in_degree: 0,
+        out_degree: 0,
+        requisition_tags: ["#general"]
+      },
+      selected_model: textModel,
+      standby_models: [],
+      score_details: {
+        model: textModel,
+        score: 1,
+        sim: 1,
+        concurrency_penalty: 0,
+        specialist_score: 0
+      },
+      downgraded: false,
+      claimed_assets: []
+    }
+  ]);
+  const l2EnvPayload: UnifiedProtocolEnvelope = {
+    envelope_id: "env_s29_l2",
+    session_id: "sess_s29_l2",
+    user_id: s29User,
+    round_index: 1,
+    instruction_payload: "Deterministic prompt for L2",
+    assets_manifest: [],
+    constraint_context: { target_language: "zh", output_style: "concise" },
+    metadata: { client_timestamp: Date.now(), char_count_total: 27, estimated_input_tokens: 10 }
+  };
+  await new Response(
+    await executeDAGStream(s29Env, l2Dag, l2EnvPayload, {
+      userId: s29User,
+      sessionId: "sess_s29_l2",
+      runId: "run_s29_l2_1"
+    })
+  ).text();
+  assert.equal(s29AiCalls.length, 1);
+  s29AiCalls = [];
+  const l2HitEvents = parseS29Sse(
+    await new Response(
+      await executeDAGStream(s29Env, l2Dag, l2EnvPayload, {
+        userId: s29User,
+        sessionId: "sess_s29_l2",
+        runId: "run_s29_l2_2"
+      })
+    ).text()
+  );
+  assert.equal(s29AiCalls.length, 0, "L2 deterministic cache hit must make 0 AI calls");
+  const l2Start = l2HitEvents.find((e) => e.event === "node_start")?.data;
+  const l2Complete = l2HitEvents.find((e) => e.event === "node_complete")?.data;
+  assert.ok(Array.isArray(l2Start?.claimed_inputs) && l2Start.claimed_inputs.length > 0);
+  assert.deepEqual(l2Complete?.actual_inputs, [], "L2 cache hit must emit actual_inputs: []");
+  assert.equal(l2Complete?.cache_source, "deterministic_cache");
+
+  // reducer_merge missing required dependency -> dag_error
+  const brokenReducerDag = s29MakeDag("tpl_s29_bad_reducer", "坏汇总", [
+    {
+      node_id: "reducer_merge",
+      stage_group: "reducer_merge",
+      is_reducer: true,
+      depends_on: ["missing_upstream_node"],
+      role: {
+        role_id: "reducer_merge",
+        name_zh: "汇总",
+        name_en: "Reducer",
+        in_modalities: ["text"],
+        out_modalities: ["text"],
+        in_degree: 1,
+        out_degree: 0,
+        requisition_tags: ["#general"]
+      },
+      selected_model: textModel,
+      standby_models: [],
+      score_details: {
+        model: textModel,
+        score: 1,
+        sim: 1,
+        concurrency_penalty: 0,
+        specialist_score: 0
+      },
+      downgraded: false,
+      claimed_assets: []
+    }
+  ]);
+  const badReducerEvents = parseS29Sse(
+    await new Response(
+      await executeDAGStream(s29Env, brokenReducerDag, l2EnvPayload, {
+        userId: s29User,
+        sessionId: "sess_s29_bad_reducer",
+        runId: "run_s29_bad_reducer"
+      })
+    ).text()
+  );
+  assert.ok(
+    badReducerEvents.some((e) => e.event === "dag_error"),
+    "reducer_merge with missing required dependency must emit dag_error"
+  );
+
+  // 29d. Non-direct cross-node generated image lineage (A -> B -> C) + historical generated image (__HISTORY__)
+  const fluxModel = s29MakeModel(
+    "m_s29_flux",
+    "@cf/black-forest-labs/flux-test",
+    ["text"],
+    ["image"]
+  );
+  const visTextModel = s29MakeModel(
+    "m_s29_vis_text",
+    "@cf/llava-hf/vision-critique",
+    ["image", "text"],
+    ["text"]
+  );
+  const lineageDag = s29MakeDag("tpl_s29_lineage", "跨节点血缘", [
+    {
+      node_id: "node_A_gen",
+      stage_group: "synthesis_output",
+      depends_on: ["__ORIGIN__"],
+      role: {
+        role_id: "role_gen",
+        name_zh: "生图",
+        name_en: "Gen",
+        in_modalities: ["text"],
+        out_modalities: ["image"],
+        in_degree: 0,
+        out_degree: 1,
+        requisition_tags: ["#image"]
+      },
+      selected_model: fluxModel,
+      standby_models: [],
+      score_details: {
+        model: fluxModel,
+        score: 1,
+        sim: 1,
+        concurrency_penalty: 0,
+        specialist_score: 0
+      },
+      downgraded: false,
+      claimed_assets: []
+    },
+    {
+      node_id: "node_B_text",
+      stage_group: "synthesis_output",
+      depends_on: ["node_A_gen"],
+      role: {
+        role_id: "role_text",
+        name_zh: "文案",
+        name_en: "Text",
+        in_modalities: ["text"],
+        out_modalities: ["text"],
+        in_degree: 1,
+        out_degree: 1,
+        requisition_tags: ["#general"]
+      },
+      selected_model: textModel,
+      standby_models: [],
+      score_details: {
+        model: textModel,
+        score: 1,
+        sim: 1,
+        concurrency_penalty: 0,
+        specialist_score: 0
+      },
+      downgraded: false,
+      claimed_assets: []
+    },
+    {
+      node_id: "node_C_critique",
+      stage_group: "synthesis_output",
+      depends_on: ["node_B_text"],
+      role: {
+        role_id: "role_vision",
+        name_zh: "评审",
+        name_en: "Critique",
+        in_modalities: ["image", "text"],
+        out_modalities: ["text"],
+        in_degree: 1,
+        out_degree: 0,
+        requisition_tags: ["#vision"]
+      },
+      selected_model: visTextModel,
+      standby_models: [],
+      score_details: {
+        model: visTextModel,
+        score: 1,
+        sim: 1,
+        concurrency_penalty: 0,
+        specialist_score: 0
+      },
+      downgraded: false,
+      claimed_assets: []
+    }
+  ]);
+  const lineageEvents = parseS29Sse(
+    await new Response(
+      await executeDAGStream(s29Env, lineageDag, l2EnvPayload, {
+        userId: s29User,
+        sessionId: "sess_s29_lineage",
+        runId: "run_s29_lineage"
+      })
+    ).text()
+  );
+  const assetChunkA = lineageEvents.find((e) => e.event === "asset_chunk")?.data;
+  assert.equal(assetChunkA?.node_id, "node_A_gen");
+  assert.equal(assetChunkA?.asset_status, "staging");
+  const compA = lineageEvents.find(
+    (e) => e.event === "node_complete" && e.data?.node_id === "node_A_gen"
+  )?.data;
+  assert.deepEqual(
+    compA?.actual_outputs?.map((o: any) => o.kind),
+    ["image"],
+    "Image-generating node A must only emit image output fact (not synthetic system caption text)"
+  );
+  const compC = lineageEvents.find(
+    (e) => e.event === "node_complete" && e.data?.node_id === "node_C_critique"
+  )?.data;
+  assert.ok(
+    compC?.actual_inputs?.some(
+      (x: any) => x.kind === "upstream_text" && x.source_node_id === "node_B_text"
+    ),
+    "C must record upstream_text from B"
+  );
+  assert.ok(
+    compC?.actual_inputs?.some(
+      (x: any) =>
+        x.kind === "generated_media" &&
+        x.source_node_id === "node_A_gen" &&
+        x.asset_id === assetChunkA.asset_id
+    ),
+    "C must trace generated_media back to non-direct producer node_A_gen"
+  );
+
+  // Historical generated image re-read -> source_node_id === "__HISTORY__"
+  const histGenAsset = {
+    asset_id: "hist_img_gen_prev",
+    modality: "image" as const,
+    origin: "generated" as const,
+    r2_key: s29KeyHistGen,
+    mime_type: "image/png",
+    filename: "prev_gen.png",
+    file_size: pngMagic.length,
+    consumed: false,
+    source_digest: "dig_hist_gen_prev",
+    is_new: false
+  };
+  const histGenDag = s29MakeDag("tpl_s29_hist_gen", "历史生图复用", [
+    {
+      node_id: "prep-img-hist-gen",
+      stage_group: "evidence_prep",
+      depends_on: ["__ORIGIN__"],
+      role: {
+        role_id: "role_vision",
+        name_zh: "识图",
+        name_en: "Vision",
+        in_modalities: ["image"],
+        out_modalities: ["text"],
+        in_degree: 0,
+        out_degree: 0,
+        requisition_tags: ["#vision"]
+      },
+      selected_model: visionModel,
+      standby_models: [],
+      score_details: {
+        model: visionModel,
+        score: 1,
+        sim: 1,
+        concurrency_penalty: 0,
+        specialist_score: 0
+      },
+      downgraded: false,
+      claimed_assets: [histGenAsset]
+    }
+  ]);
+  const histGenEvents = parseS29Sse(
+    await new Response(
+      await executeDAGStream(
+        s29Env,
+        histGenDag,
+        {
+          ...l1Env,
+          envelope_id: "env_s29_hist_gen",
+          assets_manifest: [histGenAsset]
+        },
+        { userId: s29User, sessionId: "sess_s29_hist_gen", runId: "run_s29_hist_gen" }
+      )
+    ).text()
+  );
+  const histGenComplete = histGenEvents.find((e) => e.event === "node_complete")?.data;
+  const histGenFact = histGenComplete?.actual_inputs?.find(
+    (x: any) => x.asset_id === "hist_img_gen_prev"
+  );
+  assert.equal(histGenFact?.source_node_id, "__HISTORY__");
+  assert.equal(histGenFact?.kind, "generated_media");
+
+  console.log(
+    "  ✓ Scenario 29 (Batch 3 Per-Node Actual IO, Cache/Reducer, Overlong Doc Truncation & Cross-Node Lineage): PASSED"
+  );
+
   console.log("\n==================================================");
-  console.log("   🎉 ALL 28 INTEGRATION SCENARIOS PASSED (100%)! ");
+  console.log("   🎉 ALL 29 INTEGRATION SCENARIOS PASSED (100%)! ");
   console.log("==================================================");
 }
 

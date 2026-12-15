@@ -14,11 +14,17 @@ import {
   sanitizeClientStepOutput,
   calculateExpectedNodeCost
 } from "../orchestration/dispatcher";
-import { extractHandoverBundleFromStepOutputs } from "../orchestration/slicing";
+import {
+  DispatchedBrowserHandshakeMeta,
+  extractHandoverBundleFromStepOutputs,
+  HANDOVER_KEY_FAILED_MODELS
+} from "../orchestration/slicing";
 import { estimateInputTokensFromTexts } from "../orchestration/subsistence";
 import {
   AssetOrigin,
+  CompletedBrowserNodeReceipt,
   Modality,
+  NodeOutputFact,
   SessionAssetLedgerItem,
   UnifiedProtocolEnvelope
 } from "../orchestration/types";
@@ -860,6 +866,7 @@ export async function handleChat(
       hasNewUploads,
       newUploadModalities,
       sessionAssetLedger: authoritativeState.session_asset_ledger,
+      sessionCommits: authoritativeState.commits,
       activeBranchId: authActiveBranch,
       activeBranchSummary: authBranchSummary,
       branchCatalog: effectiveIsReRun
@@ -1700,6 +1707,7 @@ export async function handleChatContinue(
     (body as any).capabilities?.webgpu_handover_v3 ??
     (body as any).orchestration_options?.capabilities?.webgpu_handover_v3 ??
     true;
+  let completedBrowserNode: CompletedBrowserNodeReceipt | undefined = undefined;
 
   try {
     if (body.status === "candidate_failed") {
@@ -1749,12 +1757,30 @@ export async function handleChatContinue(
       }
 
       const targetNodeId = targetNode.node_id || targetNode.role.role_id;
-      const failedModelId = body.failed_model_id || targetNode.selected_model.model_id;
+      const dispatchedMeta: DispatchedBrowserHandshakeMeta | undefined =
+        phase1Bundle.dispatchedBrowserByHandshake?.[claims.jti];
+      const serverDispatchedModel =
+        dispatchedMeta &&
+        dispatchedMeta.node_id === targetNodeId &&
+        dispatchedMeta.step_index === failedStepIdx
+          ? [targetNode.selected_model, ...(targetNode.standby_models || [])].find(
+              (m) => m && m.model_id === dispatchedMeta.model_id
+            )
+          : undefined;
+      const failedModelId =
+        serverDispatchedModel?.model_id ||
+        body.failed_model_id ||
+        targetNode.selected_model.model_id;
       // Combine current browser failure with server-authoritative failed_model_ids_by_node (never trust client list)
       const serverFailedForNode = new Set<string>(
         phase1Bundle.failedModelIdsByNode?.[targetNodeId] || []
       );
       serverFailedForNode.add(failedModelId);
+      const mergedFailedByNode: Record<string, string[]> = {
+        ...(phase1Bundle.failedModelIdsByNode || {}),
+        [targetNodeId]: Array.from(serverFailedForNode)
+      };
+      storedStepOutputs[HANDOVER_KEY_FAILED_MODELS] = JSON.stringify(mergedFailedByNode);
       const availableStandbys = (targetNode.standby_models || []).filter(
         (m) => !serverFailedForNode.has(m.model_id) && m.inference_target !== "browser"
       );
@@ -1817,11 +1843,12 @@ export async function handleChatContinue(
       hasClientSuppliedContinuationText = !!injectedUpstreamText.trim();
       const completedIdx = startStepIndex - 1;
       if (completedIdx >= 0 && dag.nodes[completedIdx]) {
-        const completedNodeId =
-          dag.nodes[completedIdx].node_id || dag.nodes[completedIdx].role.role_id;
-        const expected = (dag.nodes[completedIdx].role?.out_modalities || []).find(
+        const completedStepNode = dag.nodes[completedIdx];
+        const completedNodeId = completedStepNode.node_id || completedStepNode.role.role_id;
+        const expected = (completedStepNode.role?.out_modalities || []).find(
           (m) => m === "image" || m === "audio"
         );
+        let claimedMedia: (typeof phase1Bundle.generatedMedia)[number] | undefined = undefined;
         if (planRunId && expected && (body.output_asset_id || dag.browser_media_version)) {
           const media = await claimBrowserMedia(
             env,
@@ -1833,9 +1860,59 @@ export async function handleChatContinue(
             expected
           );
           if (!media) return Response.json({ error: "invalid_browser_media" }, { status: 422 });
+          // Assign producer_node_id strictly from frozen plan step (never trust client-reported producer)
+          media.producer_node_id = completedNodeId;
+          media.filename =
+            media.filename || `${media.asset_id}.${media.modality === "image" ? "png" : "wav"}`;
+          claimedMedia = media;
           phase1Bundle.generatedMedia.push(media);
         }
         storedStepOutputs[completedNodeId] = injectedUpstreamText;
+        const outputs: NodeOutputFact[] = [];
+        if (claimedMedia) {
+          outputs.push({
+            producer_node_id: completedNodeId,
+            kind: claimedMedia.modality,
+            asset_id: claimedMedia.asset_id,
+            filename: claimedMedia.filename,
+            modality: claimedMedia.modality,
+            status: "staging"
+          });
+        } else if (injectedUpstreamText.trim()) {
+          outputs.push({
+            producer_node_id: completedNodeId,
+            kind: "text"
+          });
+        }
+        const dispatchedMeta: DispatchedBrowserHandshakeMeta | undefined =
+          phase1Bundle.dispatchedBrowserByHandshake?.[claims.jti];
+        const serverDispatchedModel =
+          dispatchedMeta &&
+          dispatchedMeta.node_id === completedNodeId &&
+          dispatchedMeta.step_index === completedIdx
+            ? [completedStepNode.selected_model, ...(completedStepNode.standby_models || [])].find(
+                (m) => m && m.model_id === dispatchedMeta.model_id
+              )
+            : undefined;
+        const actualCompletedModel = serverDispatchedModel || completedStepNode.selected_model;
+        const browserWasFailover =
+          Boolean(dispatchedMeta?.was_failover) ||
+          Boolean(
+            actualCompletedModel &&
+            completedStepNode.selected_model &&
+            actualCompletedModel.model_id !== completedStepNode.selected_model.model_id
+          ) ||
+          (phase1Bundle.failedModelIdsByNode?.[completedNodeId]?.length ?? 0) > 0;
+        completedBrowserNode = {
+          node_id: completedNodeId,
+          role_id: completedStepNode.role.role_id,
+          model_id: actualCompletedModel?.model_id,
+          model_name: actualCompletedModel?.display_name,
+          ...(browserWasFailover ? { was_failover: true } : {}),
+          step_index: completedIdx,
+          handshake_id: claims.jti,
+          outputs
+        };
       }
     }
 
@@ -1981,6 +2058,7 @@ export async function handleChatContinue(
       startStepIndex,
       injectedUpstreamText,
       continuationHandshakeId: claims.jti,
+      completedBrowserNode,
       allowStandbyFailover,
       runId: planRunId,
       planHash,

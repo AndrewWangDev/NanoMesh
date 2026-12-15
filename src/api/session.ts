@@ -1559,7 +1559,8 @@ export async function claimBrowserMedia(
     file_size: row.file_size,
     modality,
     mime_type,
-    source_digest
+    source_digest,
+    filename: `${ticket}.${modality === "image" ? "png" : "wav"}`
   };
 }
 
@@ -3689,7 +3690,7 @@ export async function tombstoneAndPurgeSession(
   return { deleted: true };
 }
 
-async function loadHistoryGeneratedAssetIds(
+export async function loadHistoryGeneratedAssetIds(
   env: Env,
   userId: string,
   snapshot: AuthoritativeSessionSnapshot
@@ -3699,10 +3700,11 @@ async function loadHistoryGeneratedAssetIds(
       .filter((asset) => asset.origin === "generated")
       .map((asset) => asset.asset_id)
   );
-  if (!permittedIds.size) return {};
 
   const rows = await env.DB.prepare(
     `SELECT run_id,
+            base_commit_id,
+            expected_base_revision,
             CASE WHEN json_valid(tail_result_json) THEN json_extract(tail_result_json, '$.generatedAssetIds') END AS asset_ids,
             CASE WHEN json_valid(tail_result_json) THEN json_extract(tail_result_json, '$.generatedMedia') END AS tail_media,
             CASE WHEN json_valid(step_outputs_json) THEN json_extract(step_outputs_json, ?) END AS handover_media
@@ -3711,29 +3713,54 @@ async function loadHistoryGeneratedAssetIds(
     .bind(`$.${HANDOVER_KEY_MEDIA}`, userId, snapshot.session_id)
     .all<{
       run_id: string;
+      base_commit_id: string | null;
+      expected_base_revision: number | null;
       asset_ids: string | null;
       tail_media: string | null;
       handover_media: string | null;
     }>();
   const result = new Map<string, string[]>();
-  const mediaIds = (json: string | null) => {
+  const seenPlanRunIds = new Set<string>();
+  const mediaIds = (json: string | null): string[] => {
     const media = safeJsonParse<MediaArtifact[]>(json, []);
-    return Array.isArray(media) ? media.map((asset) => asset?.asset_id) : [];
+    return Array.isArray(media)
+      ? media
+          .map((asset) => asset?.asset_id)
+          .filter((id): id is string => typeof id === "string" && id.length > 0)
+      : [];
   };
   for (const row of rows.results || []) {
+    seenPlanRunIds.add(row.run_id);
     const saved = safeJsonParse<string[] | null>(row.asset_ids, null);
-    const candidates = Array.isArray(saved)
-      ? saved
-      : [
-          ...(snapshot.commits[row.run_id]?.generated_asset_ids || []),
-          ...mediaIds(row.tail_media),
-          ...mediaIds(row.handover_media)
-        ];
+    if (Array.isArray(saved)) {
+      const ids = [
+        ...new Set(saved.filter((id) => typeof id === "string" && permittedIds.has(id)))
+      ];
+      result.set(row.run_id, ids);
+      continue;
+    }
+
+    // Legacy row without explicit generatedAssetIds: prefer this run's own tail/handover media first.
+    const ownMedia = [...mediaIds(row.tail_media), ...mediaIds(row.handover_media)];
+    const runCommitId = row.base_commit_id || row.run_id;
+    const runRevision = row.base_commit_id ? Number(row.expected_base_revision || 1) + 1 : 1;
+    const matchedCommit = snapshot.commits[runCommitId];
+    const commitMatchesRunRevision =
+      !!matchedCommit && Number(matchedCommit.revision || 1) === runRevision;
+
+    const candidates = [
+      ...ownMedia,
+      ...(commitMatchesRunRevision ? matchedCommit.generated_asset_ids || [] : [])
+    ];
     const ids = [...new Set(candidates.filter((id) => permittedIds.has(id)))];
-    if (ids.length) result.set(row.run_id, ids);
+    if (ids.length > 0 || commitMatchesRunRevision) {
+      result.set(row.run_id, ids);
+    }
   }
   for (const commit of Object.values(snapshot.commits)) {
-    if (result.has(commit.commit_id)) continue;
+    if (result.has(commit.commit_id) || seenPlanRunIds.has(commit.commit_id)) continue;
+    // Only backfill commit-level media when no plan row exists and commit is still at revision 1.
+    if (Number(commit.revision || 1) !== 1) continue;
     const ids = (commit.generated_asset_ids || []).filter((id) => permittedIds.has(id));
     if (ids.length) result.set(commit.commit_id, ids);
   }
@@ -3766,10 +3793,11 @@ export async function handleGetSessionRunResult(
   try {
     const lookup = env.DB.prepare(
       "SELECT run_id, commit_state, base_commit_id, expected_base_revision, tail_result_json, " +
+        " CASE WHEN json_valid(step_outputs_json) THEN json_extract(step_outputs_json, ?) END AS handover_media, " +
         " CASE WHEN json_valid(envelope_json) THEN json_extract(envelope_json, '$.instruction_payload') END AS user_prompt, CASE WHEN json_valid(envelope_json) THEN json_extract(envelope_json, '$.round_index') END AS round_index" +
         " FROM dag_run_plans WHERE user_id = ? AND session_id = ? AND " +
         (runId ? "run_id = ?" : "client_op_id = ?")
-    ).bind(session.userId, cleanId, lookupId);
+    ).bind(`$.${HANDOVER_KEY_MEDIA}`, session.userId, cleanId, lookupId);
     const readRun = () =>
       lookup.first<{
         run_id: string;
@@ -3779,6 +3807,7 @@ export async function handleGetSessionRunResult(
         round_index: number | null;
         user_prompt: string | null;
         tail_result_json: string | null;
+        handover_media: string | null;
       }>();
     let run = await readRun();
     let snapshot = await loadAuthoritativeSessionState(env, session.userId, cleanId);
@@ -3800,12 +3829,20 @@ export async function handleGetSessionRunResult(
       if (typeof tail?.finalOutput !== "string")
         return respond({ error: "run_result_unavailable" }, 503);
       const baseCommit = snapshot.commits[run.base_commit_id || run.run_id];
-      const exactRunCommit = !run.base_commit_id ? snapshot.commits[run.run_id] : undefined;
+      const runRevision = run.base_commit_id ? Number(run.expected_base_revision || 1) + 1 : 1;
+      const commitMatchesRunRevision =
+        !!baseCommit && Number(baseCommit.revision || 1) === runRevision;
+      const handoverMedia = safeJsonParse<MediaArtifact[]>(run.handover_media, []);
       const ids = new Set(
-        tail.generatedAssetIds ?? [
-          ...(exactRunCommit?.generated_asset_ids || []),
-          ...(tail.generatedMedia || []).map((asset) => asset.asset_id)
-        ]
+        Array.isArray(tail.generatedAssetIds)
+          ? tail.generatedAssetIds
+          : [
+              ...(tail.generatedMedia || []).map((asset) => asset?.asset_id),
+              ...(Array.isArray(handoverMedia)
+                ? handoverMedia.map((asset) => asset?.asset_id)
+                : []),
+              ...(commitMatchesRunRevision ? baseCommit.generated_asset_ids || [] : [])
+            ].filter((id): id is string => typeof id === "string" && id.length > 0)
       );
       const media = state.session_asset_ledger.filter(
         (asset) => asset.origin === "generated" && ids.has(asset.asset_id)
@@ -3815,7 +3852,7 @@ export async function handleGetSessionRunResult(
         run_id: run.run_id,
         base_run_id: run.base_commit_id || run.run_id,
         round_index: Number(run.round_index || baseCommit?.round_index || 1),
-        revision: run.base_commit_id ? Number(run.expected_base_revision || 1) + 1 : 1,
+        revision: runRevision,
         user_prompt: run.user_prompt,
         final_output: tail.finalOutput,
         generated_media: media,
@@ -3996,6 +4033,13 @@ export async function handleCommitSessionTurn(
           expected
         )) ?? undefined;
       if (!tailMedia) return Response.json({ error: "invalid_browser_media" }, { status: 422 });
+      const tailNodeId = tail ? tail.node_id || tail.role.role_id : undefined;
+      if (tailNodeId) {
+        tailMedia.producer_node_id = tailNodeId;
+      }
+      tailMedia.filename =
+        tailMedia.filename ||
+        `${tailMedia.asset_id}.${tailMedia.modality === "image" ? "png" : "wav"}`;
       phase1Bundle.generatedMedia.push(tailMedia);
     }
     const result = await commitAuthoritativeSessionTurn(env, {
@@ -4059,10 +4103,24 @@ export async function handleCommitSessionTurn(
       );
     }
 
-    return new Response(JSON.stringify(buildPublicSessionSnapshot(result.snapshot)), {
-      status: 200,
-      headers: { "Content-Type": "application/json" }
-    });
+    const committedGeneratedAssetIds = Array.from(
+      new Set(
+        [...(phase1Bundle.generatedMedia || []), ...(tailMedia ? [tailMedia] : [])]
+          .map((m) => m?.asset_id)
+          .filter((id): id is string => typeof id === "string" && id.length > 0)
+      )
+    );
+    return new Response(
+      JSON.stringify({
+        ...buildPublicSessionSnapshot(result.snapshot),
+        committed_run_id: runId,
+        committed_generated_asset_ids: committedGeneratedAssetIds
+      }),
+      {
+        status: 200,
+        headers: { "Content-Type": "application/json" }
+      }
+    );
   } catch (err: any) {
     const awaitingCommit = await markSessionAwaitingCommit(
       env,
@@ -4215,10 +4273,26 @@ export async function handleCommitRetrySessionTurn(
       );
     }
 
-    return new Response(JSON.stringify(buildPublicSessionSnapshot(result.snapshot)), {
-      status: 200,
-      headers: { "Content-Type": "application/json" }
-    });
+    const retryCommittedAssetIds = Array.isArray(plan.tailResultJson.generatedAssetIds)
+      ? plan.tailResultJson.generatedAssetIds.filter(
+          (id: unknown): id is string => typeof id === "string" && id.length > 0
+        )
+      : Array.isArray(plan.tailResultJson.generatedMedia)
+        ? plan.tailResultJson.generatedMedia
+            .map((m: any) => m?.asset_id)
+            .filter((id: unknown): id is string => typeof id === "string" && id.length > 0)
+        : [];
+    return new Response(
+      JSON.stringify({
+        ...buildPublicSessionSnapshot(result.snapshot),
+        committed_run_id: runId,
+        committed_generated_asset_ids: Array.from(new Set(retryCommittedAssetIds))
+      }),
+      {
+        status: 200,
+        headers: { "Content-Type": "application/json" }
+      }
+    );
   } catch (err: any) {
     console.error("[SessionState] handleCommitRetrySessionTurn failed:", err);
     return new Response(
