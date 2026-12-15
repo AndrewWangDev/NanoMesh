@@ -3826,16 +3826,26 @@ async function runUnitTests() {
   const appJsRaw = fs.readFileSync(path.resolve(process.cwd(), "public/app.js"), "utf8");
   const workspaceJs = fs.readFileSync(path.resolve("public/workspace-view.js"), "utf8");
   const dagEdgesJsForVm = fs.readFileSync(path.resolve("public/dag-edges.js"), "utf8");
+  const historyDagJsForVm = fs.readFileSync(path.resolve("public/history-dag.js"), "utf8");
   const rechargeSplitIdx = appJsRaw.indexOf("// --- Recharge & Redeem Modal Logic ---");
   assert.ok(rechargeSplitIdx > 0);
   const appJsMain = appJsRaw
     .slice(0, rechargeSplitIdx)
     .replace(/\r\n/g, "\n")
     .replace(/import\s*\{[\s\S]*?\}\s*from\s*['"][^'"]+['"];?/, "")
-    .replace(/import \{ createWorkspaceView \} from [^;]+;/, workspaceJs.replace(/^export /gm, ""))
+    .replace(
+      /import \{ createWorkspaceView \} from [^;]+;/,
+      workspaceJs
+        .replace(/import\s*\{[\s\S]*?\}\s*from\s*['"]\.\/history-dag\.js[^'"]*['"];?/, "")
+        .replace(/^export /gm, "")
+    )
     .replace(
       /import\s*\{[\s\S]*?\}\s*from\s*['"]\.\/dag-edges\.js[^'"]*['"];?/,
       dagEdgesJsForVm.replace(/^export /gm, "")
+    )
+    .replace(
+      /import\s*\{[\s\S]*?\}\s*from\s*['"]\.\/history-dag\.js[^'"]*['"];?/,
+      historyDagJsForVm.replace(/^export /gm, "")
     )
     .replace(
       "document.addEventListener('DOMContentLoaded', async () => {",
@@ -3866,6 +3876,32 @@ async function runUnitTests() {
       clearBrowserLocalNodeExecCache,
       rollbackStagedCanvasDraft,
       saveTraceToHistory,
+      workspaceView,
+      openCommitHistoryDag,
+      loadMoreHistoryPagesForPreview,
+      resetHistoryDagPreviewAndCache,
+      getHistoryDagPreviewState: () => ({ ...historyDagPreviewState }),
+      getSessionHistoryCache: () => _sessionHistoryCache,
+      seedSessionHistoryCache: (accountId, sessionId, payload) => {
+        window.historyAccountId = accountId;
+        window.chatSessionId = sessionId;
+        _sessionHistoryCache = mergeRoundsIntoHistoryCache(
+          createSessionHistoryCache(accountId, sessionId),
+          payload || {}
+        );
+      },
+      getLiveDagSnapshot: () => ({
+        activeDagNodes: JSON.parse(JSON.stringify(activeDagNodes || [])),
+        lastDagNodesToRender: JSON.parse(JSON.stringify(window.lastDagNodesToRender || [])),
+        lastDagOptions: JSON.parse(JSON.stringify(window.lastDagOptions || {})),
+        isEvidenceGroupCollapsed: window.isEvidenceGroupCollapsed,
+        isStackExpanded: window.isStackExpanded
+      }),
+      setLiveDagSnapshot: (nodes, opts) => {
+        activeDagNodes = JSON.parse(JSON.stringify(nodes || []));
+        window.lastDagNodesToRender = JSON.parse(JSON.stringify(nodes || []));
+        window.lastDagOptions = JSON.parse(JSON.stringify(opts || {}));
+      },
       getActiveDagRunId: () => window._activeDagRunId,
       getFirstSavedRoundCacheSize: () => _firstSavedRoundCache.size,
       getBrowserLocalNodeExecCacheSize: () => _browserLocalNodeExecCache.size,
@@ -6485,6 +6521,8 @@ async function runUnitTests() {
       indexHtmlSrc.includes(`/visualization.css?v=${appAssetVersion}`) &&
       freshAppJs.includes(`./workspace-view.js?v=${appAssetVersion}`) &&
       freshAppJs.includes(`./dag-edges.js?v=${appAssetVersion}`) &&
+      freshAppJs.includes(`./history-dag.js?v=${appAssetVersion}`) &&
+      workspaceJs.includes(`./history-dag.js?v=${appAssetVersion}`) &&
       indexHtmlSrc.includes(`/i18n-init.js?v=${appAssetVersion}`) &&
       loginHtmlSrc.includes(`/auth.js?v=${appAssetVersion}`) &&
       loginHtmlSrc.includes(`/i18n-init.js?v=${appAssetVersion}`) &&
@@ -8717,7 +8755,9 @@ async function runUnitTests() {
       createElementNS: (_ns: string, tag: string) => createRichNode(tag)
     };
     const treeModule = vm.runInNewContext(
-      `${wsSource.replace(/^export /gm, "")}\n({ buildSessionTreeModel, createWorkspaceView });`,
+      `${historyDagJsForVm.replace(/^export /gm, "")}\n${wsSource
+        .replace(/import\s*\{[\s\S]*?\}\s*from\s*['"]\.\/history-dag\.js[^'"]*['"];?/, "")
+        .replace(/^export /gm, "")}\n({ buildSessionTreeModel, createWorkspaceView });`,
       {
         document: treeDoc,
         window: { i18n: { getCompactIntentName: i18nApi.getCompactIntentName } },
@@ -9980,8 +10020,627 @@ async function runUnitTests() {
     "  ✓ Suite 34 (DAG Edge Asset Labeling Model, Projection, Disambiguation, Placement & Safety Guards): PASSED"
   );
 
+  // =========================================================================
+  // Suite 35: Historical Commit DAG Inspection, Revision Resolution & Live Return
+  // =========================================================================
+  console.log(
+    "\n[Suite 35] Testing Historical Commit DAG Resolution, Asset Lineage, Live Isolation & Pagination..."
+  );
+  {
+    const historyDagMod = vm.runInNewContext(
+      `${historyDagJsForVm.replace(/^export /gm, "")}\n({ isHistoryRoundFailed, createSessionHistoryCache, mergeRoundsIntoHistoryCache, resolveCommitHistoryRuns, resolveAssetOriginCommit });`,
+      {}
+    );
+    const {
+      isHistoryRoundFailed,
+      createSessionHistoryCache,
+      mergeRoundsIntoHistoryCache,
+      resolveCommitHistoryRuns,
+      resolveAssetOriginCommit
+    } = historyDagMod;
+
+    // 1. Pure history-dag.js revision matching, conflict preservation, and strict missing-revision guard
+    assert.equal(isHistoryRoundFailed({ isFastFailed: true }), true);
+    assert.equal(
+      isHistoryRoundFailed({ nodes: [{ role_id: "role_edge_firewall", status: "blocked" }] }),
+      true
+    );
+    assert.equal(
+      isHistoryRoundFailed({ nodes: [{ role_id: "role_writer", status: "done" }] }),
+      false
+    );
+
+    let cache = createSessionHistoryCache("acct_A", "sess_1");
+    const r1v1 = {
+      runId: "commit-r1",
+      baseRunId: "commit-r1",
+      roundIndex: 1,
+      revision: 1,
+      timestamp: 1000,
+      userPrompt: "Initial prompt",
+      assistantOutput: "v1 answer",
+      nodes: [{ node_id: "n1", role_id: "role_writer", status: "done" }]
+    };
+    const r1v2Cloud = {
+      runId: "run-r1-v2",
+      baseRunId: "commit-r1",
+      roundIndex: 1,
+      revision: 2,
+      timestamp: 2000,
+      userPrompt: "Initial prompt",
+      assistantOutput: "v2 cloud answer",
+      nodes: [
+        {
+          node_id: "n1",
+          role_id: "role_writer",
+          status: "done",
+          selected_model: { model_id: "m_cloud" }
+        }
+      ]
+    };
+    const r1v2Local = {
+      runId: "run-r1-v2",
+      baseRunId: "commit-r1",
+      roundIndex: 1,
+      revision: 2,
+      timestamp: 2050,
+      userPrompt: "Initial prompt",
+      assistantOutput: "v2 local conflict answer",
+      nodes: [
+        {
+          node_id: "n1",
+          role_id: "role_writer",
+          status: "done",
+          selected_model: { model_id: "m_local" }
+        }
+      ]
+    };
+    const r1v3Failed = {
+      runId: "run-r1-v3-fail",
+      baseRunId: "commit-r1",
+      roundIndex: 1,
+      revision: 3,
+      timestamp: 3000,
+      isFastFailed: true,
+      nodes: [{ node_id: "n1", role_id: "role_writer", status: "failed" }]
+    };
+
+    cache = mergeRoundsIntoHistoryCache(cache, {
+      rounds: [r1v2Cloud, r1v3Failed],
+      pendingEntries: [{ historyConflict: true, round: r1v2Local, conflictingCloudRound: null }],
+      nextBefore: "cursor-page-2",
+      replaceCursor: true,
+      markPageLoaded: true
+    });
+    assert.equal(cache.loadedPages, 1);
+    assert.equal(cache.nextBefore, "cursor-page-2");
+    assert.equal(cache.exhausted, false);
+
+    // Target revision = 2: picks exact v2 cloud as defaultRun, keeps local conflict + failed v3
+    const resV2 = resolveCommitHistoryRuns({ commitId: "commit-r1", revision: 2 }, cache);
+    assert.equal(resV2.missingExactRevision, false);
+    assert.equal(resV2.defaultRun?.runId, "run-r1-v2");
+    assert.equal(resV2.defaultRun?.isConflictCloud, true);
+    assert.equal(
+      resV2.conflictCopies.length,
+      2,
+      "Must preserve both cloud and local conflict copies"
+    );
+    assert.equal(resV2.candidates.length, 3, "Must list v2 cloud, v2 local, and failed v3");
+    assert.equal(resV2.candidates.find((c: any) => c.runId === "run-r1-v3-fail")?.failed, true);
+
+    // Target revision = 4 (not yet loaded): MUST NOT silently fall back to v2 or failed v3
+    const resV4Missing = resolveCommitHistoryRuns({ commitId: "commit-r1", revision: 4 }, cache);
+    assert.equal(resV4Missing.missingExactRevision, true);
+    assert.equal(resV4Missing.defaultRun, null);
+    assert.equal(resV4Missing.hasAnyRun, true);
+
+    // Cross-page merge adds v1 and deduplicates r1v2Cloud by runId
+    cache = mergeRoundsIntoHistoryCache(cache, {
+      rounds: [r1v1, r1v2Cloud],
+      nextBefore: null,
+      replaceCursor: true,
+      markPageLoaded: true
+    });
+    assert.equal(cache.loadedPages, 2);
+    assert.equal(cache.exhausted, true);
+    const resAfterPage2 = resolveCommitHistoryRuns({ commitId: "commit-r1", revision: 2 }, cache);
+    assert.equal(resAfterPage2.candidates.length, 4, "Page 2 adds v1 without duplicating v2");
+    assert.equal(resAfterPage2.candidates[0].runId, "commit-r1");
+    assert.equal(resAfterPage2.candidates[0].revision, 1);
+
+    // 1b. Offline 409 conflict after local-only save MUST NOT fabricate a cloud copy
+    let offlineCache = createSessionHistoryCache("acct_offline", "sess_offline");
+    const localUnsyncedRound = {
+      runId: "run-offline-1",
+      baseRunId: "run-offline-1",
+      roundIndex: 1,
+      revision: 1,
+      timestamp: 5000,
+      userPrompt: "Offline prompt",
+      assistantOutput: "Local output",
+      nodes: [{ node_id: "n_local", role_id: "role_writer", status: "completed", duration_ms: 40 }]
+    };
+    offlineCache = mergeRoundsIntoHistoryCache(offlineCache, {
+      rounds: [localUnsyncedRound],
+      source: "local"
+    });
+    // Simulate JSON.parse copy coming back from localStorage after 409 + offline reconcile failure
+    const localConflictFromStorage = JSON.parse(JSON.stringify(localUnsyncedRound));
+    offlineCache = mergeRoundsIntoHistoryCache(offlineCache, {
+      pendingEntries: [
+        { historyConflict: true, round: localConflictFromStorage, conflictingCloudRound: null }
+      ],
+      source: "local"
+    });
+    const resOfflineConflict = resolveCommitHistoryRuns(
+      { commitId: "run-offline-1", revision: 1 },
+      offlineCache
+    );
+    assert.equal(
+      resOfflineConflict.candidates.length,
+      1,
+      "Offline 409 without a fetched cloud copy must not fabricate a second cloud candidate"
+    );
+    assert.equal(resOfflineConflict.candidates[0].isConflictLocal, true);
+    assert.equal(resOfflineConflict.candidates[0].isConflictCloud, false);
+    assert.equal(resOfflineConflict.conflictCopies.length, 1);
+
+    // Once a genuine cloud round later arrives, both conflict_cloud and conflict_local appear
+    const realCloudRound = {
+      runId: "run-offline-1",
+      baseRunId: "run-offline-1",
+      roundIndex: 1,
+      revision: 1,
+      timestamp: 4900,
+      userPrompt: "Offline prompt",
+      assistantOutput: "Cloud authoritative output",
+      nodes: [{ node_id: "n_cloud", role_id: "role_writer", status: "completed", duration_ms: 35 }]
+    };
+    offlineCache = mergeRoundsIntoHistoryCache(offlineCache, {
+      rounds: [realCloudRound],
+      source: "cloud"
+    });
+    const resReconciledConflict = resolveCommitHistoryRuns(
+      { commitId: "run-offline-1", revision: 1 },
+      offlineCache
+    );
+    assert.equal(resReconciledConflict.candidates.length, 2);
+    assert.equal(resReconciledConflict.conflictCopies.length, 2);
+    assert.equal(resReconciledConflict.defaultRun?.isConflictCloud, true);
+    assert.equal(
+      resReconciledConflict.defaultRun?.round.assistantOutput,
+      "Cloud authoritative output"
+    );
+
+    // 2. Confirmed-only asset origin trace (never guesses by filename or branch head)
+    const gsForTrace = {
+      commits: {
+        c1: { commit_id: "c1", round_index: 1, revision: 1, branch_id: "main", source_refs: [] },
+        c2: {
+          commit_id: "c2",
+          round_index: 2,
+          revision: 1,
+          branch_id: "b1",
+          source_refs: [
+            { asset_id: "a_ref", commit_id: "c1", bind_mode: "MOUNT" },
+            { asset_id: "a_dropped", commit_id: "c1", bind_mode: "DROP" }
+          ]
+        }
+      },
+      assetVault: {
+        a_vault: { asset_id: "a_vault", filename: "doc.pdf", introducedCommitId: "c1" },
+        a_ghost: { asset_id: "a_ghost", filename: "doc.pdf", introducedCommitId: "missing-commit" },
+        a_unknown: { asset_id: "a_unknown", filename: "doc.pdf" }
+      }
+    };
+    const traceRef = resolveAssetOriginCommit("a_ref", "c2", null, gsForTrace);
+    assert.equal(traceRef?.commitId, "c1");
+    assert.equal(traceRef?.source, "source_ref");
+    const traceDropped = resolveAssetOriginCommit("a_dropped", "c2", null, gsForTrace);
+    assert.equal(traceDropped, null, "DROP source_ref must not be treated as active origin");
+    const traceVault = resolveAssetOriginCommit("a_vault", "c2", null, gsForTrace);
+    assert.equal(traceVault?.commitId, "c1");
+    assert.equal(traceVault?.source, "asset_vault");
+    assert.equal(
+      resolveAssetOriginCommit("a_vault", "c1", null, gsForTrace),
+      null,
+      "Self-commit origin must return null"
+    );
+    assert.equal(
+      resolveAssetOriginCommit("a_ghost", "c2", null, gsForTrace),
+      null,
+      "Origin commit missing from gs.commits must return null"
+    );
+    assert.equal(
+      resolveAssetOriginCommit("a_unknown", "c2", null, gsForTrace),
+      null,
+      "Unconfirmed asset must never guess origin by filename"
+    );
+
+    // 3. VM state-machine invariants: live execution isolation, paused pagination, stale response drop, account reset
+    const testApi = vmSandbox.window._testApi;
+    assert.ok(testApi, "Suite 24 VM _testApi must be initialized");
+
+    const liveNodesBefore = [
+      {
+        node_id: "live_n1",
+        role_id: "role_writer",
+        role_name: "Writer",
+        status: "running",
+        selected_model: { model_id: "m_live", model_name: "LiveModel" }
+      }
+    ];
+    const liveOptsBefore = { intentState: "NEW_TOPIC", userPrompt: "Live running prompt" };
+    testApi.setLiveDagSnapshot(liveNodesBefore, liveOptsBefore);
+    testApi.setWorkflowExecutionLocked(true);
+
+    const commit1Row = {
+      commitId: "hist-c1",
+      roundIndex: 1,
+      revision: 2,
+      branchId: "main",
+      intent: "NEW_TOPIC",
+      summary: "Historical round 1",
+      _rawCommit: { commit_id: "hist-c1", round_index: 1, revision: 2, branch_id: "main" }
+    };
+    const commit2Row = {
+      commitId: "hist-c2",
+      roundIndex: 2,
+      revision: 1,
+      branchId: "main",
+      intent: "FOLLOWUP",
+      summary: "Historical round 2",
+      _rawCommit: { commit_id: "hist-c2", round_index: 2, revision: 1, branch_id: "main" }
+    };
+    vmSandbox.window.gitState = {
+      activeBranchId: "main",
+      activeCommitId: "hist-c2",
+      branches: { main: { branch_id: "main", head_commit_id: "hist-c2" } },
+      commits: {
+        "hist-c1": commit1Row._rawCommit,
+        "hist-c2": commit2Row._rawCommit
+      },
+      assetVault: {}
+    };
+    testApi.workspaceView.sync(vmSandbox.window.gitState, {
+      sessionId: "sess_live",
+      hasHistory: true
+    });
+
+    // Seed cache with only v1 of hist-c1 while nextBefore cursor is still open
+    testApi.seedSessionHistoryCache("acct_vm", "sess_live", {
+      rounds: [
+        {
+          runId: "hist-c1",
+          baseRunId: "hist-c1",
+          roundIndex: 1,
+          revision: 1,
+          timestamp: 1000,
+          userPrompt: "Old prompt",
+          nodes: [{ node_id: "h1", role_id: "role_writer", status: "done" }]
+        }
+      ],
+      nextBefore: "cursor-2",
+      replaceCursor: true,
+      markPageLoaded: true
+    });
+
+    const fetchesBeforeExecPreview = capturedFetches.length;
+    await testApi.openCommitHistoryDag(commit1Row);
+    assert.equal(testApi.workspaceView.getViewMode(), "history_dag");
+    assert.equal(
+      testApi.getHistoryDagPreviewState().paginationPaused,
+      true,
+      "Cross-page pagination must pause while live workflow is executing"
+    );
+    assert.equal(
+      capturedFetches.length,
+      fetchesBeforeExecPreview,
+      "Opening historical DAG during live execution must emit zero network requests"
+    );
+    assert.deepEqual(
+      JSON.parse(JSON.stringify(testApi.getLiveDagSnapshot().activeDagNodes)),
+      liveNodesBefore,
+      "Historical DAG inspection must never mutate activeDagNodes"
+    );
+    assert.deepEqual(
+      JSON.parse(JSON.stringify(testApi.getLiveDagSnapshot().lastDagNodesToRender)),
+      liveNodesBefore,
+      "Historical DAG inspection must never mutate lastDagNodesToRender"
+    );
+
+    // Unlocking live execution while staying in history_dag must clear stale paginationPaused without auto-fetching
+    const fetchesBeforeUnlock = capturedFetches.length;
+    testApi.setWorkflowExecutionLocked(false);
+    assert.equal(testApi.workspaceView.getViewMode(), "history_dag");
+    assert.equal(
+      testApi.getHistoryDagPreviewState().paginationPaused,
+      false,
+      "Unlocking live execution while in history_dag must clear stale paginationPaused"
+    );
+    assert.equal(
+      capturedFetches.length,
+      fetchesBeforeUnlock,
+      "Clearing paginationPaused on unlock must not auto-trigger network pagination"
+    );
+
+    // Manually selecting an older revision when target revision is still missing must retain notice & load_more action
+    await testApi.openCommitHistoryDag(commit1Row, {
+      preferCandidateKey: "hist-c1::normal",
+      autoLoadPages: false
+    });
+    const histNoticeEl = vmSandbox.document.getElementById("history-dag-notice");
+    assert.equal(
+      histNoticeEl.hidden,
+      false,
+      "Missing target revision notice must stay visible after manually selecting an older revision"
+    );
+    const hasLoadMoreBtn = (histNoticeEl.children || []).some(
+      (child: any) => child?.className === "history-dag-action-btn"
+    );
+    assert.equal(
+      hasLoadMoreBtn,
+      true,
+      "Load older history page button must remain accessible while inspecting an older revision"
+    );
+
+    // Failed non-firewall historical run must mark failed nodes as error (not completed/Wait) and sink not completed
+    testApi.seedSessionHistoryCache("acct_vm", "sess_live", {
+      rounds: [
+        {
+          runId: "hist-c1",
+          baseRunId: "hist-c1",
+          roundIndex: 1,
+          revision: 1,
+          timestamp: 1000,
+          isFastFailed: true,
+          userPrompt: "Failed run prompt",
+          nodes: [
+            {
+              node_id: "n_ok",
+              role_id: "role_vision",
+              status: "completed",
+              duration_ms: 80,
+              depends_on: ["__ORIGIN__"]
+            },
+            {
+              node_id: "n_fail_no_ms",
+              role_id: "role_writer",
+              status: "failed",
+              depends_on: ["n_ok"]
+            },
+            {
+              node_id: "n_fail_with_ms",
+              role_id: "role_coder",
+              status: "error",
+              duration_ms: 120,
+              depends_on: ["n_ok"]
+            }
+          ]
+        }
+      ],
+      nextBefore: null,
+      replaceCursor: true,
+      markPageLoaded: true
+    });
+    await testApi.openCommitHistoryDag(commit1Row, {
+      preferCandidateKey: "hist-c1::normal",
+      autoLoadPages: false
+    });
+    const histNodesHtml = String(
+      vmSandbox.document.getElementById("history-dag-nodes-container")?.innerHTML || ""
+    );
+    assert.ok(
+      histNodesHtml.includes('id="hist-dag-node-n_fail_no_ms"') &&
+        /dag-work-node error"[^>]*id="hist-dag-node-n_fail_no_ms"/.test(histNodesHtml),
+      "Failed historical node without duration_ms must have error class, not completed"
+    );
+    assert.ok(
+      /dag-work-node error"[^>]*id="hist-dag-node-n_fail_with_ms"/.test(histNodesHtml),
+      "Failed historical node with duration_ms must have error class, not completed"
+    );
+    assert.equal(
+      /id="hist-dag-node-meta-n_fail_no_ms">([^<]*)(Wait|待执行)/.test(histNodesHtml),
+      false,
+      "Failed historical node without duration_ms must not display Wait/待执行"
+    );
+    assert.equal(
+      /dag-sink-anchor[^"]*completed[^"]*"[^>]*id="hist-dag-sink-anchor"/.test(histNodesHtml),
+      false,
+      "Failed historical run must not mark sink anchor as completed"
+    );
+
+    // Re-lock and verify returning to live workflow emits zero requests and preserves lock
+    testApi.setWorkflowExecutionLocked(true);
+    const fetchesBeforeReturn = capturedFetches.length;
+    testApi.workspaceView.showHistoryDag(false);
+    assert.equal(testApi.workspaceView.getViewMode(), "workflow");
+    assert.equal(capturedFetches.length, fetchesBeforeReturn);
+    assert.equal(
+      testApi.getState().isWorkflowExecuting,
+      true,
+      "Live execution lock must remain intact"
+    );
+
+    // Now unlock live execution and test cross-page pagination + out-of-order delayed response drop
+    testApi.seedSessionHistoryCache("acct_vm", "sess_live", {
+      rounds: [
+        {
+          runId: "hist-c1",
+          baseRunId: "hist-c1",
+          roundIndex: 1,
+          revision: 1,
+          timestamp: 1000,
+          userPrompt: "Old prompt",
+          nodes: [{ node_id: "h1", role_id: "role_writer", status: "done" }]
+        }
+      ],
+      nextBefore: "cursor-2",
+      replaceCursor: true,
+      markPageLoaded: true
+    });
+    testApi.setWorkflowExecutionLocked(false);
+    let resolvePageReq!: (val: any) => void;
+    let historyPageCalls = 0;
+    const prevCustomFetch = customFetchHandler;
+    customFetchHandler = async (url: string) => {
+      if (url.includes("/api/history?sessionId=sess_live")) {
+        historyPageCalls++;
+        return await new Promise((resolve) => {
+          resolvePageReq = resolve;
+        });
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ "content-type": "application/json" }),
+        json: async () => ({})
+      };
+    };
+
+    const slowPreviewPromise = testApi.openCommitHistoryDag(commit1Row);
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(
+      historyPageCalls,
+      1,
+      "Idle preview with missing exact revision should fetch next page"
+    );
+
+    // Rapidly click commit 2 (already cached) before commit 1's page fetch resolves
+    testApi.seedSessionHistoryCache("acct_vm", "sess_live", {
+      rounds: [
+        {
+          runId: "hist-c2",
+          baseRunId: "hist-c2",
+          roundIndex: 2,
+          revision: 1,
+          timestamp: 2000,
+          userPrompt: "Commit 2 prompt",
+          nodes: [{ node_id: "h2", role_id: "role_writer", status: "done" }]
+        }
+      ],
+      nextBefore: null,
+      replaceCursor: true,
+      markPageLoaded: true
+    });
+    await testApi.openCommitHistoryDag(commit2Row);
+    assert.equal(testApi.getHistoryDagPreviewState().commitId, "hist-c2");
+
+    // Resolve stale delayed page response for commit 1 — must be dropped without overwriting commit 2
+    resolvePageReq({
+      ok: true,
+      status: 200,
+      headers: new Headers({ "content-type": "application/json" }),
+      json: async () => ({
+        rounds: [
+          {
+            runId: "hist-c1-v2",
+            baseRunId: "hist-c1",
+            roundIndex: 1,
+            revision: 2,
+            timestamp: 1500,
+            nodes: [{ node_id: "h1v2", role_id: "role_writer", status: "done" }]
+          }
+        ],
+        nextBefore: null
+      })
+    });
+    await slowPreviewPromise;
+    assert.equal(
+      testApi.getHistoryDagPreviewState().commitId,
+      "hist-c2",
+      "Stale delayed history pagination response must never overwrite latest commit preview"
+    );
+
+    // Account switch / reset clears session cache and exits history_dag
+    testApi.resetToRootInterface();
+    assert.equal(testApi.workspaceView.getViewMode(), "workflow");
+    assert.equal(testApi.getSessionHistoryCache(), null, "Reset must clear session history cache");
+    assert.equal(testApi.getHistoryDagPreviewState().commitId, null);
+    customFetchHandler = prevCustomFetch;
+
+    // 4. Static DOM, i18n parity, and XSS-safe DOM guards for Batch 5
+    for (const requiredId of [
+      "history-dag-container",
+      "history-dag-banner",
+      "history-dag-revisions",
+      "history-dag-canvas-container",
+      "history-dag-svg-canvas",
+      "history-dag-nodes-container",
+      "history-dag-edge-labels-layer",
+      "history-dag-edge-popover",
+      "history-dag-back-live",
+      "history-dag-back-tree",
+      "history-dag-locate-current",
+      "history-dag-locate-msg"
+    ]) {
+      assert.ok(
+        indexHtmlSrc.includes(`id="${requiredId}"`),
+        `index.html must mount #${requiredId}`
+      );
+    }
+
+    const i18nModB5 = vm.runInNewContext(
+      i18nJsSrc.replace(/^export /gm, "") + "\n({ translations });",
+      { window: {} }
+    );
+    const histKeysZh = Object.keys(i18nModB5.translations.zh).filter((k) =>
+      k.startsWith("workspace.history_dag.")
+    );
+    const histKeysEn = Object.keys(i18nModB5.translations.en).filter((k) =>
+      k.startsWith("workspace.history_dag.")
+    );
+    assert.ok(
+      histKeysZh.length >= 20,
+      "Must provide complete localized workspace.history_dag.* keys"
+    );
+    assert.deepEqual(
+      histKeysZh.sort(),
+      histKeysEn.sort(),
+      "zh and en workspace.history_dag.* i18n keys must match symmetrically"
+    );
+
+    assert.equal(
+      historyDagJsForVm.includes("innerHTML"),
+      false,
+      "public/history-dag.js must never use innerHTML"
+    );
+    assert.equal(
+      workspaceJs.includes("innerHTML"),
+      false,
+      "public/workspace-view.js must never use innerHTML"
+    );
+    const renderHistoryDagStart = freshAppJs.indexOf("function renderHistoryDagView(");
+    const renderHistoryDagEnd = freshAppJs.indexOf(
+      "async function openCommitHistoryDag(",
+      renderHistoryDagStart
+    );
+    assert.ok(renderHistoryDagStart > 0 && renderHistoryDagEnd > renderHistoryDagStart);
+    const renderHistoryDagBlock = freshAppJs.slice(renderHistoryDagStart, renderHistoryDagEnd);
+    assert.equal(
+      renderHistoryDagBlock.includes("innerHTML"),
+      false,
+      "renderHistoryDagView must render untrusted metadata via textContent only, never innerHTML"
+    );
+    const resetHistStart = freshAppJs.indexOf("function resetHistoryDagPreviewAndCache(");
+    const resetHistEnd = freshAppJs.indexOf(
+      "const workspaceView = createWorkspaceView(",
+      resetHistStart
+    );
+    assert.ok(resetHistStart > 0 && resetHistEnd > resetHistStart);
+    assert.equal(
+      freshAppJs.slice(resetHistStart, resetHistEnd).includes("innerHTML"),
+      false,
+      "resetHistoryDagPreviewAndCache must use replaceChildren() instead of innerHTML"
+    );
+  }
+  console.log(
+    "  ✓ Suite 35 (Historical Commit DAG Resolution, Asset Lineage, Live Isolation, Pagination & Safety Guards): PASSED"
+  );
+
   console.log("\n==================================================");
-  console.log("   🎉 ALL 34 UNIT TEST SUITES PASSED (100%)!      ");
+  console.log("   🎉 ALL 35 UNIT TEST SUITES PASSED (100%)!      ");
   console.log("==================================================");
 }
 

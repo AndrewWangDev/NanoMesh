@@ -1,4 +1,5 @@
 // Presentation only. Keep the live DAG mounted while its stream or local worker runs.
+import { resolveAssetOriginCommit } from './history-dag.js?v=20261215-views';
 
 const LANE_PALETTE_SIZE = 6;
 const GRAPH_PAD_X = 18;
@@ -605,12 +606,13 @@ function buildRefEdgePath(edge, graphWidth, refIndex) {
   return `M ${fromX} ${fromY} C ${fromX} ${midY}, ${toX} ${midY}, ${toX} ${toY}`;
 }
 
-export function createWorkspaceView(t, redrawWorkflow, closeInspector) {
+export function createWorkspaceView(t, redrawWorkflow, closeInspector, callbacks = {}) {
   const pane = document.getElementById('workbench-canvas-pane');
   const switcher = document.getElementById('workspace-view-switcher');
   const workflow = document.getElementById('view-workflow');
   const tree = document.getElementById('view-session-tree');
   const panel = document.getElementById('session-tree-container');
+  const historyPanel = document.getElementById('history-dag-container');
   const count = document.getElementById('session-tree-count');
   const list = document.getElementById('session-branch-heads');
   const locateBtn = document.getElementById('session-tree-locate-current');
@@ -621,8 +623,10 @@ export function createWorkspaceView(t, redrawWorkflow, closeInspector) {
     .map(id => document.getElementById(id));
 
   let followup = false;
+  let viewMode = 'workflow'; // 'workflow' | 'tree' | 'history_dag'
   let selectedCommitId = null;
   let followCurrent = true;
+  let lastGs = null;
   let lastModel = buildSessionTreeModel(null);
   let lastLegacyConfirmedTurns = 0;
   let renderedDom = {
@@ -695,26 +699,54 @@ export function createWorkspaceView(t, redrawWorkflow, closeInspector) {
     }
   }
 
-  function showTree(visible) {
-    if (visible && switcher.hidden) return;
-    if (visible) closeInspector();
-    const returningToWorkflow = !visible && !panel.hidden;
-    panel.hidden = !visible;
-    for (const element of liveElements) {
-      if (element) element.inert = visible;
+  function setViewMode(nextMode, { redrawLive = true } = {}) {
+    const targetMode =
+      nextMode === 'tree' || nextMode === 'history_dag' ? nextMode : 'workflow';
+    if (targetMode !== 'workflow' && switcher.hidden) return;
+    if (targetMode === 'history_dag' && !historyPanel) return;
+
+    const prevMode = viewMode;
+    if (targetMode !== 'workflow') closeInspector();
+    if (prevMode === 'history_dag' && targetMode !== 'history_dag') {
+      if (typeof callbacks?.onExitHistoryDag === 'function') {
+        callbacks.onExitHistoryDag({ nextMode: targetMode });
+      }
     }
-    pane.classList.toggle('show-session-tree', visible);
-    workflow.setAttribute('aria-pressed', String(!visible));
-    tree.setAttribute('aria-pressed', String(visible));
-    if (visible && followCurrent && selectedCommitId) {
+
+    viewMode = targetMode;
+    const isTree = targetMode === 'tree';
+    const isHistoryDag = targetMode === 'history_dag';
+    const hideLive = isTree || isHistoryDag;
+
+    panel.hidden = !isTree;
+    if (historyPanel) historyPanel.hidden = !isHistoryDag;
+    for (const element of liveElements) {
+      if (element) element.inert = hideLive;
+    }
+    pane.classList.toggle('show-session-tree', isTree);
+    pane.classList.toggle('show-history-dag', isHistoryDag);
+    workflow.setAttribute('aria-pressed', String(!hideLive));
+    tree.setAttribute('aria-pressed', String(isTree));
+
+    if (isTree && followCurrent && selectedCommitId) {
       const entry = renderedDom.rowEntries.get(selectedCommitId);
       if (entry) scrollRowIntoGraphView(entry.row, entry.btn);
     }
-    if (returningToWorkflow) requestAnimationFrame(redrawWorkflow);
+    if (targetMode === 'workflow' && prevMode !== 'workflow' && redrawLive) {
+      requestAnimationFrame(redrawWorkflow);
+    }
   }
 
-  workflow.onclick = () => showTree(false);
-  tree.onclick = () => showTree(true);
+  function showTree(visible) {
+    setViewMode(visible ? 'tree' : 'workflow');
+  }
+
+  function showHistoryDag(visible) {
+    setViewMode(visible ? 'history_dag' : 'workflow');
+  }
+
+  workflow.onclick = () => setViewMode('workflow');
+  tree.onclick = () => setViewMode('tree');
 
   function getIntentLabel(intentOp) {
     if (!intentOp) return '';
@@ -1187,7 +1219,7 @@ export function createWorkspaceView(t, redrawWorkflow, closeInspector) {
     graphWrap.appendChild(stage);
   }
 
-  function appendAssetSection(container, titleText, assets, model) {
+  function appendAssetSection(container, titleText, assets, model, row) {
     const section = document.createElement('div');
     section.className = 'tree-detail-section';
     const heading = document.createElement('h4');
@@ -1205,7 +1237,35 @@ export function createWorkspaceView(t, redrawWorkflow, closeInspector) {
       for (const asset of assets) {
         const li = document.createElement('li');
         li.dataset.assetId = asset.assetId;
-        li.textContent = formatAssetLabel(asset, model);
+        const origin =
+          row && lastGs
+            ? resolveAssetOriginCommit(asset.assetId, row.commitId, row, lastGs)
+            : null;
+        if (origin && model.rowById.has(origin.commitId)) {
+          const wrap = document.createElement('div');
+          wrap.className = 'tree-detail-asset-row';
+          const labelSpan = document.createElement('span');
+          labelSpan.className = 'tree-detail-asset-label';
+          labelSpan.textContent = formatAssetLabel(asset, model);
+          wrap.appendChild(labelSpan);
+
+          const traceBtn = document.createElement('button');
+          traceBtn.type = 'button';
+          traceBtn.className = 'tree-asset-trace-btn';
+          traceBtn.dataset.originCommitId = origin.commitId;
+          traceBtn.dataset.assetId = asset.assetId;
+          traceBtn.textContent =
+            origin.roundIndex !== null
+              ? t('workspace.tree.trace_origin_round', { round: origin.roundIndex })
+              : t('workspace.tree.trace_origin');
+          traceBtn.onclick = () => {
+            selectCommit(origin.commitId, { scroll: true, focus: true });
+          };
+          wrap.appendChild(traceBtn);
+          li.appendChild(wrap);
+        } else {
+          li.textContent = formatAssetLabel(asset, model);
+        }
         ul.appendChild(li);
       }
       section.appendChild(ul);
@@ -1266,6 +1326,35 @@ export function createWorkspaceView(t, redrawWorkflow, closeInspector) {
     readonlyNote.className = 'tree-detail-readonly';
     readonlyNote.textContent = t('workspace.tree.readonly_hint');
     header.appendChild(readonlyNote);
+
+    if (
+      typeof callbacks?.onInspectCommitWorkflow === 'function' ||
+      typeof callbacks?.onLocateCommitMessage === 'function'
+    ) {
+      const actionBar = document.createElement('div');
+      actionBar.className = 'tree-detail-actions';
+      if (typeof callbacks?.onInspectCommitWorkflow === 'function') {
+        const inspectBtn = document.createElement('button');
+        inspectBtn.type = 'button';
+        inspectBtn.className = 'tree-detail-action-btn is-primary';
+        inspectBtn.dataset.action = 'inspect-workflow';
+        inspectBtn.dataset.commitId = row.commitId;
+        inspectBtn.textContent = t('workspace.tree.view_workflow');
+        inspectBtn.onclick = () => callbacks.onInspectCommitWorkflow(row);
+        actionBar.appendChild(inspectBtn);
+      }
+      if (typeof callbacks?.onLocateCommitMessage === 'function') {
+        const locateMsgBtn = document.createElement('button');
+        locateMsgBtn.type = 'button';
+        locateMsgBtn.className = 'tree-detail-action-btn';
+        locateMsgBtn.dataset.action = 'locate-message';
+        locateMsgBtn.dataset.commitId = row.commitId;
+        locateMsgBtn.textContent = t('workspace.tree.locate_message');
+        locateMsgBtn.onclick = () => callbacks.onLocateCommitMessage(row);
+        actionBar.appendChild(locateMsgBtn);
+      }
+      header.appendChild(actionBar);
+    }
     detailEl.appendChild(header);
 
     // Core metadata
@@ -1413,9 +1502,9 @@ export function createWorkspaceView(t, redrawWorkflow, closeInspector) {
     detailEl.appendChild(refSec);
 
     // Three asset buckets (overlap allowed, each deduplicated by asset_id)
-    appendAssetSection(detailEl, t('workspace.tree.assets_mounted'), row.mountedAssets, model);
-    appendAssetSection(detailEl, t('workspace.tree.assets_introduced'), row.introducedAssets, model);
-    appendAssetSection(detailEl, t('workspace.tree.assets_generated'), row.generatedAssets, model);
+    appendAssetSection(detailEl, t('workspace.tree.assets_mounted'), row.mountedAssets, model, row);
+    appendAssetSection(detailEl, t('workspace.tree.assets_introduced'), row.introducedAssets, model, row);
+    appendAssetSection(detailEl, t('workspace.tree.assets_generated'), row.generatedAssets, model, row);
 
     // Row anomalies
     if (row.anomalies.length > 0) {
@@ -1447,6 +1536,7 @@ export function createWorkspaceView(t, redrawWorkflow, closeInspector) {
   }
 
   function sync(gs, options) {
+    lastGs = gs && typeof gs === 'object' ? gs : null;
     const model = buildSessionTreeModel(gs);
     lastModel = model;
     if (options && typeof options === 'object' && 'legacyConfirmedTurns' in options) {
@@ -1478,7 +1568,7 @@ export function createWorkspaceView(t, redrawWorkflow, closeInspector) {
       if (graphWrap) graphWrap.replaceChildren();
       if (detailEl) detailEl.replaceChildren();
       if (locateBtn) locateBtn.disabled = true;
-      showTree(false);
+      setViewMode('workflow', { redrawLive: false });
       return;
     }
 
@@ -1539,8 +1629,31 @@ export function createWorkspaceView(t, redrawWorkflow, closeInspector) {
 
   return {
     sync,
+    showTree,
+    showHistoryDag,
+    getViewMode() {
+      return viewMode;
+    },
+    getCommitRow(commitId) {
+      return commitId ? lastModel.rowById.get(commitId) || null : null;
+    },
+    getCurrentCommitRow() {
+      return lastModel.currentCommitId ? lastModel.rowById.get(lastModel.currentCommitId) || null : null;
+    },
+    selectAndShowCommit(commitId, options = {}) {
+      if (!commitId || !lastModel.rowById.has(commitId)) return false;
+      setViewMode('tree');
+      selectCommit(commitId, { scroll: true, focus: true, ...options });
+      return true;
+    },
+    locateCurrentInTree() {
+      if (!lastModel.currentCommitId) return false;
+      setViewMode('tree');
+      selectCommit(lastModel.currentCommitId, { scroll: true, focus: true, followCurrent: true });
+      return true;
+    },
     beginRun(gs, isCanvasRun, options) {
-      showTree(false);
+      setViewMode('workflow', { redrawLive: false });
       const committedCount = buildSessionTreeModel(gs).rows.length;
       followup = !isCanvasRun && committedCount === 1;
       sync(gs, options);
@@ -1552,10 +1665,12 @@ export function createWorkspaceView(t, redrawWorkflow, closeInspector) {
     reset() {
       selectedCommitId = null;
       followCurrent = true;
+      lastGs = null;
       lastLegacyConfirmedTurns = 0;
       lastModel = buildSessionTreeModel(null);
       clearRenderedDom();
       if (panel) panel.scrollTop = 0;
+      setViewMode('workflow', { redrawLive: false });
       sync(null);
     }
   };

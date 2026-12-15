@@ -12,6 +12,12 @@ import {
   formatEdgeTooltipSummary,
   computeEdgeLabelPlacement
 } from './dag-edges.js?v=20261215-views';
+import {
+  createSessionHistoryCache,
+  mergeRoundsIntoHistoryCache,
+  resolveCommitHistoryRuns,
+  resolveAssetOriginCommit
+} from './history-dag.js?v=20261215-views';
 
 function localToast(message, type = 'error') {
   const container = document.getElementById('toast-container');
@@ -589,24 +595,152 @@ window.openSettingsModal = function(tabName = 'account') {
 };
 
 document.addEventListener('DOMContentLoaded', async () => {
-  let _dagConnectorRefreshRaf = null;
-  let _activeDagEdgeMap = new Map();
-  let _openDagEdgeKey = null;
-  let _openDagEdgeMode = null; // 'pinned' | 'preview' | null
-  let _openDagEdgeAnchorEl = null;
-  let _dagEdgeHoverOpenTimer = null;
-  let _dagEdgeHoverCloseTimer = null;
-  let _isRestoringEdgeFocus = false;
-  let _lastCanvasScrollSize = { w: 0, h: 0 };
+  function createDagSurfaceState(config) {
+    return {
+      ...config,
+      connectorRefreshRaf: null,
+      retryScheduled: false,
+      edgeMap: new Map(),
+      openEdgeKey: null,
+      openEdgeMode: null, // 'pinned' | 'preview' | null
+      openAnchorEl: null,
+      hoverOpenTimer: null,
+      hoverCloseTimer: null,
+      isRestoringEdgeFocus: false,
+      lastCanvasScrollSize: { w: 0, h: 0 },
+      nodes: [],
+      options: {},
+      activeRunId: '',
+      generatedAssets: [],
+      commitId: null,
+      evidenceGroupCollapsed: false,
+      stackExpanded: false
+    };
+  }
 
-  const workspaceView = createWorkspaceView(t, () => scheduleDagConnectorsRefresh(), () => {
-    // Inputs are saved on input/change. Dismissing the inspector here must not
-    // trigger the document click handler's write-back of an untouched node.
-    document.getElementById('node-inspector-popover').style.display = 'none';
-    document.getElementById('macro-dropdown').style.display = 'none';
-    currentInspectedNodeRoleId = null;
-    closeDagEdgePopover();
+  const liveDagSurface = createDagSurfaceState({
+    id: 'live',
+    readOnly: false,
+    canvasId: 'dag-canvas-container',
+    nodesId: 'dag-nodes-container',
+    svgId: 'dag-svg-canvas',
+    labelsId: 'dag-edge-labels-layer',
+    popoverId: 'dag-edge-popover',
+    idPrefix: 'dag',
+    markerPrefix: 'dag-arrow'
   });
+
+  const historyDagSurface = createDagSurfaceState({
+    id: 'history',
+    readOnly: true,
+    canvasId: 'history-dag-canvas-container',
+    nodesId: 'history-dag-nodes-container',
+    svgId: 'history-dag-svg-canvas',
+    labelsId: 'history-dag-edge-labels-layer',
+    popoverId: 'history-dag-edge-popover',
+    idPrefix: 'hist-dag',
+    markerPrefix: 'hist-dag-arrow'
+  });
+
+  let _sessionHistoryCache = null;
+  let _historyDagRequestSeq = 0;
+  let _locatedFlashTimer = null;
+  let _currentActiveUserRowId = null;
+  const historyDagPreviewState = {
+    commitId: null,
+    selectedCandidateKey: null,
+    loading: false,
+    paginationPaused: false,
+    lastResolution: null
+  };
+
+  function getOrCreateSessionHistoryCache(accountId, sessionId) {
+    if (!accountId || !sessionId) return null;
+    if (
+      _sessionHistoryCache &&
+      _sessionHistoryCache.accountId === accountId &&
+      _sessionHistoryCache.sessionId === sessionId
+    ) {
+      return _sessionHistoryCache;
+    }
+    _sessionHistoryCache = createSessionHistoryCache(accountId, sessionId);
+    return _sessionHistoryCache;
+  }
+
+  function resetHistoryDagPreviewAndCache({ clearCache = false } = {}) {
+    _historyDagRequestSeq++;
+    closeDagEdgePopoverForSurface(historyDagSurface, false);
+    if (historyDagSurface.connectorRefreshRaf !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(historyDagSurface.connectorRefreshRaf);
+      historyDagSurface.connectorRefreshRaf = null;
+    }
+    historyDagSurface.retryScheduled = false;
+    historyDagSurface.nodes = [];
+    historyDagSurface.options = {};
+    historyDagSurface.activeRunId = '';
+    historyDagSurface.generatedAssets = [];
+    historyDagSurface.commitId = null;
+    historyDagSurface.evidenceGroupCollapsed = false;
+    historyDagSurface.stackExpanded = false;
+    historyDagSurface.edgeMap = new Map();
+    historyDagPreviewState.commitId = null;
+    historyDagPreviewState.selectedCandidateKey = null;
+    historyDagPreviewState.loading = false;
+    historyDagPreviewState.paginationPaused = false;
+    historyDagPreviewState.lastResolution = null;
+
+    const histNodes = document.getElementById(historyDagSurface.nodesId);
+    if (histNodes) histNodes.replaceChildren();
+    const histSvg = document.getElementById(historyDagSurface.svgId);
+    if (histSvg) histSvg.replaceChildren();
+    const histLabels = document.getElementById(historyDagSurface.labelsId);
+    if (histLabels) histLabels.replaceChildren();
+    const histEmpty = document.getElementById('history-dag-empty');
+    if (histEmpty) {
+      histEmpty.replaceChildren();
+      histEmpty.hidden = true;
+    }
+    const histNotice = document.getElementById('history-dag-notice');
+    if (histNotice) {
+      histNotice.replaceChildren();
+      histNotice.hidden = true;
+    }
+    const histRevs = document.getElementById('history-dag-revisions');
+    if (histRevs) {
+      histRevs.replaceChildren();
+      histRevs.hidden = true;
+    }
+
+    if (clearCache) {
+      _sessionHistoryCache = null;
+    }
+  }
+
+  const workspaceView = createWorkspaceView(
+    t,
+    () => scheduleDagConnectorsRefresh(),
+    () => {
+      // Inputs are saved on input/change. Dismissing the inspector here must not
+      // trigger the document click handler's write-back of an untouched node.
+      document.getElementById('node-inspector-popover').style.display = 'none';
+      document.getElementById('macro-dropdown').style.display = 'none';
+      currentInspectedNodeRoleId = null;
+      closeDagEdgePopover();
+    },
+    {
+      onInspectCommitWorkflow: (commitRow) => {
+        void openCommitHistoryDag(commitRow);
+      },
+      onLocateCommitMessage: (commitRow) => {
+        locateCommitMessageInStream(commitRow);
+      },
+      onExitHistoryDag: () => {
+        _historyDagRequestSeq++;
+        closeDagEdgePopoverForSurface(historyDagSurface, false);
+        historyDagPreviewState.loading = false;
+      }
+    }
+  );
   let restoredLegacyConfirmedTurns = 0;
   const _browserLocalNodeExecCache = new Map();
   const _firstSavedRoundCache = new Map();
@@ -943,6 +1077,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             if (window.historyAccountId !== data.user_id) {
               window.historyAccountId = null;
               restoredLegacyConfirmedTurns = 0;
+              resetHistoryDagPreviewAndCache({ clearCache: true });
               workspaceView.reset();
               resetRunTrackingCaches({ clearFirstSaved: true });
               if (typeof window.resetLedgerCache === 'function') window.resetLedgerCache();
@@ -1008,6 +1143,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   document.getElementById('logout-btn')?.addEventListener('click', async () => {
     window.historyAccountId = null;
     restoredLegacyConfirmedTurns = 0;
+    resetHistoryDagPreviewAndCache({ clearCache: true });
     workspaceView.reset();
     resetRunTrackingCaches({ clearFirstSaved: true });
     if (typeof window.resetLedgerCache === 'function') window.resetLedgerCache();
@@ -1041,6 +1177,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     } else {
       window.historyAccountId = null;
       restoredLegacyConfirmedTurns = 0;
+      resetHistoryDagPreviewAndCache({ clearCache: true });
       workspaceView.reset();
       resetRunTrackingCaches({ clearFirstSaved: true });
       if (typeof window.resetLedgerCache === 'function') window.resetLedgerCache();
@@ -2230,6 +2367,19 @@ document.addEventListener('DOMContentLoaded', async () => {
       }
       if (inputArea) inputArea.classList.remove('is-locked-input');
       if (typeof updateRerouteButtonState === 'function') updateRerouteButtonState();
+      if (
+        workspaceView.getViewMode() === 'history_dag' &&
+        historyDagPreviewState.commitId &&
+        historyDagPreviewState.paginationPaused
+      ) {
+        historyDagPreviewState.paginationPaused = false;
+        const row = workspaceView.getCommitRow(historyDagPreviewState.commitId);
+        if (row) {
+          const res = resolveCommitHistoryRuns(row, _sessionHistoryCache);
+          historyDagPreviewState.lastResolution = res;
+          renderHistoryDagView(row, res);
+        }
+      }
     }
   }
 
@@ -2321,6 +2471,8 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   function resetToRootInterface() {
     restoredLegacyConfirmedTurns = 0;
+    _currentActiveUserRowId = null;
+    resetHistoryDagPreviewAndCache({ clearCache: true });
     workspaceView.reset();
     // 1. Abort active execution if running
     pendingDownloadCancellation = null;
@@ -2616,8 +2768,9 @@ document.addEventListener('DOMContentLoaded', async () => {
         previousSessionId !== window.chatSessionId || window.isWorkflowExecuting) return;
     const pending = readPendingHistoryRuns(accountId, sessionId);
     const cachedCloud = pending.filter(item => item.conflictingCloudRound).map(item => item.conflictingCloudRound);
+    const cloudRounds = [...(Array.isArray(page?.rounds) ? page.rounds : []), ...cachedCloud];
     const rounds = mergeHistoryRounds(page?.rounds, [...cachedCloud, ...(record.rounds || []), ...pending.map(item => item.round)]);
-    restoreConversationFromHistory({ ...record, rounds }, snapshot, page ? page.nextBefore : false);
+    restoreConversationFromHistory({ ...record, rounds }, snapshot, page ? page.nextBefore : false, pending, cloudRounds);
     for (const item of pending.filter(entry => entry.historyConflict)) {
       const button = document.createElement('button');
       button.className = 'top-action-btn';
@@ -2724,6 +2877,15 @@ document.addEventListener('DOMContentLoaded', async () => {
         const scroll = document.getElementById('chat-messages');
         const previousHeight = scroll?.scrollHeight || 0;
         const nextRecord = { ...record, rounds: mergeHistoryRounds(page.rounds, record.rounds) };
+        const activeCache = getOrCreateSessionHistoryCache(accountId, sessionId);
+        if (activeCache) {
+          _sessionHistoryCache = mergeRoundsIntoHistoryCache(activeCache, {
+            rounds: page.rounds || [],
+            nextBefore: page.nextBefore,
+            replaceCursor: true,
+            markPageLoaded: true
+          });
+        }
         container.replaceChildren();
         const { historyMediaEntries } = renderHistoryRounds(container, historyDisplayRounds(nextRecord));
         renderHistoryMedia(historyMediaEntries, snapshot?.session_asset_ledger || [],
@@ -3633,6 +3795,16 @@ document.addEventListener('DOMContentLoaded', async () => {
         );
       }
     }
+    // Keep the (accountId, sessionId)-scoped in-memory read cache up to date for read-only history DAG inspection.
+    if (sessionId === window.chatSessionId) {
+      const liveCache = getOrCreateSessionHistoryCache(accountId, sessionId);
+      if (liveCache) {
+        _sessionHistoryCache = mergeRoundsIntoHistoryCache(liveCache, {
+          rounds: [finalRound],
+          source: 'local'
+        });
+      }
+    }
     // The outbox is keyed per run so separate tabs never replace each other's pending rounds.
     void syncSaveHistoryToCloud({ ...item, round: finalRound }, accountId);
     try {
@@ -3813,6 +3985,8 @@ document.addEventListener('DOMContentLoaded', async () => {
       const userRow = document.createElement('div');
       userRow.className = 'chat-msg-row user';
       userRow.id = 'user-row-' + baseRound.runId;
+      userRow.dataset.runId = baseRound.runId || '';
+      userRow.dataset.baseRunId = baseRound.baseRunId || baseRound.runId || '';
 
       let intentPillHtml = '';
       if (baseRound.intentState) {
@@ -3878,6 +4052,8 @@ document.addEventListener('DOMContentLoaded', async () => {
         assistantRow.className = 'chat-msg-row assistant';
         const assistantId = 'assistant-msg-' + rnd.runId;
         assistantRow.id = assistantId;
+        assistantRow.dataset.runId = rnd.runId || '';
+        assistantRow.dataset.baseRunId = rnd.baseRunId || baseRound.runId || '';
 
       let stepsHtml = '';
       const sanitizeStepHtml = (rawHtml) => {
@@ -4001,9 +4177,11 @@ document.addEventListener('DOMContentLoaded', async () => {
     return { roundGroups, historyMediaEntries };
   }
 
-  function restoreConversationFromHistory(record, snapshot = null, before = null) {
+  function restoreConversationFromHistory(record, snapshot = null, before = null, pendingEntries = null, cloudRounds = null) {
     if (!record) return;
     restoredLegacyConfirmedTurns = 0;
+    _currentActiveUserRowId = null;
+    resetHistoryDagPreviewAndCache({ clearCache: true });
     workspaceView.reset();
 
     // 1. Abort any currently running chat stream
@@ -4066,6 +4244,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         intentState: lastRound.intentState || null,
         isFirewall: nodesToRender.some(n => n.role_id === 'role_edge_firewall'),
         isUnreachable: nodesToRender.some(n => n.role_id === 'role_unreachable'),
+        isFailed: isRoundFailed(lastRound),
         isHistory: true
       });
       // Ensure curves are drawn across animation frames after history snapshot loads
@@ -4103,6 +4282,48 @@ document.addEventListener('DOMContentLoaded', async () => {
         ? successfulGroupsCount
         : (before && successfulGroupsCount >= 1 && latestRoundIndex >= 2 ? latestRoundIndex : successfulGroupsCount);
     window.chatSessionId = record.sessionId || record.id;
+    if (window.historyAccountId && window.chatSessionId) {
+      const pendingForCache = Array.isArray(pendingEntries)
+        ? pendingEntries
+        : readPendingHistoryRuns(window.historyAccountId, window.chatSessionId);
+      const baseCache = createSessionHistoryCache(window.historyAccountId, window.chatSessionId);
+      if (Array.isArray(cloudRounds)) {
+        const withCloud = mergeRoundsIntoHistoryCache(baseCache, {
+          rounds: cloudRounds,
+          source: 'cloud',
+          nextBefore: before,
+          replaceCursor: true,
+          markPageLoaded: before !== false
+        });
+        _sessionHistoryCache = mergeRoundsIntoHistoryCache(withCloud, {
+          rounds: rawRounds,
+          pendingEntries: pendingForCache,
+          source: 'local'
+        });
+      } else {
+        const localOnlyPendingIds = new Set(
+          pendingForCache
+            .filter(entry => entry?.round?.runId && !entry.conflictingCloudRound)
+            .map(entry => entry.round.runId)
+        );
+        const inferredCloudRounds =
+          before === false
+            ? []
+            : rawRounds.filter(r => !r?.runId || !localOnlyPendingIds.has(r.runId));
+        const withCloud = mergeRoundsIntoHistoryCache(baseCache, {
+          rounds: inferredCloudRounds,
+          source: 'cloud',
+          nextBefore: before,
+          replaceCursor: true,
+          markPageLoaded: before !== false
+        });
+        _sessionHistoryCache = mergeRoundsIntoHistoryCache(withCloud, {
+          rounds: rawRounds,
+          pendingEntries: pendingForCache,
+          source: 'local'
+        });
+      }
+    }
     window.chatRoundIndex = Number(lastRound.roundIndex) || successfulGroupsCount || roundGroups.size;
     window.lastRoundSummary = lastRound.assistantOutput ? lastRound.assistantOutput.slice(0, 4000) : '';
     window.currentDagBaseSummary = window.lastRoundSummary;
@@ -4290,20 +4511,37 @@ document.addEventListener('DOMContentLoaded', async () => {
   window.isStackExpanded = false;
 
   function renderDagNodesWithAnchors(nodesToRender, options = {}) {
-    window.lastDagNodesToRender = nodesToRender;
-    window.lastDagOptions = options;
-    const nodesContainer = document.getElementById('dag-nodes-container');
+    return renderDagNodesForSurface(liveDagSurface, nodesToRender, options);
+  }
+
+  function renderDagNodesForSurface(surface, nodesToRender, options = {}) {
+    const isReadOnly = Boolean(surface.readOnly);
+    const p = surface.idPrefix || 'dag';
+    if (!isReadOnly) {
+      window.lastDagNodesToRender = nodesToRender;
+      window.lastDagOptions = options;
+    } else {
+      surface.nodes = Array.isArray(nodesToRender) ? nodesToRender : [];
+      surface.options = options || {};
+    }
+    const nodesContainer = document.getElementById(surface.nodesId);
     if (!nodesContainer) return;
 
     const isFirewall = options.isFirewall || false;
     const isUnreachable = options.isUnreachable || false;
-    const intentState = options.intentState || window.currentRoundIntentState || null;
-    const promptText = options.prompt || window.lastUserPrompt || '';
-    const assets = options.assets || (window.activeRoundPayload && window.activeRoundPayload.files) || [];
+    const intentState = isReadOnly
+      ? (options.intentState || null)
+      : (options.intentState || window.currentRoundIntentState || null);
+    const promptText = isReadOnly
+      ? (options.prompt || '')
+      : (options.prompt || window.lastUserPrompt || '');
+    const assets = isReadOnly
+      ? (options.assets || [])
+      : (options.assets || (window.activeRoundPayload && window.activeRoundPayload.files) || []);
     const isEn = (typeof getLocale === 'function' ? getLocale() : 'zh') === 'en';
 
-    // State C: Smooth Canvas Sweep Transition
-    if (options.doSweep) {
+    // State C: Smooth Canvas Sweep Transition (live surface only)
+    if (!isReadOnly && options.doSweep) {
       nodesContainer.classList.add('dag-sweep-exit');
       setTimeout(() => {
         nodesContainer.classList.remove('dag-sweep-exit');
@@ -4322,7 +4560,6 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     let inventoryItemsHtml = '';
     if (isStateA) {
-      // State A: Local tweak on previous output. Raw media was stripped, consuming previous text context (0 image tokens)
       const textDocItems = (assets || []).filter(a => a.modality === 'text' || a.modality === 'text_doc').map(f => {
         const sizeStr = formatFileSize(f.size);
         return `
@@ -4343,7 +4580,6 @@ document.addEventListener('DOMContentLoaded', async () => {
         ${textDocItems}
       `;
     } else if (isStateB && hasSupplements) {
-      // State B with supplemented assets: Fusion of previous context + new media!
       const assetCards = (assets || []).map(f => {
         const sizeStr = formatFileSize(f.size);
         const isImg = f.previewUrl || (f.type && f.type.startsWith('image/')) || f.modality === 'image';
@@ -4393,7 +4629,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
 
     const originAnchorHtml = `
-      <div class="dag-origin-anchor ${intentState === 'REBIND_ROOT' ? 'origin-rebind-active' : ''}" id="dag-origin-anchor" title="${isEn ? 'Origin Input Payload (Immutable)' : '初始输入载荷清单 (不可修改既定事实)'}">
+      <div class="dag-origin-anchor ${intentState === 'REBIND_ROOT' ? 'origin-rebind-active' : ''}" id="${p}-origin-anchor" title="${isEn ? 'Origin Input Payload (Immutable)' : '初始输入载荷清单 (不可修改既定事实)'}">
         <div class="origin-header">
           <span class="origin-title">
             <span>📥</span>
@@ -4413,56 +4649,58 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     // 2. Build Work Nodes
     let workNodesHtml = '';
+    const metaIdPrefix = isReadOnly ? `${p}-meta-` : 'node-meta-';
+    const modelLabelIdPrefix = isReadOnly ? `${p}-model-label-` : 'node-model-label-';
     if (isFirewall) {
       workNodesHtml = `
-        <div class="dag-node-card dag-work-node is-firewall" id="dag-node-role_edge_firewall" data-role-id="role_edge_firewall">
+        <div class="dag-node-card dag-work-node is-firewall" id="${p}-node-role_edge_firewall" data-role-id="role_edge_firewall">
           <span class="dag-blocked-stamp">🛑 BLOCKED</span>
           <div class="node-card-header">
             <span class="node-card-title">
               <span class="status-dot"></span>
               ${isEn ? 'Edge Firewall' : '边界防御网关'}
             </span>
-            <span class="node-card-meta" id="node-meta-role_edge_firewall">${isEn ? 'BLOCKED' : '拦截阻断'}</span>
+            <span class="node-card-meta" id="${metaIdPrefix}role_edge_firewall">${isEn ? 'BLOCKED' : '拦截阻断'}</span>
           </div>
           <div class="dag-consumption-receipt font-mono">
             ↳ ${isEn ? 'Safety audit: Request Terminated' : '安全审计阻断：执行已终止'}
           </div>
-          <div class="node-card-model" id="node-model-label-role_edge_firewall">
+          <div class="node-card-model" id="${modelLabelIdPrefix}role_edge_firewall">
             🛡️ ${isEn ? 'Edge Security Firewall' : '边界防御网关'}
           </div>
         </div>
       `;
     } else if (isUnreachable) {
       workNodesHtml = `
-        <div class="dag-node-card dag-work-node is-unreachable" id="dag-node-role_unreachable" data-role-id="role_unreachable">
+        <div class="dag-node-card dag-work-node is-unreachable" id="${p}-node-role_unreachable" data-role-id="role_unreachable">
           <span class="dag-zero-cost-stamp">0 ⚡ 零消耗</span>
           <div class="node-card-header">
             <span class="node-card-title">
               <span class="status-dot"></span>
               ${isEn ? 'Capability Boundary' : '意图不可达'}
             </span>
-            <span class="node-card-meta" id="node-meta-role_unreachable">0ms</span>
+            <span class="node-card-meta" id="${metaIdPrefix}role_unreachable">0ms</span>
           </div>
           <div class="dag-consumption-receipt font-mono">
             ↳ ${isEn ? '0 Tokens Consumed · Fast-Failed' : '零消耗快速熔断 · 未扣除算力'}
           </div>
-          <div class="node-card-model" id="node-model-label-role_unreachable">
+          <div class="node-card-model" id="${modelLabelIdPrefix}role_unreachable">
             ∅ ${isEn ? 'Capability Boundary' : '能力边界拦截'}
           </div>
         </div>
       `;
     } else {
-      const isExecuting = !!(window.isWorkflowExecuting || isWorkflowExecuting);
-      const isStateA = intentState === 'ANCHOR_TAIL';
-      const consecutiveA = window.stateAConsecutiveCount || 0;
-      const shouldCollapse = isStateA && consecutiveA >= 2 && !window.isStackExpanded;
+      const isExecuting = isReadOnly ? false : !!(window.isWorkflowExecuting || isWorkflowExecuting);
+      const consecutiveA = isReadOnly ? 0 : (window.stateAConsecutiveCount || 0);
+      const isStackExpanded = isReadOnly ? Boolean(surface.stackExpanded) : Boolean(window.isStackExpanded);
+      const shouldCollapse = !isReadOnly && isStateA && consecutiveA >= 2 && !isStackExpanded;
 
       let collapseCardHtml = '';
       const nodesArray = nodesToRender || [];
 
       if (shouldCollapse && nodesArray.length > 1) {
         collapseCardHtml = `
-          <div class="dag-stack-collapse-card" id="dag-stack-collapse" title="${isEn ? 'Click to expand historical revisions' : '点击展开前序历史修正'}">
+          <div class="dag-stack-collapse-card" id="${p}-stack-collapse" title="${isEn ? 'Click to expand historical revisions' : '点击展开前序历史修正'}">
             <span>🗂️</span>
             <span>${isEn ? `${consecutiveA} Revisions Folded` : `${consecutiveA} 次历史修正已折叠`}</span>
           </div>
@@ -4473,21 +4711,28 @@ document.addEventListener('DOMContentLoaded', async () => {
         const nodeKey = n.node_id || n.role_id;
         const isNodeFirewall = (n.role_id === 'role_edge_firewall') || n.status === 'blocked';
         const isNodeUnreachable = (n.role_id === 'role_unreachable') || n.status === 'unreachable';
-        const isPending = !isNodeFirewall && !isNodeUnreachable && window.pendingModifiedRoleIds && window.pendingModifiedRoleIds.has(nodeKey);
-        const isCached = !isNodeFirewall && !isNodeUnreachable && !isPending && (!!n.cache_hit || !!n.perceptual_cache_hit);
-        const isGhost = isStateA && idx < nodesArray.length - 1;
+        const isNodeFailed = !isNodeFirewall && !isNodeUnreachable && (n.status === 'failed' || n.status === 'error');
+        const isPending = !isReadOnly && !isNodeFirewall && !isNodeUnreachable && !isNodeFailed && window.pendingModifiedRoleIds && window.pendingModifiedRoleIds.has(nodeKey);
+        const isCached = !isNodeFirewall && !isNodeUnreachable && !isNodeFailed && !isPending && (!!n.cache_hit || !!n.perceptual_cache_hit);
+        const isGhost = !isReadOnly && isStateA && idx < nodesArray.length - 1;
         const isParallelCapable = !!n.parallel_group;
-        const isWaiting = !isCached && !n.duration_ms && n.status !== 'completed' && isExecuting && Array.isArray(n.depends_on) && n.depends_on.some(d => d !== '__ORIGIN__');
+        const isWaiting = !isReadOnly && !isCached && !isNodeFailed && !n.duration_ms && n.status !== 'completed' && isExecuting && Array.isArray(n.depends_on) && n.depends_on.some(d => d !== '__ORIGIN__');
 
         let stampHtml = '';
         let cardClasses = 'dag-node-card dag-work-node';
         if (n.is_reducer && n.stage_group === 'reducer_merge') cardClasses += ' is-reducer-card';
         if (isWaiting) cardClasses += ' is-waiting-resource';
-        let metaText = isCached ? '⚡ 0ms' : (n.duration_ms ? `${n.duration_ms}ms` : (isWaiting ? (isEn ? 'Waiting' : '等待资源') : (isEn ? 'Wait' : '待执行')));
+        let metaText = isNodeFailed
+          ? (n.duration_ms ? `${n.duration_ms}ms · ${isEn ? 'Failed' : '失败'}` : (isEn ? 'Failed' : '执行失败'))
+          : isCached
+            ? '⚡ 0ms'
+            : (n.duration_ms ? `${n.duration_ms}ms` : (isWaiting ? (isEn ? 'Waiting' : '等待资源') : (isEn ? 'Wait' : '待执行')));
 
         if (isPending) {
           cardClasses += ' is-pending';
           stampHtml = `<span class="dag-node-pending-stamp">${isEn ? 'Pending' : '待更新 (Pending)'}</span>`;
+        } else if (isNodeFailed) {
+          cardClasses += ' error';
         } else if (isCached) {
           cardClasses += ' cached';
           stampHtml = '<span class="dag-cache-hit-stamp">⚡ HIT</span>';
@@ -4499,7 +4744,6 @@ document.addEventListener('DOMContentLoaded', async () => {
           cardClasses += ' is-ghost-card';
         }
 
-        // Concise truthful node status cue (asset flow lives on the directed arrows)
         let receiptText = '';
         if (n.cache_source === 'deterministic_cache') {
           receiptText = t('dag.card.status_l2');
@@ -4532,19 +4776,19 @@ document.addEventListener('DOMContentLoaded', async () => {
         const depsJson = escapeHtml(JSON.stringify(n.depends_on || []));
         const safeNodeKey = escapeHtml(nodeKey);
         return `
-          <div class="${cardClasses}" id="dag-node-${safeNodeKey}" data-node-id="${safeNodeKey}" data-role-id="${escapeHtml(n.role_id)}" data-stage-group="${escapeHtml(n.stage_group || '')}" data-depends-on="${depsJson}" ${shouldCollapse && isGhost ? 'style="display:none;"' : ''}>
+          <div class="${cardClasses}" id="${p}-node-${safeNodeKey}" data-node-id="${safeNodeKey}" data-role-id="${escapeHtml(n.role_id)}" data-stage-group="${escapeHtml(n.stage_group || '')}" data-depends-on="${depsJson}" ${shouldCollapse && isGhost ? 'style="display:none;"' : ''}>
             ${stampHtml}
             <div class="node-card-header">
               <span class="node-card-title">
                 <span class="status-dot"></span>
                 ${escapeHtml(displayName || n.role_id)}${stateTagHtml}
               </span>
-              <span class="node-card-meta" id="node-meta-${safeNodeKey}">${escapeHtml(metaText)}</span>
+              <span class="node-card-meta" id="${metaIdPrefix}${safeNodeKey}">${escapeHtml(metaText)}</span>
             </div>
             <div class="dag-consumption-receipt font-mono" title="↳ ${escapeHtml(receiptText)}">
               ↳ ${escapeHtml(receiptText)}
             </div>
-            <div class="node-card-model" id="node-model-label-${safeNodeKey}">
+            <div class="node-card-model" id="${modelLabelIdPrefix}${safeNodeKey}">
               ${modelIcon} ${escapeHtml(modelName)}
             </div>
             ${microBadgeHtml}
@@ -4558,18 +4802,18 @@ document.addEventListener('DOMContentLoaded', async () => {
       const useTopologicalGrouping = prepNodes.length > 1 || reducerNodes.length > 0;
 
       if (useTopologicalGrouping) {
-        const canvasContainerEl = document.getElementById('dag-canvas-container');
+        const canvasContainerEl = document.getElementById(surface.canvasId);
         const isNarrow = !!(canvasContainerEl && canvasContainerEl.clientWidth > 0 && canvasContainerEl.clientWidth < 760);
-        const isCollapsed = !!window.isEvidenceGroupCollapsed;
+        const isCollapsed = isReadOnly ? Boolean(surface.evidenceGroupCollapsed) : Boolean(window.isEvidenceGroupCollapsed);
         const prepCardsHtml = prepNodes.map((n, idx) => buildWorkNodeCardHtml(n, idx)).join('');
         const reducerHtml = reducerNodes.map((n, idx) => buildWorkNodeCardHtml(n, prepNodes.length + idx)).join('');
         const synthHtml = synthNodes.map((n, idx) => buildWorkNodeCardHtml(n, prepNodes.length + reducerNodes.length + idx)).join('');
 
         const prepGroupHtml = `
-          <div class="dag-stage-group is-evidence-prep ${isNarrow ? 'is-narrow-stack' : ''} ${isCollapsed ? 'is-collapsed' : ''}" id="dag-group-evidence-prep" data-stage-group="evidence_prep" data-depends-on='["__ORIGIN__"]'>
-            <div class="dag-stage-group-header" id="dag-group-prep-toggle" title="${isEn ? 'Toggle Evidence Prep details' : '展开/折叠证据准备细节'}">
+          <div class="dag-stage-group is-evidence-prep ${isNarrow ? 'is-narrow-stack' : ''} ${isCollapsed ? 'is-collapsed' : ''}" id="${p}-group-evidence-prep" data-stage-group="evidence_prep" data-depends-on='["__ORIGIN__"]'>
+            <div class="dag-stage-group-header" id="${p}-group-prep-toggle" title="${isEn ? 'Toggle Evidence Prep details' : '展开/折叠证据准备细节'}">
               <span>🗂️ ${isEn ? `Evidence Prep (${prepNodes.length})` : `证据准备 (${prepNodes.length}路)`} ${isCollapsed ? '▸' : '▾'}</span>
-              <span class="dag-stage-group-summary" id="dag-group-prep-status">${isEn ? 'Ready' : '拓扑就绪'}</span>
+              <span class="dag-stage-group-summary" id="${p}-group-prep-status">${isEn ? 'Ready' : '拓扑就绪'}</span>
             </div>
             <div class="dag-stage-group-children">
               ${prepCardsHtml}
@@ -4583,13 +4827,21 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
 
     // 3. Build Output Sink Anchor
-    const isExecuting = !!(window.isWorkflowExecuting || isWorkflowExecuting);
+    const isExecuting = isReadOnly ? false : !!(window.isWorkflowExecuting || isWorkflowExecuting);
     const isFirewallOrUnreachable = isFirewall || isUnreachable;
-    const allWorkDone = !isFirewallOrUnreachable && nodesToRender && nodesToRender.length > 0 && nodesToRender.every(n => n.status === 'completed' || n.duration_ms || n.cache_hit);
-    const isSinkCompleted = !isExecuting && !isFirewallOrUnreachable && (options.isHistory || allWorkDone);
+    const isFailedRun =
+      Boolean(options.isFailed) ||
+      (Array.isArray(nodesToRender) && nodesToRender.some(n => n?.status === 'failed' || n?.status === 'error'));
+    const allWorkDone =
+      !isFirewallOrUnreachable &&
+      !isFailedRun &&
+      nodesToRender &&
+      nodesToRender.length > 0 &&
+      nodesToRender.every(n => n.status === 'completed' || n.duration_ms || n.cache_hit);
+    const isSinkCompleted = !isExecuting && !isFirewallOrUnreachable && !isFailedRun && (options.isHistory || allWorkDone);
 
     const sinkAnchorHtml = `
-      <div class="dag-sink-anchor ${isExecuting ? 'is-executing' : ''} ${isSinkCompleted ? 'completed' : ''}" id="dag-sink-anchor" title="${isEn ? 'Final Convergence: Render to terminal stream' : '终局汇聚：平滑渲染至终端对话流'}">
+      <div class="dag-sink-anchor ${isExecuting ? 'is-executing' : ''} ${isSinkCompleted ? 'completed' : ''}" id="${p}-sink-anchor" title="${isEn ? 'Final Convergence: Render to terminal stream' : '终局汇聚：平滑渲染至终端对话流'}">
         <span class="sink-funnel-icon">➔</span>
         <span class="sink-label">${isEn ? 'Terminal Stream' : '渲染至终端'}</span>
       </div>
@@ -4597,60 +4849,78 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     nodesContainer.innerHTML = originAnchorHtml + workNodesHtml + sinkAnchorHtml;
 
-    // Bind evidence prep group expand/collapse toggle
-    const prepToggleBtn = document.getElementById('dag-group-prep-toggle');
+    // Bind evidence prep group expand/collapse toggle (surface-scoped)
+    const prepToggleBtn = document.getElementById(`${p}-group-prep-toggle`);
     if (prepToggleBtn) {
       prepToggleBtn.onclick = (e) => {
         e.stopPropagation();
-        window.isEvidenceGroupCollapsed = !window.isEvidenceGroupCollapsed;
-        const grp = document.getElementById('dag-group-evidence-prep');
-        if (grp) grp.classList.toggle('is-collapsed', !!window.isEvidenceGroupCollapsed);
+        let nextCollapsed;
+        if (isReadOnly) {
+          surface.evidenceGroupCollapsed = !surface.evidenceGroupCollapsed;
+          nextCollapsed = surface.evidenceGroupCollapsed;
+        } else {
+          window.isEvidenceGroupCollapsed = !window.isEvidenceGroupCollapsed;
+          nextCollapsed = !!window.isEvidenceGroupCollapsed;
+        }
+        const grp = document.getElementById(`${p}-group-evidence-prep`);
+        if (grp) grp.classList.toggle('is-collapsed', nextCollapsed);
         const label = prepToggleBtn.querySelector('span');
         if (label) {
           const count = nodesContainer.querySelectorAll('.dag-stage-group .dag-work-node').length;
-          label.textContent = `🗂️ ${isEn ? `Evidence Prep (${count})` : `证据准备 (${count}路)`} ${window.isEvidenceGroupCollapsed ? '▸' : '▾'}`;
+          label.textContent = `🗂️ ${isEn ? `Evidence Prep (${count})` : `证据准备 (${count}路)`} ${nextCollapsed ? '▸' : '▾'}`;
         }
-        closeDagEdgePopover();
-        scheduleDagConnectorsRefresh();
+        closeDagEdgePopoverForSurface(surface);
+        scheduleDagConnectorsRefreshForSurface(surface);
       };
     }
 
     // Bind stack collapse card toggle
-    const collapseBtn = document.getElementById('dag-stack-collapse');
+    const collapseBtn = document.getElementById(`${p}-stack-collapse`);
     if (collapseBtn) {
       collapseBtn.onclick = (e) => {
         e.stopPropagation();
-        window.isStackExpanded = !window.isStackExpanded;
-        renderDagNodesWithAnchors(nodesToRender, options);
+        if (isReadOnly) {
+          surface.stackExpanded = !surface.stackExpanded;
+        } else {
+          window.isStackExpanded = !window.isStackExpanded;
+        }
+        renderDagNodesForSurface(surface, nodesToRender, options);
       };
     }
 
-    // Bind click on work nodes to open Node Inspector
+    // Bind click on work nodes to open Node Inspector ONLY on the live interactive surface
+    if (!isReadOnly) {
       nodesContainer.querySelectorAll('.dag-work-node').forEach(card => {
-      card.onclick = (e) => {
-        e.stopPropagation();
-        if (window.isWorkflowExecuting || window.isAwaitingCommitResolution) return;
-        const nodeId = card.getAttribute('data-node-id');
-        const roleId = card.getAttribute('data-role-id');
-        if (roleId === 'role_edge_firewall' || roleId === 'role_unreachable' || roleId === 'role_branch_clarification' || roleId === 'role_evidence_reducer' || roleId === 'role_doc_reader') return;
-        const nodeData = findActiveDagNode(activeDagNodes, { nodeId, roleId });
-        if (nodeData) openNodeInspector(card, nodeData);
-      };
-    });
+        card.onclick = (e) => {
+          e.stopPropagation();
+          if (window.isWorkflowExecuting || window.isAwaitingCommitResolution) return;
+          const nodeId = card.getAttribute('data-node-id');
+          const roleId = card.getAttribute('data-role-id');
+          if (roleId === 'role_edge_firewall' || roleId === 'role_unreachable' || roleId === 'role_branch_clarification' || roleId === 'role_evidence_reducer' || roleId === 'role_doc_reader') return;
+          const nodeData = findActiveDagNode(activeDagNodes, { nodeId, roleId });
+          if (nodeData) openNodeInspector(card, nodeData);
+        };
+      });
+    }
 
-    closeDagEdgePopover();
-    refreshEvidencePrepGroupSummary();
+    closeDagEdgePopoverForSurface(surface);
+    refreshEvidencePrepGroupSummaryForSurface(surface);
 
     // Multi-phase measurement passes to guarantee connector curves across layout & animation frames
-    scheduleDagConnectorsRefresh();
-    setTimeout(() => scheduleDagConnectorsRefresh(), 60);
-    setTimeout(() => scheduleDagConnectorsRefresh(), 200);
-    setTimeout(() => scheduleDagConnectorsRefresh(), 520);
+    scheduleDagConnectorsRefreshForSurface(surface);
+    setTimeout(() => scheduleDagConnectorsRefreshForSurface(surface), 60);
+    setTimeout(() => scheduleDagConnectorsRefreshForSurface(surface), 200);
+    setTimeout(() => scheduleDagConnectorsRefreshForSurface(surface), 520);
   }
 
   function refreshEvidencePrepGroupSummary() {
-    const grp = document.getElementById('dag-group-evidence-prep');
-    const summaryEl = document.getElementById('dag-group-prep-status');
+    refreshEvidencePrepGroupSummaryForSurface(liveDagSurface);
+  }
+
+  function refreshEvidencePrepGroupSummaryForSurface(surface) {
+    const p = surface.idPrefix || 'dag';
+    const grp = document.getElementById(`${p}-group-evidence-prep`);
+    const summaryEl = document.getElementById(`${p}-group-prep-status`);
     if (!grp || !summaryEl) return;
     const isEn = (typeof getLocale === 'function' ? getLocale() : 'zh') === 'en';
     const childCards = Array.from(grp.querySelectorAll('.dag-work-node'));
@@ -4674,19 +4944,23 @@ document.addEventListener('DOMContentLoaded', async () => {
   }
 
   function scheduleDagConnectorsRefresh(isReverse = false) {
+    scheduleDagConnectorsRefreshForSurface(liveDagSurface, isReverse);
+  }
+
+  function scheduleDagConnectorsRefreshForSurface(surface, isReverse = false) {
     if (typeof requestAnimationFrame !== 'function') {
       try {
-        renderDagSvgConnectors(isReverse);
+        renderDagConnectorsForSurface(surface, isReverse);
       } catch (err) {
         console.warn('[DAG] Edge render failed safely:', err);
       }
       return;
     }
-    if (_dagConnectorRefreshRaf !== null) return;
-    _dagConnectorRefreshRaf = requestAnimationFrame(() => {
-      _dagConnectorRefreshRaf = null;
+    if (surface.connectorRefreshRaf !== null) return;
+    surface.connectorRefreshRaf = requestAnimationFrame(() => {
+      surface.connectorRefreshRaf = null;
       try {
-        renderDagSvgConnectors(isReverse);
+        renderDagConnectorsForSurface(surface, isReverse);
       } catch (err) {
         console.warn('[DAG] Edge render failed safely:', err);
       }
@@ -4694,7 +4968,11 @@ document.addEventListener('DOMContentLoaded', async () => {
   }
 
   function highlightDagEdge(edgeKey, active) {
-    const svg = document.getElementById('dag-svg-canvas');
+    highlightDagEdgeForSurface(liveDagSurface, edgeKey, active);
+  }
+
+  function highlightDagEdgeForSurface(surface, edgeKey, active) {
+    const svg = document.getElementById(surface.svgId);
     if (svg && edgeKey) {
       svg.querySelectorAll('.dag-edge-group').forEach((g) => {
         if (g.getAttribute('data-edge-key') === edgeKey) {
@@ -4702,24 +4980,24 @@ document.addEventListener('DOMContentLoaded', async () => {
         }
       });
     }
-    const labelsLayer = document.getElementById('dag-edge-labels-layer');
+    const labelsLayer = document.getElementById(surface.labelsId);
     if (labelsLayer && edgeKey) {
       labelsLayer.querySelectorAll('.dag-edge-pill').forEach((btn) => {
         if (btn.getAttribute('data-edge-key') === edgeKey) {
-          btn.classList.toggle('is-active', !!active || _openDagEdgeKey === edgeKey);
+          btn.classList.toggle('is-active', !!active || surface.openEdgeKey === edgeKey);
         }
       });
     }
   }
 
-  function clearDagEdgeHoverTimers() {
-    if (_dagEdgeHoverOpenTimer) {
-      clearTimeout(_dagEdgeHoverOpenTimer);
-      _dagEdgeHoverOpenTimer = null;
+  function clearDagEdgeHoverTimersForSurface(surface) {
+    if (surface.hoverOpenTimer) {
+      clearTimeout(surface.hoverOpenTimer);
+      surface.hoverOpenTimer = null;
     }
-    if (_dagEdgeHoverCloseTimer) {
-      clearTimeout(_dagEdgeHoverCloseTimer);
-      _dagEdgeHoverCloseTimer = null;
+    if (surface.hoverCloseTimer) {
+      clearTimeout(surface.hoverCloseTimer);
+      surface.hoverCloseTimer = null;
     }
   }
 
@@ -4729,15 +5007,19 @@ document.addEventListener('DOMContentLoaded', async () => {
   }
 
   function closeDagEdgePopover(restoreFocus = false) {
-    clearDagEdgeHoverTimers();
-    const popover = document.getElementById('dag-edge-popover');
-    const prevKey = _openDagEdgeKey;
-    const prevAnchor = _openDagEdgeAnchorEl;
-    _openDagEdgeKey = null;
-    _openDagEdgeMode = null;
-    _openDagEdgeAnchorEl = null;
+    closeDagEdgePopoverForSurface(liveDagSurface, restoreFocus);
+  }
+
+  function closeDagEdgePopoverForSurface(surface, restoreFocus = false) {
+    clearDagEdgeHoverTimersForSurface(surface);
+    const popover = document.getElementById(surface.popoverId);
+    const prevKey = surface.openEdgeKey;
+    const prevAnchor = surface.openAnchorEl;
+    surface.openEdgeKey = null;
+    surface.openEdgeMode = null;
+    surface.openAnchorEl = null;
     if (prevKey) {
-      highlightDagEdge(prevKey, false);
+      highlightDagEdgeForSurface(surface, prevKey, false);
     }
     if (prevAnchor && typeof prevAnchor.setAttribute === 'function') {
       prevAnchor.setAttribute('aria-expanded', 'false');
@@ -4752,23 +5034,22 @@ document.addEventListener('DOMContentLoaded', async () => {
       }
     }
     if (restoreFocus && prevAnchor && prevAnchor.isConnected && typeof prevAnchor.focus === 'function') {
-      _isRestoringEdgeFocus = true;
+      surface.isRestoringEdgeFocus = true;
       try {
         prevAnchor.focus({ preventScroll: true });
       } catch {
         prevAnchor.focus();
       } finally {
-        _isRestoringEdgeFocus = false;
+        surface.isRestoringEdgeFocus = false;
       }
     }
   }
 
   function positionDagEdgePopover(popover, anchorBtn) {
     if (!popover || popover.hidden || !anchorBtn) return;
-    const pane = document.getElementById('workbench-canvas-pane');
+    const pane = popover.closest('#history-dag-container') || document.getElementById('workbench-canvas-pane');
     if (!pane || typeof pane.getBoundingClientRect !== 'function') return;
     if (typeof window !== 'undefined' && window.innerWidth <= 760) {
-      // Mobile bottom sheet positioning is managed by CSS media query
       popover.style.left = '';
       popover.style.top = '';
       return;
@@ -4794,9 +5075,11 @@ document.addEventListener('DOMContentLoaded', async () => {
     popover.style.top = `${Math.round(top)}px`;
   }
 
-  function resolveAuthorizedAssetPreview(assetId, modality) {
+  function resolveAuthorizedAssetPreview(assetId, modality, extraCandidates = []) {
     if (!assetId || typeof assetId !== 'string') return null;
+    const accountPrefix = window.historyAccountId ? `tmp/${window.historyAccountId}/` : '';
     const candidates = [
+      ...(Array.isArray(extraCandidates) ? extraCandidates : []),
       ...(Array.isArray(window._currentRoundGeneratedAssets) ? window._currentRoundGeneratedAssets : []),
       ...(Array.isArray(window.currentRoundAssets) ? window.currentRoundAssets : []),
       ...(window.gitState?.assetVault ? Object.values(window.gitState.assetVault) : [])
@@ -4805,14 +5088,16 @@ document.addEventListener('DOMContentLoaded', async () => {
       if (!item || typeof item !== 'object') continue;
       const id = item.assetId || item.asset_id || item.id;
       if (id !== assetId) continue;
-      const rawUrl =
-        item.previewUrl ||
-        item.url ||
-        (item.r2Key || item.r2_key
-          ? `/api/assets/${encodeURIComponent(id)}?key=${encodeURIComponent(item.r2Key || item.r2_key)}`
-          : '');
+      const r2Key = item.r2Key || item.r2_key || '';
+      let authorizedR2Url = '';
+      if (typeof r2Key === 'string' && r2Key) {
+        if (accountPrefix && r2Key.startsWith(accountPrefix)) {
+          authorizedR2Url = `/api/assets/${encodeURIComponent(id)}?key=${encodeURIComponent(r2Key)}`;
+        }
+      }
+      const rawUrl = item.previewUrl || item.url || authorizedR2Url;
       if (!rawUrl) continue;
-      if (isSafeLocalOrInlineImageSrc(rawUrl) || /^\/api\/assets\//.test(rawUrl)) {
+      if (isSafeLocalOrInlineImageSrc(rawUrl) || /^\/api\/assets?\//.test(rawUrl)) {
         return {
           url: rawUrl,
           modality: item.modality || modality || 'image',
@@ -4823,11 +5108,12 @@ document.addEventListener('DOMContentLoaded', async () => {
     return null;
   }
 
-  function resolveEdgeEndpointDisplayName(rawId, fallbackLabel) {
+  function resolveEdgeEndpointDisplayName(rawId, fallbackLabel, surface = liveDagSurface) {
     if (rawId === '__ORIGIN__') return t('dag.edge.origin');
     if (rawId === '__HISTORY__') return t('dag.edge.history_origin');
     if (rawId === '__SINK__') return t('dag.edge.sink');
-    const node = findActiveDagNode(activeDagNodes, { nodeId: rawId, roleId: rawId });
+    const pool = surface?.readOnly ? surface.nodes : activeDagNodes;
+    const node = findActiveDagNode(pool, { nodeId: rawId, roleId: rawId });
     if (node) {
       return getCompactRoleName(node.role_id, node.name_zh, node.name_en) || node.role_id || rawId;
     }
@@ -4860,7 +5146,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     return translated && translated !== key ? translated : coverage;
   }
 
-  function createEdgePopoverFactList(facts) {
+  function createEdgePopoverFactList(facts, surface = liveDagSurface) {
     const list = document.createElement('ul');
     list.className = 'dag-edge-popover-list';
     for (const fact of facts) {
@@ -4900,13 +5186,13 @@ document.addEventListener('DOMContentLoaded', async () => {
         fact.producer_node_id !== '__ORIGIN__' &&
         fact.producer_node_id !== '__HISTORY__'
       ) {
-        metaParts.push(resolveEdgeEndpointDisplayName(fact.producer_node_id));
+        metaParts.push(resolveEdgeEndpointDisplayName(fact.producer_node_id, null, surface));
       } else if (
         fact.source_node_id &&
         fact.source_node_id !== '__ORIGIN__' &&
         fact.source_node_id !== '__HISTORY__'
       ) {
-        metaParts.push(resolveEdgeEndpointDisplayName(fact.source_node_id));
+        metaParts.push(resolveEdgeEndpointDisplayName(fact.source_node_id, null, surface));
       }
       if (fact.coverage) {
         metaParts.push(getEdgeCoverageLabel(fact.coverage));
@@ -4922,6 +5208,9 @@ document.addEventListener('DOMContentLoaded', async () => {
 
       li.appendChild(main);
 
+      const actionWrap = document.createElement('div');
+      actionWrap.className = 'dag-edge-popover-item-actions';
+
       // Optional on-demand preview button: uses only already-authorized local/same-origin URLs, never prefetches
       if (
         fact.asset_id &&
@@ -4930,7 +5219,12 @@ document.addEventListener('DOMContentLoaded', async () => {
           fact.kind === 'raw_media' ||
           fact.kind === 'generated_media')
       ) {
-        const preview = resolveAuthorizedAssetPreview(fact.asset_id, fact.modality || fact.kind);
+        const extraCandidates = surface?.readOnly ? surface.generatedAssets : [];
+        const preview = resolveAuthorizedAssetPreview(
+          fact.asset_id,
+          fact.modality || fact.kind,
+          extraCandidates
+        );
         if (preview && (preview.modality === 'image' || preview.modality === 'audio')) {
           const previewBtn = document.createElement('button');
           previewBtn.type = 'button';
@@ -4945,11 +5239,18 @@ document.addEventListener('DOMContentLoaded', async () => {
             const modalBody = document.getElementById('modal-body');
             if (modalBody) {
               modalBody.replaceChildren();
+              const showFallback = () => {
+                const msg = document.createElement('p');
+                msg.className = 'dag-edge-popover-note';
+                msg.textContent = t('workspace.history_dag.media_unavailable');
+                modalBody.replaceChildren(msg);
+              };
               if (preview.modality === 'audio') {
                 const audio = document.createElement('audio');
                 audio.controls = true;
                 audio.src = preview.url;
                 audio.style.width = '100%';
+                audio.addEventListener('error', showFallback, { once: true });
                 modalBody.appendChild(audio);
               } else {
                 const img = document.createElement('img');
@@ -4959,12 +5260,44 @@ document.addEventListener('DOMContentLoaded', async () => {
                 img.style.borderRadius = '8px';
                 img.style.display = 'block';
                 img.style.margin = '0 auto';
+                img.addEventListener('error', showFallback, { once: true });
                 modalBody.appendChild(img);
               }
             }
           });
-          li.appendChild(previewBtn);
+          actionWrap.appendChild(previewBtn);
         }
+      }
+
+      // Confirmed asset origin jump (strictly from explicit source_refs / assetVault.introducedCommitId)
+      if (fact.asset_id && surface?.readOnly && surface.commitId && window.gitState) {
+        const origin = resolveAssetOriginCommit(
+          fact.asset_id,
+          surface.commitId,
+          workspaceView.getCommitRow(surface.commitId),
+          window.gitState
+        );
+        if (origin && workspaceView.getCommitRow(origin.commitId)) {
+          const originBtn = document.createElement('button');
+          originBtn.type = 'button';
+          originBtn.className = 'dag-edge-popover-preview-btn';
+          originBtn.setAttribute('data-popover-focus-role', `origin:${fact.asset_id}`);
+          originBtn.setAttribute('data-origin-commit-id', origin.commitId);
+          originBtn.textContent =
+            origin.roundIndex !== null
+              ? t('workspace.tree.trace_origin_round', { round: origin.roundIndex })
+              : t('workspace.history_dag.trace_origin_btn');
+          originBtn.addEventListener('click', (ev) => {
+            ev.stopPropagation();
+            closeDagEdgePopoverForSurface(surface, false);
+            workspaceView.selectAndShowCommit(origin.commitId);
+          });
+          actionWrap.appendChild(originBtn);
+        }
+      }
+
+      if (actionWrap.childNodes.length > 0) {
+        li.appendChild(actionWrap);
       }
 
       list.appendChild(li);
@@ -4972,17 +5305,28 @@ document.addEventListener('DOMContentLoaded', async () => {
     return list;
   }
 
-  function openDagEdgePopover(edge, anchorBtn, { mode = 'pinned', preserveFocusRole = null } = {}) {
-    const popover = document.getElementById('dag-edge-popover');
+  function openDagEdgePopover(edge, anchorBtn, opts = {}) {
+    return openDagEdgePopoverForSurface(liveDagSurface, edge, anchorBtn, opts);
+  }
+
+  function openDagEdgePopoverForSurface(
+    surface,
+    edge,
+    anchorBtn,
+    { mode = 'pinned', preserveFocusRole = null } = {}
+  ) {
+    const popover = document.getElementById(surface.popoverId);
     if (!popover || !edge) return;
+    const isReadOnly = Boolean(surface.readOnly);
+    const p = surface.idPrefix || 'dag';
 
     // Preview mode (hover/focus) never steals focus or dismisses an actively open Node Inspector
-    if (mode === 'preview' && isNodeInspectorOpen()) return;
+    if (!isReadOnly && mode === 'preview' && isNodeInspectorOpen()) return;
 
-    clearDagEdgeHoverTimers();
+    clearDagEdgeHoverTimersForSurface(surface);
 
-    // Pinned mode is mutually exclusive with Node Inspector and route dropdown
-    if (mode === 'pinned') {
+    // Pinned mode on live surface is mutually exclusive with Node Inspector and route dropdown
+    if (!isReadOnly && mode === 'pinned') {
       const inspector = document.getElementById('node-inspector-popover');
       if (inspector) inspector.style.display = 'none';
       currentInspectedNodeRoleId = null;
@@ -4990,22 +5334,22 @@ document.addEventListener('DOMContentLoaded', async () => {
       if (macroDropdown) macroDropdown.style.display = 'none';
     }
 
-    if (_openDagEdgeKey && _openDagEdgeKey !== edge.edgeKey) {
-      highlightDagEdge(_openDagEdgeKey, false);
-      if (_openDagEdgeAnchorEl && typeof _openDagEdgeAnchorEl.setAttribute === 'function') {
-        _openDagEdgeAnchorEl.setAttribute('aria-expanded', 'false');
-        _openDagEdgeAnchorEl.classList.remove('is-active');
+    if (surface.openEdgeKey && surface.openEdgeKey !== edge.edgeKey) {
+      highlightDagEdgeForSurface(surface, surface.openEdgeKey, false);
+      if (surface.openAnchorEl && typeof surface.openAnchorEl.setAttribute === 'function') {
+        surface.openAnchorEl.setAttribute('aria-expanded', 'false');
+        surface.openAnchorEl.classList.remove('is-active');
       }
     }
 
-    _openDagEdgeKey = edge.edgeKey;
-    _openDagEdgeMode = mode;
-    _openDagEdgeAnchorEl = anchorBtn || null;
+    surface.openEdgeKey = edge.edgeKey;
+    surface.openEdgeMode = mode;
+    surface.openAnchorEl = anchorBtn || null;
     if (anchorBtn && typeof anchorBtn.setAttribute === 'function') {
       anchorBtn.setAttribute('aria-expanded', 'true');
       anchorBtn.classList.add('is-active');
     }
-    highlightDagEdge(edge.edgeKey, true);
+    highlightDagEdgeForSurface(surface, edge.edgeKey, true);
 
     if (typeof popover.replaceChildren === 'function') {
       popover.replaceChildren();
@@ -5023,13 +5367,13 @@ document.addEventListener('DOMContentLoaded', async () => {
     const routeEl = document.createElement('div');
     routeEl.className = 'dag-edge-popover-route';
     const resolvePopoverEndpointTitle = (visKey, rawId, fallbackLabel) => {
-      if (visKey === 'dag-group-evidence-prep') {
+      if (visKey === `${p}-group-evidence-prep`) {
         return getLocale() === 'en' ? 'Evidence Prep' : '证据准备组';
       }
-      if (visKey === 'dag-stack-collapse') {
+      if (visKey === `${p}-stack-collapse`) {
         return t('dag.edge.collapsed_stack');
       }
-      return resolveEdgeEndpointDisplayName(rawId, fallbackLabel);
+      return resolveEdgeEndpointDisplayName(rawId, fallbackLabel, surface);
     };
     const srcText = resolvePopoverEndpointTitle(edge.sourceKey, edge.sourceNodeId, edge.sourceLabel);
     const tgtText = resolvePopoverEndpointTitle(edge.targetKey, edge.targetNodeId, edge.targetLabel);
@@ -5072,7 +5416,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     closeBtn.textContent = '✕';
     closeBtn.addEventListener('click', (ev) => {
       ev.stopPropagation();
-      closeDagEdgePopover(true);
+      closeDagEdgePopoverForSurface(surface, true);
     });
     header.appendChild(closeBtn);
     popover.appendChild(header);
@@ -5091,7 +5435,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         subTitle.className = 'dag-edge-popover-section-title';
         subTitle.textContent = t('dag.edge.planned_claims_title');
         body.appendChild(subTitle);
-        body.appendChild(createEdgePopoverFactList(edge.plannedFacts));
+        body.appendChild(createEdgePopoverFactList(edge.plannedFacts, surface));
       }
     } else if (edge.isAggregated && Array.isArray(edge.constituentEdges) && edge.constituentEdges.length > 1) {
       const breakdownTitle = document.createElement('div');
@@ -5103,7 +5447,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         if (!sub || (!sub.facts?.length && sub.state !== 'l2_cached')) continue;
         const subHeader = document.createElement('div');
         subHeader.className = 'dag-edge-popover-section-title';
-        subHeader.textContent = `${resolveEdgeEndpointDisplayName(sub.sourceNodeId, sub.sourceLabel)} → ${resolveEdgeEndpointDisplayName(sub.targetNodeId, sub.targetLabel)}`;
+        subHeader.textContent = `${resolveEdgeEndpointDisplayName(sub.sourceNodeId, sub.sourceLabel, surface)} → ${resolveEdgeEndpointDisplayName(sub.targetNodeId, sub.targetLabel, surface)}`;
         body.appendChild(subHeader);
         if (sub.state === 'l2_cached') {
           const note = document.createElement('p');
@@ -5111,11 +5455,11 @@ document.addEventListener('DOMContentLoaded', async () => {
           note.textContent = t('dag.edge.l2_note');
           body.appendChild(note);
         } else if (sub.facts?.length) {
-          body.appendChild(createEdgePopoverFactList(sub.facts));
+          body.appendChild(createEdgePopoverFactList(sub.facts, surface));
         }
       }
     } else if (Array.isArray(edge.facts) && edge.facts.length > 0) {
-      body.appendChild(createEdgePopoverFactList(edge.facts));
+      body.appendChild(createEdgePopoverFactList(edge.facts, surface));
     }
 
     if (Array.isArray(edge.originContextFacts) && edge.originContextFacts.length > 0) {
@@ -5123,7 +5467,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       ctxTitle.className = 'dag-edge-popover-section-title';
       ctxTitle.textContent = t('dag.edge.origin_context_title');
       body.appendChild(ctxTitle);
-      body.appendChild(createEdgePopoverFactList(edge.originContextFacts));
+      body.appendChild(createEdgePopoverFactList(edge.originContextFacts, surface));
     }
 
     popover.appendChild(body);
@@ -5139,21 +5483,21 @@ document.addEventListener('DOMContentLoaded', async () => {
       popover.addEventListener('click', (ev) => ev.stopPropagation());
       popover.addEventListener('mousedown', (ev) => ev.stopPropagation());
       popover.addEventListener('mouseenter', () => {
-        clearDagEdgeHoverTimers();
+        clearDagEdgeHoverTimersForSurface(surface);
       });
       popover.addEventListener('mouseleave', () => {
-        if (_openDagEdgeMode === 'preview') {
-          clearDagEdgeHoverTimers();
-          _dagEdgeHoverCloseTimer = setTimeout(() => {
-            if (_openDagEdgeMode === 'preview') closeDagEdgePopover(false);
+        if (surface.openEdgeMode === 'preview') {
+          clearDagEdgeHoverTimersForSurface(surface);
+          surface.hoverCloseTimer = setTimeout(() => {
+            if (surface.openEdgeMode === 'preview') closeDagEdgePopoverForSurface(surface, false);
           }, 200);
         }
       });
       popover.addEventListener('focusout', (ev) => {
-        if (_openDagEdgeMode !== 'preview') return;
+        if (surface.openEdgeMode !== 'preview') return;
         const next = ev.relatedTarget;
-        if (next && (popover.contains(next) || next === _openDagEdgeAnchorEl)) return;
-        closeDagEdgePopover(false);
+        if (next && (popover.contains(next) || next === surface.openAnchorEl)) return;
+        closeDagEdgePopoverForSurface(surface, false);
       });
       popover._hasStopPropagation = true;
     }
@@ -5201,23 +5545,29 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   // Stage 3/4: Smooth Cubic Bézier Connectors + Directional Arrowheads + Interactive Asset Labels on DAG Canvas
   function renderDagSvgConnectors(isReverse = false) {
-    const svg = document.getElementById('dag-svg-canvas');
-    const container = document.getElementById('dag-nodes-container');
-    const canvasContainer = document.getElementById('dag-canvas-container');
-    const labelsLayer = document.getElementById('dag-edge-labels-layer');
+    return renderDagConnectorsForSurface(liveDagSurface, isReverse);
+  }
+
+  function renderDagConnectorsForSurface(surface, isReverse = false) {
+    const isReadOnly = Boolean(surface.readOnly);
+    const p = surface.idPrefix || 'dag';
+    const mp = surface.markerPrefix || 'dag-arrow';
+    const svg = document.getElementById(surface.svgId);
+    const container = document.getElementById(surface.nodesId);
+    const canvasContainer = document.getElementById(surface.canvasId);
+    const labelsLayer = document.getElementById(surface.labelsId);
     if (!svg || !container) return;
 
-    // Responsive narrow-canvas vertical stack toggle for evidence_prep group
-    const prepGroup = document.getElementById('dag-group-evidence-prep');
+    const prepGroup = document.getElementById(`${p}-group-evidence-prep`);
     if (prepGroup && canvasContainer) {
       const isNarrow = canvasContainer.clientWidth > 0 && canvasContainer.clientWidth < 760;
       prepGroup.classList.toggle('is-narrow-stack', isNarrow);
     }
 
-    const originAnchor = document.getElementById('dag-origin-anchor');
+    const originAnchor = document.getElementById(`${p}-origin-anchor`);
     const visibleWorkCards = Array.from(container.querySelectorAll('.dag-work-node:not([style*="display: none"]):not([style*="display:none"])'));
-    const sinkAnchor = document.getElementById('dag-sink-anchor');
-    const collapseCard = document.getElementById('dag-stack-collapse');
+    const sinkAnchor = document.getElementById(`${p}-sink-anchor`);
+    const collapseCard = document.getElementById(`${p}-stack-collapse`);
 
     const chain = [];
     if (originAnchor) chain.push(originAnchor);
@@ -5227,12 +5577,11 @@ document.addEventListener('DOMContentLoaded', async () => {
     if (chain.length < 2) {
       svg.innerHTML = '';
       if (labelsLayer) labelsLayer.replaceChildren();
-      _activeDagEdgeMap = new Map();
-      closeDagEdgePopover();
+      surface.edgeMap = new Map();
+      closeDagEdgePopoverForSurface(surface);
       return;
     }
 
-    // Match SVG & label-layer dimensions to canvas container's scroll size so edges don't clip on scroll
     let canvasW = 0;
     let canvasH = 0;
     if (canvasContainer) {
@@ -5245,17 +5594,17 @@ document.addEventListener('DOMContentLoaded', async () => {
           labelsLayer.style.width = canvasW + 'px';
           labelsLayer.style.height = canvasH + 'px';
         }
-        _lastCanvasScrollSize = { w: canvasW, h: canvasH };
+        surface.lastCanvasScrollSize = { w: canvasW, h: canvasH };
       }
     }
 
     const svgRect = svg.getBoundingClientRect();
     if (svgRect.width === 0 || svgRect.height === 0) {
-      if (!window._dagRetryScheduled) {
-        window._dagRetryScheduled = true;
+      if (!surface.retryScheduled) {
+        surface.retryScheduled = true;
         requestAnimationFrame(() => {
-          window._dagRetryScheduled = false;
-          renderDagSvgConnectors(isReverse);
+          surface.retryScheduled = false;
+          renderDagConnectorsForSurface(surface, isReverse);
         });
       }
       return;
@@ -5264,11 +5613,11 @@ document.addEventListener('DOMContentLoaded', async () => {
     const firstRect = chain[0].getBoundingClientRect();
     const lastRect = chain[chain.length - 1].getBoundingClientRect();
     if (firstRect.width === 0 || lastRect.width === 0) {
-      if (!window._dagRetryScheduled) {
-        window._dagRetryScheduled = true;
+      if (!surface.retryScheduled) {
+        surface.retryScheduled = true;
         setTimeout(() => {
-          window._dagRetryScheduled = false;
-          renderDagSvgConnectors(isReverse);
+          surface.retryScheduled = false;
+          renderDagConnectorsForSurface(surface, isReverse);
         }, 50);
       }
       return;
@@ -5283,10 +5632,14 @@ document.addEventListener('DOMContentLoaded', async () => {
     }));
 
     let activeNodesSnapshot = [];
-    try {
-      if (Array.isArray(activeDagNodes)) activeNodesSnapshot = activeDagNodes;
-    } catch {
-      activeNodesSnapshot = [];
+    if (isReadOnly) {
+      activeNodesSnapshot = Array.isArray(surface.nodes) ? surface.nodes : [];
+    } else {
+      try {
+        if (Array.isArray(activeDagNodes)) activeNodesSnapshot = activeDagNodes;
+      } catch {
+        activeNodesSnapshot = [];
+      }
     }
     const nodesForModel =
       activeNodesSnapshot.length > 0
@@ -5306,22 +5659,21 @@ document.addEventListener('DOMContentLoaded', async () => {
             };
           });
 
-    const isFirewallOrUnreachable =
-      !!(window.lastDagOptions?.isFirewall || window.lastDagOptions?.isUnreachable);
+    const surfaceOpts = isReadOnly ? (surface.options || {}) : (window.lastDagOptions || {});
+    const isFirewallOrUnreachable = !!(surfaceOpts.isFirewall || surfaceOpts.isUnreachable);
     const edgeModel = buildDagEdgeModel(nodesForModel, {
       hasExplicitDeps,
       isFirewall: isFirewallOrUnreachable,
       isUnreachable: isFirewallOrUnreachable,
-      liveGeneratedAssets: window._currentRoundGeneratedAssets || [],
-      activeRunId: window._activeServerRunId || window._activeDagRunId || ''
+      liveGeneratedAssets: isReadOnly ? (surface.generatedAssets || []) : (window._currentRoundGeneratedAssets || []),
+      activeRunId: isReadOnly ? (surface.activeRunId || '') : (window._activeServerRunId || window._activeDagRunId || '')
     });
 
-    // Map raw node IDs to currently visible DOM endpoints
     const elementByKey = new Map();
-    if (originAnchor) elementByKey.set('dag-origin-anchor', originAnchor);
-    if (sinkAnchor) elementByKey.set('dag-sink-anchor', sinkAnchor);
-    if (prepGroup) elementByKey.set('dag-group-evidence-prep', prepGroup);
-    if (collapseCard) elementByKey.set('dag-stack-collapse', collapseCard);
+    if (originAnchor) elementByKey.set(`${p}-origin-anchor`, originAnchor);
+    if (sinkAnchor) elementByKey.set(`${p}-sink-anchor`, sinkAnchor);
+    if (prepGroup) elementByKey.set(`${p}-group-evidence-prep`, prepGroup);
+    if (collapseCard) elementByKey.set(`${p}-stack-collapse`, collapseCard);
 
     const cardByNodeId = new Map();
     container.querySelectorAll('.dag-work-node').forEach((card) => {
@@ -5331,38 +5683,36 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     const resolveVisibleEndpoint = (rawId) => {
       if (rawId === '__ORIGIN__' || rawId === '__HISTORY__') {
-        return originAnchor ? { key: 'dag-origin-anchor', label: t('dag.edge.origin') } : null;
+        return originAnchor ? { key: `${p}-origin-anchor`, label: t('dag.edge.origin') } : null;
       }
       if (rawId === '__SINK__') {
-        return sinkAnchor ? { key: 'dag-sink-anchor', label: t('dag.edge.sink') } : null;
+        return sinkAnchor ? { key: `${p}-sink-anchor`, label: t('dag.edge.sink') } : null;
       }
       const card = cardByNodeId.get(rawId);
       if (!card) return null;
       const isHiddenGhost = card.style.display === 'none';
       if (isHiddenGhost) {
-        return collapseCard ? { key: 'dag-stack-collapse', label: collapseCard.textContent?.trim() || rawId } : null;
+        return collapseCard ? { key: `${p}-stack-collapse`, label: collapseCard.textContent?.trim() || rawId } : null;
       }
-      if (isGroupCollapsed && prepGroup && card.closest('#dag-group-evidence-prep')) {
+      if (isGroupCollapsed && prepGroup && card.closest(`#${p}-group-evidence-prep`)) {
         return {
-          key: 'dag-group-evidence-prep',
+          key: `${p}-group-evidence-prep`,
           label: getLocale() === 'en' ? 'Evidence Prep' : '证据准备组'
         };
       }
-      const key = card.id || `dag-node-${rawId}`;
+      const key = card.id || `${p}-node-${rawId}`;
       elementByKey.set(key, card);
       return { key };
     };
 
     const visibleEdges = projectDagEdgesToVisible(edgeModel.rawEdges, resolveVisibleEndpoint);
 
-    // Track fan-in counts so converging edges spread cleanly on target port
     const targetEdgeCounts = new Map();
     const targetEdgeIndex = new Map();
     visibleEdges.forEach((edge) => {
       targetEdgeCounts.set(edge.targetKey, (targetEdgeCounts.get(edge.targetKey) || 0) + 1);
     });
 
-    // Collect obstacle rects (cards, anchors, group headers) in SVG coordinate space
     const obstacleRects = [];
     const registerObstacle = (el) => {
       if (!el) return;
@@ -5393,25 +5743,24 @@ document.addEventListener('DOMContentLoaded', async () => {
     const renderedEdgeRecords = [];
     let paths = `
       <defs>
-        <marker id="dag-arrow-default" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <marker id="${mp}-default" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
           <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="rgba(148, 163, 184, 0.72)" />
         </marker>
-        <marker id="dag-arrow-executing" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <marker id="${mp}-executing" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
           <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#10b981" />
         </marker>
-        <marker id="dag-arrow-completed" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <marker id="${mp}-completed" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
           <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="rgba(129, 140, 248, 0.85)" />
         </marker>
-        <marker id="dag-arrow-transfer" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <marker id="${mp}-transfer" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
           <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#38bdf8" />
         </marker>
-        <marker id="dag-arrow-media" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <marker id="${mp}-media" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
           <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#10b981" />
         </marker>
       </defs>
     `;
 
-    // Find top-most and bottom-most obstacle y to route cross-stage transfer arcs outside intermediate cards
     let minObstacleY = Infinity;
     let maxObstacleY = -Infinity;
     for (const obs of obstacleRects) {
@@ -5440,7 +5789,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
       const x1 = r1.right - svgRect.left;
       const y1 = r1.top + r1.height / 2 - svgRect.top;
-      const x2 = r2.left - svgRect.left - 2; // tiny inset for clean arrowhead contact
+      const x2 = r2.left - svgRect.left - 2;
       const y2 = r2.top + r2.height / 2 - svgRect.top + ySpreadOffset;
 
       const dx = Math.max(32, Math.abs(x2 - x1) * 0.45);
@@ -5474,40 +5823,42 @@ document.addEventListener('DOMContentLoaded', async () => {
       const d = `M ${x1} ${y1} C ${cp1x} ${cp1y}, ${cp2x} ${cp2y}, ${x2} ${y2}`;
 
       const isTargetExecuting =
-        c2.classList.contains('running') ||
-        c2.classList.contains('is-parallel-running') ||
-        c2.classList.contains('is-executing');
+        !isReadOnly &&
+        (c2.classList.contains('running') ||
+          c2.classList.contains('is-parallel-running') ||
+          c2.classList.contains('is-executing'));
       const isTargetPending =
-        c2.classList.contains('is-pending') || c2.classList.contains('is-waiting-resource');
+        !isReadOnly &&
+        (c2.classList.contains('is-pending') || c2.classList.contains('is-waiting-resource'));
       const isTargetCompleted =
         c2.classList.contains('completed') || c2.classList.contains('cached');
       const isTargetGhost = c2.classList.contains('is-ghost-card');
 
       let groupClass = 'dag-edge-group';
-      let markerId = 'dag-arrow-default';
+      let markerId = `${mp}-default`;
       if (edge.edgeKind === 'asset_transfer') {
         groupClass += ' is-transfer';
-        markerId = 'dag-arrow-transfer';
+        markerId = `${mp}-transfer`;
       } else if (edge.edgeKind === 'media_delivery') {
         groupClass += ' is-media-delivery';
-        markerId = 'dag-arrow-media';
+        markerId = `${mp}-media`;
       } else if (edge.state === 'control_only') {
         groupClass += ' is-control-only';
       }
       if (isTargetExecuting) {
         groupClass += ' is-executing';
         if (edge.edgeKind === 'dependency' || edge.edgeKind === 'delivery') {
-          markerId = 'dag-arrow-executing';
+          markerId = `${mp}-executing`;
         }
       } else if (isTargetPending) {
         groupClass += ' is-pending';
       } else if (isTargetCompleted) {
         groupClass += ' is-completed';
         if (edge.edgeKind === 'dependency' || edge.edgeKind === 'delivery') {
-          markerId = 'dag-arrow-completed';
+          markerId = `${mp}-completed`;
         }
       }
-      if (_openDagEdgeKey === edge.edgeKey) {
+      if (surface.openEdgeKey === edge.edgeKey) {
         groupClass += ' is-highlighted';
       }
 
@@ -5565,8 +5916,10 @@ document.addEventListener('DOMContentLoaded', async () => {
       }
     }
 
-    // State B Branching Edge: Downward-curved branch from Origin Anchor
-    if (window.currentRoundIntentState === 'REBIND_ROOT' && originAnchor && visibleWorkCards.length > 0) {
+    const activeIntentForBranch = isReadOnly
+      ? (surface.options?.intentState || null)
+      : window.currentRoundIntentState;
+    if (activeIntentForBranch === 'REBIND_ROOT' && originAnchor && visibleWorkCards.length > 0) {
       const r0 = originAnchor.getBoundingClientRect();
       const targetCard = visibleWorkCards[0];
       const rt = targetCard.getBoundingClientRect();
@@ -5585,10 +5938,8 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     svg.innerHTML = paths;
 
-    // Render interactive asset label pills on top of edges with collision avoidance
-    _activeDagEdgeMap = new Map();
+    surface.edgeMap = new Map();
     if (labelsLayer) {
-      // Capture current keyboard focus inside labelsLayer or edge popover before replacing DOM nodes
       let focusedPillKey = null;
       let focusedPopoverRole = null;
       const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
@@ -5596,7 +5947,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         if (typeof labelsLayer.contains === 'function' && labelsLayer.contains(activeEl)) {
           focusedPillKey = activeEl.getAttribute?.('data-edge-key') || null;
         } else {
-          const popoverEl = document.getElementById('dag-edge-popover');
+          const popoverEl = document.getElementById(surface.popoverId);
           if (popoverEl && typeof popoverEl.contains === 'function' && popoverEl.contains(activeEl)) {
             focusedPopoverRole = activeEl.getAttribute?.('data-popover-focus-role') || null;
           }
@@ -5612,14 +5963,14 @@ document.addEventListener('DOMContentLoaded', async () => {
           height: canvasH || svgRect.height
         }
       );
-      const placementByKey = new Map(placements.map((p) => [p.edgeKey, p]));
+      const placementByKey = new Map(placements.map((pItem) => [pItem.edgeKey, pItem]));
       const pillNodes = [];
       let newOpenAnchor = null;
       let newFocusedAnchor = null;
 
       for (const rec of renderedEdgeRecords) {
         const edge = rec.edge;
-        _activeDagEdgeMap.set(edge.edgeKey, edge);
+        surface.edgeMap.set(edge.edgeKey, edge);
         const pos = placementByKey.get(edge.edgeKey);
         if (!pos) continue;
         const activeSummary = pos.compact ? rec.compactSummary : rec.summary;
@@ -5627,66 +5978,66 @@ document.addEventListener('DOMContentLoaded', async () => {
 
         const btn = document.createElement('button');
         btn.type = 'button';
-        btn.className = `dag-edge-pill tone-${activeSummary.tone}${pos.compact ? ' is-compact' : ''}${_openDagEdgeKey === edge.edgeKey ? ' is-active' : ''}`;
+        btn.className = `dag-edge-pill tone-${activeSummary.tone}${pos.compact ? ' is-compact' : ''}${surface.openEdgeKey === edge.edgeKey ? ' is-active' : ''}`;
         btn.style.left = `${pos.x}px`;
         btn.style.top = `${pos.y}px`;
         btn.setAttribute('data-edge-key', edge.edgeKey);
         btn.setAttribute('data-edge-kind', edge.edgeKind);
         btn.setAttribute('data-edge-state', edge.state);
-        btn.setAttribute('aria-expanded', _openDagEdgeKey === edge.edgeKey ? 'true' : 'false');
-        btn.setAttribute('aria-controls', 'dag-edge-popover');
+        btn.setAttribute('aria-expanded', surface.openEdgeKey === edge.edgeKey ? 'true' : 'false');
+        btn.setAttribute('aria-controls', surface.popoverId);
         btn.setAttribute('aria-label', fullTooltip);
         btn.setAttribute('title', fullTooltip);
         btn.textContent = activeSummary.text;
 
         btn.addEventListener('click', (ev) => {
           ev.stopPropagation();
-          clearDagEdgeHoverTimers();
-          if (_openDagEdgeKey === edge.edgeKey && _openDagEdgeMode === 'pinned') {
-            closeDagEdgePopover(false);
+          clearDagEdgeHoverTimersForSurface(surface);
+          if (surface.openEdgeKey === edge.edgeKey && surface.openEdgeMode === 'pinned') {
+            closeDagEdgePopoverForSurface(surface, false);
           } else {
-            openDagEdgePopover(edge, btn, { mode: 'pinned' });
+            openDagEdgePopoverForSurface(surface, edge, btn, { mode: 'pinned' });
           }
         });
         btn.addEventListener('mouseenter', () => {
-          highlightDagEdge(edge.edgeKey, true);
-          clearDagEdgeHoverTimers();
-          if (_openDagEdgeMode === 'pinned' || isNodeInspectorOpen()) return;
-          if (_openDagEdgeKey === edge.edgeKey && _openDagEdgeMode === 'preview') return;
-          _dagEdgeHoverOpenTimer = setTimeout(() => {
-            if (_openDagEdgeMode === 'pinned' || isNodeInspectorOpen()) return;
-            openDagEdgePopover(edge, btn, { mode: 'preview' });
+          highlightDagEdgeForSurface(surface, edge.edgeKey, true);
+          clearDagEdgeHoverTimersForSurface(surface);
+          if (surface.openEdgeMode === 'pinned' || (!isReadOnly && isNodeInspectorOpen())) return;
+          if (surface.openEdgeKey === edge.edgeKey && surface.openEdgeMode === 'preview') return;
+          surface.hoverOpenTimer = setTimeout(() => {
+            if (surface.openEdgeMode === 'pinned' || (!isReadOnly && isNodeInspectorOpen())) return;
+            openDagEdgePopoverForSurface(surface, edge, btn, { mode: 'preview' });
           }, 150);
         });
         btn.addEventListener('mouseleave', () => {
-          if (_openDagEdgeKey !== edge.edgeKey) highlightDagEdge(edge.edgeKey, false);
-          clearDagEdgeHoverTimers();
-          if (_openDagEdgeMode === 'preview' && _openDagEdgeKey === edge.edgeKey) {
-            _dagEdgeHoverCloseTimer = setTimeout(() => {
-              if (_openDagEdgeMode === 'preview' && _openDagEdgeKey === edge.edgeKey) {
-                closeDagEdgePopover(false);
+          if (surface.openEdgeKey !== edge.edgeKey) highlightDagEdgeForSurface(surface, edge.edgeKey, false);
+          clearDagEdgeHoverTimersForSurface(surface);
+          if (surface.openEdgeMode === 'preview' && surface.openEdgeKey === edge.edgeKey) {
+            surface.hoverCloseTimer = setTimeout(() => {
+              if (surface.openEdgeMode === 'preview' && surface.openEdgeKey === edge.edgeKey) {
+                closeDagEdgePopoverForSurface(surface, false);
               }
             }, 220);
           }
         });
         btn.addEventListener('focus', () => {
-          highlightDagEdge(edge.edgeKey, true);
-          if (_isRestoringEdgeFocus || _openDagEdgeMode === 'pinned' || isNodeInspectorOpen()) return;
-          openDagEdgePopover(edge, btn, { mode: 'preview' });
+          highlightDagEdgeForSurface(surface, edge.edgeKey, true);
+          if (surface.isRestoringEdgeFocus || surface.openEdgeMode === 'pinned' || (!isReadOnly && isNodeInspectorOpen())) return;
+          openDagEdgePopoverForSurface(surface, edge, btn, { mode: 'preview' });
         });
         btn.addEventListener('blur', (ev) => {
-          if (_openDagEdgeKey !== edge.edgeKey) highlightDagEdge(edge.edgeKey, false);
-          if (_openDagEdgeMode === 'preview' && _openDagEdgeKey === edge.edgeKey) {
-            const popoverEl = document.getElementById('dag-edge-popover');
+          if (surface.openEdgeKey !== edge.edgeKey) highlightDagEdgeForSurface(surface, edge.edgeKey, false);
+          if (surface.openEdgeMode === 'preview' && surface.openEdgeKey === edge.edgeKey) {
+            const popoverEl = document.getElementById(surface.popoverId);
             const next = ev.relatedTarget;
             if (next && popoverEl && typeof popoverEl.contains === 'function' && popoverEl.contains(next)) {
               return;
             }
-            closeDagEdgePopover(false);
+            closeDagEdgePopoverForSurface(surface, false);
           }
         });
 
-        if (_openDagEdgeKey === edge.edgeKey) {
+        if (surface.openEdgeKey === edge.edgeKey) {
           newOpenAnchor = btn;
         }
         if (focusedPillKey && focusedPillKey === edge.edgeKey) {
@@ -5704,31 +6055,503 @@ document.addEventListener('DOMContentLoaded', async () => {
         }
       }
 
-      if (_openDagEdgeKey) {
-        const refreshedEdge = _activeDagEdgeMap.get(_openDagEdgeKey);
+      if (surface.openEdgeKey) {
+        const refreshedEdge = surface.edgeMap.get(surface.openEdgeKey);
         if (refreshedEdge && newOpenAnchor) {
-          openDagEdgePopover(refreshedEdge, newOpenAnchor, {
-            mode: _openDagEdgeMode || 'pinned',
+          openDagEdgePopoverForSurface(surface, refreshedEdge, newOpenAnchor, {
+            mode: surface.openEdgeMode || 'pinned',
             preserveFocusRole: focusedPopoverRole
           });
         } else {
-          closeDagEdgePopover(false);
+          closeDagEdgePopoverForSurface(surface, false);
         }
       }
 
       if (newFocusedAnchor && typeof newFocusedAnchor.focus === 'function') {
-        _isRestoringEdgeFocus = true;
+        surface.isRestoringEdgeFocus = true;
         try {
           newFocusedAnchor.focus({ preventScroll: true });
         } catch {
           newFocusedAnchor.focus();
         } finally {
-          _isRestoringEdgeFocus = false;
+          surface.isRestoringEdgeFocus = false;
         }
       }
     }
   }
-  window.addEventListener('resize', () => scheduleDagConnectorsRefresh());
+
+  function locateCommitMessageInStream(commitRow, selectedRound = null) {
+    const commitId = commitRow?.commitId || commitRow?.commit_id || '';
+    const runId = selectedRound?.runId || '';
+    const messagesFlow = document.getElementById('messages-flow');
+    if (!messagesFlow || (!commitId && !runId)) return false;
+
+    const esc = (val) => (typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+      ? CSS.escape(val)
+      : String(val).replace(/"/g, '\\"'));
+
+    let targetEl = null;
+    if (runId) {
+      targetEl = messagesFlow.querySelector(`.chat-msg-row.assistant[data-run-id="${esc(runId)}"]`);
+    }
+    if (!targetEl && commitId) {
+      targetEl = messagesFlow.querySelector(`.chat-msg-row.assistant[data-run-id="${esc(commitId)}"]`);
+    }
+    if (!targetEl && commitId) {
+      const groupAssistants = messagesFlow.querySelectorAll(`.chat-msg-row.assistant[data-base-run-id="${esc(commitId)}"]`);
+      if (groupAssistants.length > 0) targetEl = groupAssistants[groupAssistants.length - 1];
+    }
+    if (!targetEl && commitId) {
+      targetEl =
+        messagesFlow.querySelector(`.chat-msg-row.user[data-base-run-id="${esc(commitId)}"]`) ||
+        document.getElementById('user-row-' + commitId);
+    }
+
+    if (!targetEl) {
+      localToast(t('workspace.history_dag.message_not_loaded'), 'info');
+      return false;
+    }
+
+    if (typeof window !== 'undefined' && window.innerWidth < 1024) {
+      const tabStream = document.getElementById('tab-btn-stream');
+      if (tabStream && !tabStream.classList.contains('active')) {
+        tabStream.click();
+      }
+    }
+
+    if (typeof targetEl.scrollIntoView === 'function') {
+      try {
+        targetEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      } catch {
+        targetEl.scrollIntoView();
+      }
+    }
+
+    messagesFlow.querySelectorAll('.chat-msg-row.is-located-flash').forEach(el => {
+      el.classList.remove('is-located-flash');
+    });
+    targetEl.classList.add('is-located-flash');
+    if (_locatedFlashTimer) clearTimeout(_locatedFlashTimer);
+    _locatedFlashTimer = setTimeout(() => {
+      targetEl.classList.remove('is-located-flash');
+      _locatedFlashTimer = null;
+    }, 1800);
+    return true;
+  }
+
+  function buildHistoryGeneratedAssetsForCandidate(commitRow, candidate) {
+    const vault = window.gitState?.assetVault || {};
+    const round = candidate?.round || null;
+    const ids = new Set();
+    if (Array.isArray(round?.generatedImageIds)) {
+      for (const id of round.generatedImageIds) {
+        if (typeof id === 'string' && id) ids.add(id);
+      }
+    }
+    if (Array.isArray(round?.nodes)) {
+      for (const n of round.nodes) {
+        if (!Array.isArray(n?.actual_outputs)) continue;
+        for (const out of n.actual_outputs) {
+          if (out?.asset_id) ids.add(out.asset_id);
+        }
+      }
+    }
+    if (
+      ids.size === 0 &&
+      candidate &&
+      !candidate.failed &&
+      Number(candidate.revision || 1) === Number(commitRow?.revision || 1) &&
+      !Array.isArray(round?.generatedImageIds) &&
+      Array.isArray(commitRow?.generatedAssets)
+    ) {
+      for (const a of commitRow.generatedAssets) {
+        if (a?.assetId) ids.add(a.assetId);
+      }
+    }
+    const result = [];
+    for (const aid of ids) {
+      const meta = vault[aid] || {};
+      result.push({
+        assetId: aid,
+        id: aid,
+        runId: candidate?.runId || '',
+        filename: meta.filename || meta.name || aid,
+        name: meta.filename || meta.name || aid,
+        modality: meta.modality || 'image',
+        r2Key: meta.r2Key || meta.r2_key || '',
+        previewUrl: meta.previewUrl || '',
+        assetStatus: candidate?.failed ? 'staging' : 'committed'
+      });
+    }
+    return result;
+  }
+
+  function renderHistoryDagView(commitRow, resolution) {
+    const titleEl = document.getElementById('history-dag-title');
+    const metaEl = document.getElementById('history-dag-meta');
+    const revisionsEl = document.getElementById('history-dag-revisions');
+    const noticeEl = document.getElementById('history-dag-notice');
+    const canvasEl = document.getElementById('history-dag-canvas-container');
+    const emptyEl = document.getElementById('history-dag-empty');
+    const locateCurrentBtn = document.getElementById('history-dag-locate-current');
+    if (!titleEl || !canvasEl || !emptyEl) return;
+
+    const candidates = Array.isArray(resolution?.candidates) ? resolution.candidates : [];
+    let selectedCandidate = null;
+    if (historyDagPreviewState.selectedCandidateKey) {
+      selectedCandidate =
+        candidates.find(c => c.key === historyDagPreviewState.selectedCandidateKey) || null;
+    }
+    if (!selectedCandidate && resolution?.defaultRun) {
+      selectedCandidate = resolution.defaultRun;
+      historyDagPreviewState.selectedCandidateKey = selectedCandidate.key;
+    }
+
+    const displayRev = selectedCandidate ? selectedCandidate.revision : (resolution?.targetRevision || commitRow?.revision || 1);
+    titleEl.textContent =
+      commitRow?.roundIndex !== null && commitRow?.roundIndex !== undefined
+        ? t('workspace.history_dag.title_round', { round: commitRow.roundIndex, revision: displayRev })
+        : t('workspace.history_dag.title_rev_only', { revision: displayRev });
+
+    if (locateCurrentBtn) {
+      locateCurrentBtn.disabled = !workspaceView.getCurrentCommitRow();
+    }
+
+    if (metaEl) {
+      metaEl.replaceChildren();
+      const addPill = (text) => {
+        if (!text) return;
+        const span = document.createElement('span');
+        span.className = 'history-dag-meta-pill';
+        span.textContent = text;
+        metaEl.appendChild(span);
+      };
+      addPill(commitRow?.branchTopic || commitRow?.branchId || '');
+      if (commitRow?.intentOp) {
+        addPill(getCompactIntentName(commitRow.intentOp));
+      }
+      const tpl = selectedCandidate?.round?.template;
+      if (tpl) {
+        const tplName = getLocale() === 'en' ? (tpl.name_en || tpl.name_zh || tpl.template_id) : (tpl.name_zh || tpl.name_en || tpl.template_id);
+        addPill(tplName);
+      }
+      if (commitRow?.commitId) {
+        addPill(`#${commitRow.commitId.slice(0, 8)}`);
+      }
+    }
+
+    if (revisionsEl) {
+      revisionsEl.replaceChildren();
+      const showRevBar =
+        candidates.length > 1 ||
+        candidates.some(c => c.failed || c.isConflictLocal || c.isConflictCloud) ||
+        (resolution?.missingExactRevision && candidates.length > 0);
+      revisionsEl.hidden = !showRevBar;
+      if (showRevBar) {
+        const lbl = document.createElement('span');
+        lbl.className = 'history-dag-rev-label';
+        lbl.textContent = t('workspace.history_dag.revisions_label');
+        revisionsEl.appendChild(lbl);
+
+        for (const cand of candidates) {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'history-dag-rev-btn';
+          btn.dataset.candidateKey = cand.key;
+          btn.dataset.runId = cand.runId;
+          btn.dataset.revision = String(cand.revision);
+          const isSelected = Boolean(selectedCandidate && selectedCandidate.key === cand.key);
+          if (isSelected) btn.classList.add('is-active');
+          if (cand.failed) btn.classList.add('is-failed');
+          if (cand.isConflictLocal || cand.isConflictCloud) btn.classList.add('is-conflict');
+          btn.setAttribute('aria-pressed', String(isSelected));
+
+          const parts = [t('workspace.history_dag.rev_pill', { revision: cand.revision })];
+          if (cand === resolution?.exactMatch) parts.push(t('workspace.history_dag.rev_latest'));
+          if (cand.failed) parts.push(t('workspace.history_dag.rev_failed'));
+          if (cand.isConflictLocal) parts.push(t('workspace.history_dag.rev_conflict_local'));
+          else if (cand.isConflictCloud) parts.push(t('workspace.history_dag.rev_conflict_cloud'));
+          btn.textContent = parts.join(' · ');
+
+          btn.onclick = () => {
+            historyDagPreviewState.selectedCandidateKey = cand.key;
+            renderHistoryDagView(commitRow, resolution);
+          };
+          revisionsEl.appendChild(btn);
+        }
+      }
+    }
+
+    if (noticeEl) {
+      noticeEl.replaceChildren();
+      const notices = [];
+      let isInfoOnly = false;
+      if (historyDagPreviewState.loading) {
+        notices.push(t('workspace.history_dag.loading'));
+        isInfoOnly = true;
+      } else {
+        if (historyDagPreviewState.paginationPaused) {
+          notices.push(t('workspace.history_dag.pagination_paused'));
+        }
+        if (resolution?.missingExactRevision) {
+          notices.push(
+            t('workspace.history_dag.missing_exact_rev', {
+              revision: resolution?.targetRevision || commitRow?.revision || 1
+            })
+          );
+        }
+        if (selectedCandidate?.failed) {
+          notices.push(t('workspace.history_dag.failed_notice'));
+        }
+        if (selectedCandidate?.isConflictLocal || selectedCandidate?.isConflictCloud) {
+          notices.push(t('workspace.history_dag.conflict_notice'));
+        }
+        if (selectedCandidate?.displayDetailsIncomplete) {
+          notices.push(t('workspace.history_dag.incomplete_details'));
+        }
+      }
+      noticeEl.hidden = notices.length === 0;
+      noticeEl.classList.toggle('is-info', isInfoOnly);
+      if (notices.length > 0) {
+        const textSpan = document.createElement('span');
+        textSpan.textContent = notices.join(' ');
+        noticeEl.appendChild(textSpan);
+
+        const canLoadMore =
+          !historyDagPreviewState.loading &&
+          !window.isWorkflowExecuting &&
+          resolution?.missingExactRevision &&
+          _sessionHistoryCache &&
+          _sessionHistoryCache.nextBefore !== null;
+        if (canLoadMore) {
+          const moreBtn = document.createElement('button');
+          moreBtn.type = 'button';
+          moreBtn.className = 'history-dag-action-btn';
+          moreBtn.textContent = t('workspace.history_dag.load_more');
+          moreBtn.onclick = () => {
+            void loadMoreHistoryPagesForPreview(commitRow, _historyDagRequestSeq);
+          };
+          noticeEl.appendChild(moreBtn);
+        }
+      }
+    }
+
+    if (selectedCandidate && selectedCandidate.hasNodes) {
+      canvasEl.hidden = false;
+      emptyEl.hidden = true;
+      emptyEl.replaceChildren();
+
+      const round = selectedCandidate.round;
+      historyDagSurface.commitId = commitRow?.commitId || null;
+      historyDagSurface.activeRunId = selectedCandidate.runId || '';
+      historyDagSurface.generatedAssets = buildHistoryGeneratedAssetsForCandidate(commitRow, selectedCandidate);
+      historyDagSurface.evidenceGroupCollapsed = false;
+      historyDagSurface.stackExpanded = false;
+
+      const nodesCopy = Array.isArray(round.nodes) ? round.nodes : [];
+      renderDagNodesForSurface(historyDagSurface, nodesCopy, {
+        prompt: round.userPrompt || commitRow?.prompt || '',
+        assets: Array.isArray(round.assets) ? round.assets : [],
+        intentState: round.intentState || commitRow?.intentOp || null,
+        isFirewall: nodesCopy.some(n => n?.role_id === 'role_edge_firewall' || n?.status === 'blocked'),
+        isUnreachable: nodesCopy.some(n => n?.role_id === 'role_unreachable' || n?.status === 'unreachable'),
+        isFailed: Boolean(selectedCandidate.failed),
+        isHistory: true
+      });
+    } else {
+      closeDagEdgePopoverForSurface(historyDagSurface, false);
+      historyDagSurface.nodes = [];
+      historyDagSurface.edgeMap = new Map();
+      historyDagSurface.commitId = commitRow?.commitId || null;
+      historyDagSurface.activeRunId = selectedCandidate?.runId || '';
+      const histNodes = document.getElementById(historyDagSurface.nodesId);
+      if (histNodes) histNodes.replaceChildren();
+      const histSvg = document.getElementById(historyDagSurface.svgId);
+      if (histSvg) histSvg.replaceChildren();
+      const histLabels = document.getElementById(historyDagSurface.labelsId);
+      if (histLabels) histLabels.replaceChildren();
+
+      canvasEl.hidden = true;
+      emptyEl.hidden = false;
+      emptyEl.replaceChildren();
+
+      const msgP = document.createElement('p');
+      if (historyDagPreviewState.loading) {
+        msgP.textContent = t('workspace.history_dag.loading');
+      } else if (selectedCandidate && !selectedCandidate.hasNodes) {
+        msgP.textContent = t('workspace.history_dag.summary_only');
+      } else if (resolution?.missingExactRevision && candidates.length > 0) {
+        msgP.textContent = t('workspace.history_dag.missing_exact_rev', {
+          revision: resolution?.targetRevision || commitRow?.revision || 1
+        });
+      } else {
+        msgP.textContent = t('workspace.history_dag.unavailable');
+      }
+      emptyEl.appendChild(msgP);
+
+      const summaryText = selectedCandidate?.round?.assistantOutput || commitRow?.outputSummary || '';
+      const promptPreview = selectedCandidate?.round?.userPrompt || commitRow?.prompt || '';
+      if (promptPreview || summaryText) {
+        const box = document.createElement('div');
+        box.className = 'history-dag-empty-summary';
+        const lines = [];
+        if (promptPreview) lines.push(`${t('workspace.tree.prompt_label')}: ${promptPreview}`);
+        if (summaryText) lines.push(`${t('workspace.tree.summary_label')}: ${summaryText.slice(0, 600)}`);
+        box.textContent = lines.join('\n\n');
+        emptyEl.appendChild(box);
+      }
+    }
+  }
+
+  async function loadMoreHistoryPagesForPreview(commitRow, reqSeq, maxPages = 8) {
+    const accountId = window.historyAccountId;
+    const sessionId = window.chatSessionId;
+    if (!accountId || !sessionId || !commitRow?.commitId) return;
+    const isStillValid = () =>
+      reqSeq === _historyDagRequestSeq &&
+      accountId === window.historyAccountId &&
+      sessionId === window.chatSessionId &&
+      workspaceView.getViewMode() === 'history_dag' &&
+      !window.isWorkflowExecuting;
+
+    if (!isStillValid()) {
+      if (window.isWorkflowExecuting && reqSeq === _historyDagRequestSeq) {
+        historyDagPreviewState.paginationPaused = true;
+        renderHistoryDagView(commitRow, historyDagPreviewState.lastResolution);
+      }
+      return;
+    }
+
+    const cache = getOrCreateSessionHistoryCache(accountId, sessionId);
+    if (!cache || cache.nextBefore === null) return;
+
+    historyDagPreviewState.loading = true;
+    historyDagPreviewState.paginationPaused = false;
+    renderHistoryDagView(commitRow, historyDagPreviewState.lastResolution);
+
+    let pagesFetched = 0;
+    try {
+      while (pagesFetched < maxPages && isStillValid()) {
+        const currentCache = getOrCreateSessionHistoryCache(accountId, sessionId);
+        if (!currentCache || currentCache.nextBefore === null) break;
+        const cursor = currentCache.nextBefore === false ? null : currentCache.nextBefore;
+        const page = await fetchHistoryPage(accountId, sessionId, cursor);
+        if (!isStillValid()) return;
+        const nextBefore = page && 'nextBefore' in page ? page.nextBefore : null;
+        _sessionHistoryCache = mergeRoundsIntoHistoryCache(currentCache, {
+          rounds: Array.isArray(page?.rounds) ? page.rounds : [],
+          nextBefore,
+          replaceCursor: true,
+          markPageLoaded: true
+        });
+        pagesFetched++;
+        const updatedRes = resolveCommitHistoryRuns(commitRow, _sessionHistoryCache);
+        historyDagPreviewState.lastResolution = updatedRes;
+        if (!updatedRes.missingExactRevision || _sessionHistoryCache.nextBefore === null) {
+          break;
+        }
+      }
+    } catch {
+      if (!isStillValid()) return;
+    } finally {
+      if (
+        reqSeq === _historyDagRequestSeq &&
+        accountId === window.historyAccountId &&
+        sessionId === window.chatSessionId &&
+        workspaceView.getViewMode() === 'history_dag'
+      ) {
+        historyDagPreviewState.loading = false;
+        if (window.isWorkflowExecuting) {
+          historyDagPreviewState.paginationPaused = true;
+        }
+        const finalRes = resolveCommitHistoryRuns(commitRow, _sessionHistoryCache);
+        historyDagPreviewState.lastResolution = finalRes;
+        renderHistoryDagView(commitRow, finalRes);
+      }
+    }
+  }
+
+  async function openCommitHistoryDag(commitRow, { preferCandidateKey = null, autoLoadPages = true } = {}) {
+    if (!commitRow || !commitRow.commitId) return;
+    const accountId = window.historyAccountId;
+    const sessionId = window.chatSessionId;
+    if (!accountId || !sessionId) return;
+
+    const reqSeq = ++_historyDagRequestSeq;
+    historyDagPreviewState.commitId = commitRow.commitId;
+    historyDagPreviewState.selectedCandidateKey = preferCandidateKey;
+    historyDagPreviewState.loading = false;
+    historyDagPreviewState.paginationPaused = false;
+
+    const cache = getOrCreateSessionHistoryCache(accountId, sessionId);
+    const pending = readPendingHistoryRuns(accountId, sessionId);
+    if (pending.length > 0 && cache) {
+      _sessionHistoryCache = mergeRoundsIntoHistoryCache(cache, { pendingEntries: pending });
+    }
+
+    const resolution = resolveCommitHistoryRuns(commitRow, _sessionHistoryCache);
+    historyDagPreviewState.lastResolution = resolution;
+    workspaceView.showHistoryDag(true);
+
+    if (autoLoadPages && resolution.missingExactRevision) {
+      if (window.isWorkflowExecuting) {
+        historyDagPreviewState.paginationPaused = true;
+        renderHistoryDagView(commitRow, resolution);
+        return;
+      }
+      if (_sessionHistoryCache && _sessionHistoryCache.nextBefore !== null) {
+        renderHistoryDagView(commitRow, resolution);
+        await loadMoreHistoryPagesForPreview(commitRow, reqSeq);
+        return;
+      }
+    }
+
+    renderHistoryDagView(commitRow, resolution);
+  }
+
+  document.getElementById('history-dag-back-live')?.addEventListener('click', () => {
+    workspaceView.showHistoryDag(false);
+  });
+  document.getElementById('history-dag-back-tree')?.addEventListener('click', () => {
+    workspaceView.showTree(true);
+  });
+  document.getElementById('history-dag-locate-current')?.addEventListener('click', () => {
+    workspaceView.locateCurrentInTree();
+  });
+  document.getElementById('history-dag-locate-msg')?.addEventListener('click', () => {
+    const row = historyDagPreviewState.commitId
+      ? workspaceView.getCommitRow(historyDagPreviewState.commitId)
+      : null;
+    if (!row) return;
+    const candidates = historyDagPreviewState.lastResolution?.candidates || [];
+    const activeCand =
+      candidates.find(c => c.key === historyDagPreviewState.selectedCandidateKey) ||
+      historyDagPreviewState.lastResolution?.defaultRun ||
+      null;
+    locateCommitMessageInStream(row, activeCand?.round || null);
+  });
+
+  const historyCanvasContainerEl = document.getElementById(historyDagSurface.canvasId);
+  if (historyCanvasContainerEl) {
+    historyCanvasContainerEl.addEventListener('scroll', () => {
+      if (workspaceView.getViewMode() !== 'history_dag') return;
+      const w = Math.max(historyCanvasContainerEl.scrollWidth || 0, historyCanvasContainerEl.clientWidth || 0);
+      const h = Math.max(historyCanvasContainerEl.scrollHeight || 0, historyCanvasContainerEl.clientHeight || 0);
+      if (w !== historyDagSurface.lastCanvasScrollSize.w || h !== historyDagSurface.lastCanvasScrollSize.h) {
+        scheduleDagConnectorsRefreshForSurface(historyDagSurface);
+      } else if (historyDagSurface.openEdgeKey && historyDagSurface.openAnchorEl) {
+        const popover = document.getElementById(historyDagSurface.popoverId);
+        positionDagEdgePopover(popover, historyDagSurface.openAnchorEl);
+      }
+    }, { passive: true });
+  }
+
+  window.addEventListener('resize', () => {
+    scheduleDagConnectorsRefresh();
+    if (workspaceView.getViewMode() === 'history_dag') {
+      scheduleDagConnectorsRefreshForSurface(historyDagSurface);
+    }
+  });
 
   let dagResizeObserver = null;
   function initDagResizeObserver() {
@@ -5755,12 +6578,12 @@ document.addEventListener('DOMContentLoaded', async () => {
       canvasContainer.addEventListener('scroll', () => {
         const w = Math.max(canvasContainer.scrollWidth || 0, canvasContainer.clientWidth || 0);
         const h = Math.max(canvasContainer.scrollHeight || 0, canvasContainer.clientHeight || 0);
-        if (w !== _lastCanvasScrollSize.w || h !== _lastCanvasScrollSize.h) {
+        if (w !== liveDagSurface.lastCanvasScrollSize.w || h !== liveDagSurface.lastCanvasScrollSize.h) {
           scheduleDagConnectorsRefresh();
-        } else if (_openDagEdgeKey && _openDagEdgeAnchorEl) {
+        } else if (liveDagSurface.openEdgeKey && liveDagSurface.openAnchorEl) {
           const popover = document.getElementById('dag-edge-popover');
           if (popover && !popover.hidden) {
-            positionDagEdgePopover(popover, _openDagEdgeAnchorEl);
+            positionDagEdgePopover(popover, liveDagSurface.openAnchorEl);
           }
         }
       }, { passive: true });
@@ -6734,6 +7557,9 @@ document.addEventListener('DOMContentLoaded', async () => {
       const userRow = document.createElement('div');
       userRow.className = 'chat-msg-row user';
       userRow.id = 'user-row-' + runId;
+      userRow.dataset.runId = runId;
+      userRow.dataset.baseRunId = runId;
+      _currentActiveUserRowId = userRow.id;
       
       let attachmentsHtml = '';
       if (selectedFiles.length > 0) {
@@ -6809,6 +7635,10 @@ document.addEventListener('DOMContentLoaded', async () => {
     assistantRow.className = 'chat-msg-row assistant';
     const assistantId = 'assistant-msg-' + Date.now();
     assistantRow.id = assistantId;
+    assistantRow.dataset.runId = runId;
+    assistantRow.dataset.baseRunId = reRouteOptions.isSwitch
+      ? (window._currentRoundFrozenInput?.baseRunId || runId)
+      : runId;
     currentActiveAssistantId = assistantId;
 
     assistantRow.innerHTML = `
@@ -7464,6 +8294,20 @@ document.addEventListener('DOMContentLoaded', async () => {
       if (data.run_id) {
         window._activeServerRunId = data.run_id;
         window._activeDagRunId = data.run_id;
+        const activeAssistantRow = document.getElementById(assistantId);
+        if (activeAssistantRow) {
+          activeAssistantRow.dataset.runId = data.run_id;
+          if (!streamOptions?.isReRun && !data.is_clarification_required) {
+            activeAssistantRow.dataset.baseRunId = data.run_id;
+          }
+        }
+        if (!streamOptions?.isReRun && !data.is_clarification_required && _currentActiveUserRowId) {
+          const activeUserRow = document.getElementById(_currentActiveUserRowId);
+          if (activeUserRow) {
+            activeUserRow.dataset.runId = data.run_id;
+            activeUserRow.dataset.baseRunId = data.run_id;
+          }
+        }
         if (!streamOptions?.isReRun && window._currentRoundFrozenInput && !data.is_clarification_required) {
           window._currentRoundFrozenInput.baseRunId = data.run_id;
         }
@@ -9475,11 +10319,19 @@ document.addEventListener('DOMContentLoaded', async () => {
     if (edgePopover && !edgePopover.hidden && !e.target.closest('#dag-edge-popover') && !e.target.closest('.dag-edge-pill')) {
       closeDagEdgePopover(false);
     }
+    const histEdgePopover = document.getElementById(historyDagSurface.popoverId);
+    if (histEdgePopover && !histEdgePopover.hidden && !e.target.closest(`#${historyDagSurface.popoverId}`) && !e.target.closest('.dag-edge-pill')) {
+      closeDagEdgePopoverForSurface(historyDagSurface, false);
+    }
   });
 
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && _openDagEdgeKey) {
-      closeDagEdgePopover(true);
+    if (e.key === 'Escape') {
+      if (historyDagSurface.openEdgeKey) {
+        closeDagEdgePopoverForSurface(historyDagSurface, true);
+      } else if (liveDagSurface.openEdgeKey) {
+        closeDagEdgePopover(true);
+      }
     }
   });
 
@@ -9558,9 +10410,24 @@ document.addEventListener('DOMContentLoaded', async () => {
       tabBtnStream.classList.remove('active');
       canvasPane?.classList.add('tab-active');
       streamPane?.classList.remove('tab-active');
-      requestAnimationFrame(() => renderDagSvgConnectors());
-      setTimeout(() => renderDagSvgConnectors(), 50);
-      setTimeout(() => renderDagSvgConnectors(), 200);
+      requestAnimationFrame(() => {
+        renderDagSvgConnectors();
+        if (workspaceView.getViewMode() === 'history_dag') {
+          scheduleDagConnectorsRefreshForSurface(historyDagSurface);
+        }
+      });
+      setTimeout(() => {
+        renderDagSvgConnectors();
+        if (workspaceView.getViewMode() === 'history_dag') {
+          scheduleDagConnectorsRefreshForSurface(historyDagSurface);
+        }
+      }, 50);
+      setTimeout(() => {
+        renderDagSvgConnectors();
+        if (workspaceView.getViewMode() === 'history_dag') {
+          scheduleDagConnectorsRefreshForSurface(historyDagSurface);
+        }
+      }, 200);
     };
     tabBtnStream.onclick = () => {
       tabBtnStream.classList.add('active');
@@ -9896,6 +10763,14 @@ document.addEventListener('DOMContentLoaded', async () => {
       renderDagNodesWithAnchors(window.lastDagNodesToRender, window.lastDagOptions || {});
     } else {
       scheduleDagConnectorsRefresh();
+    }
+    if (workspaceView.getViewMode() === 'history_dag' && historyDagPreviewState.commitId) {
+      const row = workspaceView.getCommitRow(historyDagPreviewState.commitId);
+      if (row) {
+        const res = resolveCommitHistoryRuns(row, _sessionHistoryCache);
+        historyDagPreviewState.lastResolution = res;
+        renderHistoryDagView(row, res);
+      }
     }
   };
   if (getLocale() !== initialLocale) refreshWorkflowLocale();

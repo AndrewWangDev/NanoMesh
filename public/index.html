@@ -271,6 +271,34 @@
           </div>
         </div>
       </section>
+      <section id="history-dag-container" class="history-dag-container" aria-labelledby="history-dag-title" hidden>
+        <header class="history-dag-banner" id="history-dag-banner">
+          <div class="history-dag-banner-main">
+            <div class="history-dag-banner-heading">
+              <span class="history-dag-readonly-badge" data-i18n="workspace.history_dag.readonly_badge">Read-only history</span>
+              <h2 id="history-dag-title" class="history-dag-title"></h2>
+            </div>
+            <div class="history-dag-meta" id="history-dag-meta"></div>
+          </div>
+          <div class="history-dag-actions">
+            <button type="button" id="history-dag-locate-msg" class="history-dag-action-btn" data-i18n="workspace.history_dag.locate_message">Locate message</button>
+            <button type="button" id="history-dag-locate-current" class="history-dag-action-btn" data-i18n="workspace.tree.locate_current">Locate current</button>
+            <button type="button" id="history-dag-back-tree" class="history-dag-action-btn" data-i18n="workspace.history_dag.back_tree">Session tree</button>
+            <button type="button" id="history-dag-back-live" class="history-dag-action-btn is-primary" data-i18n="workspace.history_dag.back_live">Live workflow</button>
+          </div>
+          <div class="history-dag-revisions" id="history-dag-revisions" role="group" hidden></div>
+          <div class="history-dag-notice" id="history-dag-notice" role="status" hidden></div>
+        </header>
+        <div class="history-dag-stage">
+          <div class="dag-canvas-container is-history-readonly" id="history-dag-canvas-container">
+            <svg class="dag-svg-canvas" id="history-dag-svg-canvas"></svg>
+            <div class="dag-nodes-container" id="history-dag-nodes-container"></div>
+            <div class="dag-edge-labels-layer" id="history-dag-edge-labels-layer" aria-label="Historical workflow edge asset labels"></div>
+          </div>
+          <div class="history-dag-empty" id="history-dag-empty" hidden></div>
+        </div>
+        <aside class="dag-edge-popover is-history-readonly" id="history-dag-edge-popover" role="dialog" aria-modal="false" hidden></aside>
+      </section>
       <!-- Unified Control Bar: [Back to Workbench] | Snapshot selector dropdown | [Apply Changes] -->
       <div class="unified-control-bar" id="unified-control-bar" style="display:none;">
         <button class="control-bar-ghost-btn" id="console-back-btn" title="Back to Home">
