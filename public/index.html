@@ -24,8 +24,9 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono&family=Noto+Sans+SC:wght@400;500;700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/style.css?v=20261130-release1">
+  <link rel="stylesheet" href="/style.css?v=20261215-views">
   <link rel="stylesheet" href="/settings.css?v=1791660000000">
+  <link rel="stylesheet" href="/visualization.css?v=20261215-views">
   <script src="https://cdn.jsdelivr.net/npm/marked@12.0.2/marked.min.js" integrity="sha384-/TQbtLCAerC3jgaim+N78RZSDYV7ryeoBCVqTuzRrFec2akfBkHS7ACQ3PQhvMVi" crossorigin="anonymous"></script>
   <script src="https://cdn.jsdelivr.net/npm/dompurify@3.5.1/dist/purify.min.js" integrity="sha384-0wW2WsM7JTc/TTsxe+kNSzU+dvZH64ADzDeTAofsegjyZ0zHFqR13c2PNlRYidAV" crossorigin="anonymous"></script>
   <link rel="icon" href="/favicon.ico" sizes="any">
@@ -227,6 +228,49 @@
   <div class="workspace-viewport" id="workspace-viewport">
     <!-- Left 65% Pane: DAG Whitebox Workbench -->
     <section class="workbench-canvas-pane" id="workbench-canvas-pane">
+      <div class="workspace-view-switcher" id="workspace-view-switcher" role="group" hidden>
+        <button type="button" id="view-workflow" aria-controls="dag-canvas-container" aria-pressed="true">
+          <svg aria-hidden="true" viewBox="0 0 20 20"><rect x="1.5" y="7" width="6" height="6" rx="1.5"/><path d="M8 10h2V5h3m-3 5v5h3"/><rect x="13" y="2.5" width="5" height="5" rx="1"/><rect x="13" y="12.5" width="5" height="5" rx="1"/></svg>
+          <span data-i18n="workspace.workflow">Workflow</span>
+        </button>
+        <button type="button" id="view-session-tree" aria-controls="session-tree-container" aria-pressed="false">
+          <svg aria-hidden="true" viewBox="0 0 20 20"><circle cx="5" cy="4" r="2"/><circle cx="5" cy="16" r="2"/><circle cx="15" cy="5" r="2"/><path d="M5 6v8m10-7c0 6-10 2-10 7"/></svg>
+          <span data-i18n="workspace.tree">Session tree</span>
+        </button>
+      </div>
+      <section id="session-tree-container" aria-labelledby="session-tree-title" hidden>
+        <div class="session-tree-shell">
+          <header class="session-tree-header">
+            <div class="session-tree-heading">
+              <h2 id="session-tree-title" data-i18n="workspace.tree">Session tree</h2>
+              <p id="session-tree-count" role="status"></p>
+            </div>
+            <div class="session-tree-controls">
+              <div class="session-tree-legend" aria-label="Legend">
+                <span class="tree-legend-item">
+                  <svg aria-hidden="true" viewBox="0 0 24 10" width="24" height="10"><line x1="1" y1="5" x2="23" y2="5" class="tree-legend-solid"/></svg>
+                  <span data-i18n="workspace.tree.legend_parent">Parent lineage</span>
+                </span>
+                <span class="tree-legend-item">
+                  <svg aria-hidden="true" viewBox="0 0 24 10" width="24" height="10"><line x1="1" y1="5" x2="23" y2="5" class="tree-legend-dashed"/></svg>
+                  <span data-i18n="workspace.tree.legend_ref">Source ref</span>
+                </span>
+                <span class="tree-legend-item">
+                  <svg aria-hidden="true" viewBox="0 0 14 14" width="14" height="14"><circle cx="7" cy="7" r="5.5" class="tree-legend-current-ring"/><circle cx="7" cy="7" r="3" class="tree-legend-current-dot"/></svg>
+                  <span data-i18n="workspace.current">Current</span>
+                </span>
+              </div>
+              <button type="button" id="session-tree-locate-current" class="session-tree-locate-btn" disabled data-i18n="workspace.tree.locate_current">Locate current</button>
+            </div>
+          </header>
+          <div id="session-tree-notices" class="session-tree-notices" role="status" hidden></div>
+          <ol id="session-branch-heads" class="session-branch-heads"></ol>
+          <div class="session-tree-body">
+            <div id="session-tree-graph" class="session-tree-graph-scroll"></div>
+            <aside id="session-tree-detail" class="session-tree-detail" aria-live="polite"></aside>
+          </div>
+        </div>
+      </section>
       <!-- Unified Control Bar: [Back to Workbench] | Snapshot selector dropdown | [Apply Changes] -->
       <div class="unified-control-bar" id="unified-control-bar" style="display:none;">
         <button class="control-bar-ghost-btn" id="console-back-btn" title="Back to Home">
@@ -870,7 +914,7 @@
 
   <div id="toast-container" class="toast-container"></div>
 
-  <script type="module" src="/i18n-init.js?v=20261205-copy"></script>
-  <script type="module" src="/app.js?v=20261205-locale"></script>
+  <script type="module" src="/i18n-init.js?v=20261215-views"></script>
+  <script type="module" src="/app.js?v=20261215-views"></script>
 </body>
 </html>

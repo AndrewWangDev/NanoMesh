@@ -1,5 +1,5 @@
 /* public/auth.js */
-import { t, setLocale, getLocale } from './i18n.js?v=20261205-copy';
+import { t, setLocale, getLocale } from './i18n.js?v=20261215-views';
 
 export function checkTermsAgreed() {
   const termsCheckbox = document.getElementById('terms-checkbox');

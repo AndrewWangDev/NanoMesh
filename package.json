@@ -15,7 +15,7 @@
     "lint": "eslint src/ tests/ --max-warnings=0",
     "format:check": "prettier --check \"src/**/*.{ts,js}\" \"tests/**/*.{ts,js}\"",
     "format": "prettier --write \"src/**/*.{ts,js}\" \"tests/**/*.{ts,js}\"",
-    "test": "tsx tests/unit_test.ts && tsx tests/integration_test.ts && tsx tests/sqlite_state_closure_test.ts"
+    "test": "tsx tests/unit_test.ts && tsx tests/integration_test.ts && tsx tests/sqlite_state_closure_test.ts && tsx tests/intent_test.ts && tsx tests/recall_test.ts && tsx tests/intent_eval.ts --verify"
   },
   "dependencies": {
     "aws4fetch": "^1.0.19",

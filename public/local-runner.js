@@ -214,7 +214,11 @@ self.onmessage = async (e) => {
         }, onModelReady);
         self.postMessage({
           type: 'GENERATE_COMPLETE', role_id, model_id, output: '生成图像',
-          outputBlob, outputModality, device: 'webgpu', duration_ms: Math.round(performance.now() - startTime)
+          outputBlob, outputModality, device: 'webgpu', duration_ms: Math.round(performance.now() - startTime),
+          actual_input_channels: {
+            used_prompt: Boolean(String(user_prompt || '').trim()),
+            used_media_modality: null
+          }
         });
         return;
       }
@@ -257,8 +261,13 @@ self.onmessage = async (e) => {
           const output = outputModality === 'image' ? '生成图像'
             : outputModality === 'audio' ? '生成音频' : value?.generated_text || value?.text;
           if (!output?.trim()) throw new Error('本地感知模型没有产生文本');
+          const actualInputChannels = media?.modality === 'audio'
+            ? { used_prompt: false, used_media_modality: 'audio' }
+            : media?.modality === 'image'
+              ? { used_prompt: false, used_media_modality: 'image' }
+              : { used_prompt: Boolean(String(user_prompt || '').trim()), used_media_modality: null };
           self.postMessage({type:'TEXT_CHUNK',role_id,model_id,chunk:output,device:runner.usedDevice});
-          self.postMessage({type:'GENERATE_COMPLETE',role_id,model_id,output,outputBlob,outputModality,device:runner.usedDevice,duration_ms:Math.round(performance.now()-startTime)});
+          self.postMessage({type:'GENERATE_COMPLETE',role_id,model_id,output,outputBlob,outputModality,device:runner.usedDevice,duration_ms:Math.round(performance.now()-startTime),actual_input_channels:actualInputChannels});
           return;
         } finally { if (media?.modality === 'image') input.close(); }
       }
@@ -387,7 +396,11 @@ self.onmessage = async (e) => {
         model_id,
         output: fullGeneratedText,
         duration_ms: totalDuration,
-        device: usedDevice
+        device: usedDevice,
+        actual_input_channels: {
+          used_prompt: Boolean(String(user_prompt || '').trim()),
+          used_media_modality: null
+        }
       });
 
     } catch (err) {

@@ -3,7 +3,8 @@ import {
   t, setLocale, getLocale, 
   getCompactRoleName, getCompactModelName, 
   getCompactIntentName, getCompactArbitrationText, formatMeasuredDuration
-} from './i18n.js?v=20261205-copy';
+} from './i18n.js?v=20261215-views';
+import { createWorkspaceView } from './workspace-view.js?v=20261215-views';
 
 function localToast(message, type = 'error') {
   const container = document.getElementById('toast-container');
@@ -581,6 +582,20 @@ window.openSettingsModal = function(tabName = 'account') {
 };
 
 document.addEventListener('DOMContentLoaded', async () => {
+  const workspaceView = createWorkspaceView(t, () => renderDagSvgConnectors(), () => {
+    // Inputs are saved on input/change. Dismissing the inspector here must not
+    // trigger the document click handler's write-back of an untouched node.
+    document.getElementById('node-inspector-popover').style.display = 'none';
+    document.getElementById('macro-dropdown').style.display = 'none';
+    currentInspectedNodeRoleId = null;
+  });
+  let restoredLegacyConfirmedTurns = 0;
+  const _browserLocalNodeExecCache = new Map();
+  const _firstSavedRoundCache = new Map();
+  const getWorkspaceSyncOptions = () =>
+    restoredLegacyConfirmedTurns > 0
+      ? { legacyConfirmedTurns: restoredLegacyConfirmedTurns }
+      : undefined;
 
   // Billing Filters
   const billingFilters = document.querySelectorAll('.billing-filter-pill');
@@ -909,6 +924,9 @@ document.addEventListener('DOMContentLoaded', async () => {
             const data = await res.json();
             if (window.historyAccountId !== data.user_id) {
               window.historyAccountId = null;
+              restoredLegacyConfirmedTurns = 0;
+              workspaceView.reset();
+              resetRunTrackingCaches({ clearFirstSaved: true });
               if (typeof window.resetLedgerCache === 'function') window.resetLedgerCache();
               renderHistoryList();
               window.location.reload();
@@ -971,6 +989,9 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   document.getElementById('logout-btn')?.addEventListener('click', async () => {
     window.historyAccountId = null;
+    restoredLegacyConfirmedTurns = 0;
+    workspaceView.reset();
+    resetRunTrackingCaches({ clearFirstSaved: true });
     if (typeof window.resetLedgerCache === 'function') window.resetLedgerCache();
     renderHistoryList();
     await fetch('/api/auth/logout', { method: 'POST' });
@@ -1001,6 +1022,9 @@ document.addEventListener('DOMContentLoaded', async () => {
       }
     } else {
       window.historyAccountId = null;
+      restoredLegacyConfirmedTurns = 0;
+      workspaceView.reset();
+      resetRunTrackingCaches({ clearFirstSaved: true });
       if (typeof window.resetLedgerCache === 'function') window.resetLedgerCache();
       window.location.href = '/login.html';
     }
@@ -1709,6 +1733,10 @@ document.addEventListener('DOMContentLoaded', async () => {
       const m = a.modality || (a.type && a.type.startsWith('image/') ? 'image' : (a.type && a.type.startsWith('audio/') ? 'audio' : ''));
       return m === 'image' || m === 'audio';
     });
+    workspaceView.sync(
+      window.historyAccountId ? gs : null,
+      typeof getWorkspaceSyncOptions === 'function' ? getWorkspaceSyncOptions() : undefined
+    );
   }
 
   function commitTurnTransaction(tx) {
@@ -1890,6 +1918,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
     window._currentStagedNewFiles = [];
     window._currentRoundGeneratedAssets = [];
+    if (typeof clearBrowserLocalNodeExecCache === 'function') clearBrowserLocalNodeExecCache();
     window._pendingRoundTrace = null;
     syncLegacyGlobalsFromGitState();
   }
@@ -2273,6 +2302,8 @@ document.addEventListener('DOMContentLoaded', async () => {
   }
 
   function resetToRootInterface() {
+    restoredLegacyConfirmedTurns = 0;
+    workspaceView.reset();
     // 1. Abort active execution if running
     pendingDownloadCancellation = null;
     historyOpenRequest++;
@@ -2354,6 +2385,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     window._currentPreFlightSnapshot = null;
     window._currentStagedNewFiles = [];
     window._currentRoundGeneratedAssets = [];
+    resetRunTrackingCaches({ clearFirstSaved: true });
     window._pendingRoundTrace = null;
     window._pendingClarificationContext = null;
     window.currentRunningTemplateId = null;
@@ -3039,6 +3071,488 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
   }
 
+  const ALLOWED_NODE_INPUT_KINDS = new Set([
+    'user_prompt',
+    'raw_media',
+    'cached_text',
+    'document_text',
+    'upstream_text',
+    'generated_media',
+    'history_context'
+  ]);
+  const ALLOWED_NODE_OUTPUT_KINDS = new Set(['text', 'image', 'audio']);
+  const ALLOWED_NODE_COVERAGES = new Set(['full', 'partial', 'unknown']);
+  const ALLOWED_NODE_MEDIA_STATUSES = new Set(['local_uploaded', 'staging', 'committed']);
+  const ALLOWED_NODE_CACHE_SOURCES = new Set(['historical_asset', 'deterministic_cache']);
+  const ALLOWED_NODE_EXEC_MODES = new Set(['sequential', 'parallel', 'cached', 'browser']);
+  const ALLOWED_NODE_IO_FACT_SOURCES = new Set(['actual', 'planned', 'unknown']);
+  const ALLOWED_FACT_MODALITIES = new Set(['text', 'image', 'audio', 'text_doc']);
+  const MAX_NODE_INPUT_FACTS = 24;
+  const MAX_NODE_OUTPUT_FACTS = 8;
+  const MAX_FACT_FILENAME_CHARS = 80;
+  const HISTORY_ROUND_UTF8_LIMIT = 512 * 1024;
+  const HISTORY_REQUEST_UTF8_LIMIT = 1024 * 1024;
+  const _utf8Encoder = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null;
+
+  function utf8ByteLength(str) {
+    if (typeof str !== 'string') return 0;
+    if (_utf8Encoder) return _utf8Encoder.encode(str).byteLength;
+    return unescape(encodeURIComponent(str)).length;
+  }
+
+  function findActiveDagNode(nodes, { nodeId, roleId } = {}) {
+    if (!Array.isArray(nodes) || nodes.length === 0) return null;
+    const cleanNodeId = typeof nodeId === 'string' && nodeId.trim() ? nodeId.trim() : '';
+    if (cleanNodeId) {
+      return nodes.find(nd => nd && (nd.node_id || nd.role_id) === cleanNodeId) || null;
+    }
+    const cleanRoleId = typeof roleId === 'string' && roleId.trim() ? roleId.trim() : '';
+    if (!cleanRoleId) return null;
+    const matches = nodes.filter(nd => nd && (nd.role_id || nd.role?.role_id) === cleanRoleId);
+    return matches.length === 1 ? matches[0] : null;
+  }
+
+  function isMatchingActiveRunEvent(data, assistantId) {
+    if (data?.account_id && window.historyAccountId && data.account_id !== window.historyAccountId) {
+      return false;
+    }
+    if (data?.session_id && window.chatSessionId && data.session_id !== window.chatSessionId) {
+      return false;
+    }
+    if (
+      data?.run_id &&
+      window._activeDagRunId &&
+      data.run_id !== window._activeDagRunId
+    ) {
+      return false;
+    }
+    return true;
+  }
+
+  function browserLocalExecCacheKey({ accountId, sessionId, runId, nodeId, handshakeId }) {
+    return `${accountId || ''}::${sessionId || ''}::${runId || ''}::${nodeId || ''}::${handshakeId || ''}`;
+  }
+
+  function clearBrowserLocalNodeExecCache(scope = null) {
+    if (!scope) {
+      _browserLocalNodeExecCache.clear();
+      return;
+    }
+    const filters = [
+      scope.accountId ? ['accountId', scope.accountId] : null,
+      scope.sessionId ? ['sessionId', scope.sessionId] : null,
+      scope.runId ? ['runId', scope.runId] : null,
+      scope.nodeId ? ['nodeId', scope.nodeId] : null,
+      scope.handshakeId ? ['handshakeId', scope.handshakeId] : null
+    ].filter(Boolean);
+    if (filters.length === 0) return;
+    for (const [k, v] of _browserLocalNodeExecCache.entries()) {
+      if (filters.every(([field, expected]) => v[field] === expected)) {
+        _browserLocalNodeExecCache.delete(k);
+      }
+    }
+  }
+
+  function resetRunTrackingCaches({ clearFirstSaved = false } = {}) {
+    window._activeDagRunId = null;
+    clearBrowserLocalNodeExecCache();
+    if (clearFirstSaved) {
+      _firstSavedRoundCache.clear();
+    }
+  }
+
+  function recordBrowserLocalNodeExec(entry) {
+    if (!entry?.nodeId) return;
+    const key = browserLocalExecCacheKey(entry);
+    _browserLocalNodeExecCache.set(key, {
+      accountId: entry.accountId || '',
+      sessionId: entry.sessionId || '',
+      runId: entry.runId || '',
+      nodeId: entry.nodeId,
+      handshakeId: entry.handshakeId || '',
+      actual_inputs: entry.actual_inputs,
+      duration_ms: entry.duration_ms,
+      model_id: entry.model_id,
+      model_name: entry.model_name,
+      was_failover: Boolean(entry.was_failover)
+    });
+    if (_browserLocalNodeExecCache.size > 40) {
+      const oldestKey = _browserLocalNodeExecCache.keys().next().value;
+      if (oldestKey) _browserLocalNodeExecCache.delete(oldestKey);
+    }
+  }
+
+  function lookupBrowserLocalNodeExec({ accountId, sessionId, runId, nodeId, handshakeId }) {
+    if (!nodeId) return null;
+    const exactKey = browserLocalExecCacheKey({ accountId, sessionId, runId, nodeId, handshakeId });
+    if (_browserLocalNodeExecCache.has(exactKey)) {
+      return _browserLocalNodeExecCache.get(exactKey);
+    }
+    for (const entry of _browserLocalNodeExecCache.values()) {
+      if (
+        entry.nodeId === nodeId &&
+        (!accountId || !entry.accountId || entry.accountId === accountId) &&
+        (!sessionId || !entry.sessionId || entry.sessionId === sessionId) &&
+        (!runId || !entry.runId || entry.runId === runId) &&
+        (!handshakeId || !entry.handshakeId || entry.handshakeId === handshakeId)
+      ) {
+        return entry;
+      }
+    }
+    return null;
+  }
+
+  function truncateDisplayFilename(name) {
+    if (typeof name !== 'string') return undefined;
+    const clean = name.replace(/[\r\n\t]+/g, ' ').trim();
+    if (!clean) return undefined;
+    if (/^(https?:|data:|blob:|tmp\/|assets\/)/i.test(clean)) return undefined;
+    const chars = Array.from(clean);
+    if (chars.length <= MAX_FACT_FILENAME_CHARS) return clean;
+    const dotIdx = clean.lastIndexOf('.');
+    const ext = dotIdx > 0 && clean.length - dotIdx <= 10 ? clean.slice(dotIdx) : '';
+    const keepLen = Math.max(1, MAX_FACT_FILENAME_CHARS - Array.from(ext).length - 1);
+    return chars.slice(0, keepLen).join('') + '…' + ext;
+  }
+
+  function sanitizeNodeInputFacts(list, options = {}) {
+    if (!Array.isArray(list)) return { items: undefined, omittedCount: 0 };
+    const maxItems = typeof options.maxItems === 'number' ? options.maxItems : MAX_NODE_INPUT_FACTS;
+    const seen = new Set();
+    const seenFilenames = options.seenFilenames || new Set();
+    const deduped = [];
+    for (const raw of list) {
+      if (!raw || typeof raw !== 'object') continue;
+      const kind = typeof raw.kind === 'string' ? raw.kind : '';
+      if (!ALLOWED_NODE_INPUT_KINDS.has(kind)) continue;
+      const sourceNodeId =
+        typeof raw.source_node_id === 'string' && raw.source_node_id.trim()
+          ? raw.source_node_id.trim().slice(0, 128)
+          : '';
+      if (!sourceNodeId) continue;
+      const allowAssetId =
+        kind !== 'user_prompt' && kind !== 'upstream_text' && kind !== 'history_context';
+      const assetId =
+        allowAssetId && typeof raw.asset_id === 'string' && raw.asset_id.trim()
+          ? raw.asset_id.trim().slice(0, 128)
+          : undefined;
+      const dedupeKey = `${sourceNodeId}::${kind}::${assetId || ''}`;
+      if (seen.has(dedupeKey)) continue;
+      seen.add(dedupeKey);
+      const item = { source_node_id: sourceNodeId, kind };
+      if (assetId) item.asset_id = assetId;
+      if (!options.omitAllFilenames) {
+        const shortName = truncateDisplayFilename(raw.filename);
+        if (shortName) {
+          if (!options.omitDuplicateFilenames || !seenFilenames.has(shortName)) {
+            item.filename = shortName;
+            seenFilenames.add(shortName);
+          }
+        }
+      }
+      if (typeof raw.modality === 'string' && ALLOWED_FACT_MODALITIES.has(raw.modality)) {
+        item.modality = raw.modality;
+      }
+      if (typeof raw.coverage === 'string' && ALLOWED_NODE_COVERAGES.has(raw.coverage)) {
+        item.coverage = raw.coverage;
+      }
+      deduped.push(item);
+    }
+    const items = deduped.slice(0, Math.max(0, maxItems));
+    const omittedCount = Math.max(0, deduped.length - items.length);
+    return { items, omittedCount };
+  }
+
+  function sanitizeNodeOutputFacts(list, options = {}) {
+    if (!Array.isArray(list)) return { items: undefined, omittedCount: 0 };
+    const maxItems = typeof options.maxItems === 'number' ? options.maxItems : MAX_NODE_OUTPUT_FACTS;
+    const seen = new Set();
+    const seenFilenames = options.seenFilenames || new Set();
+    const deduped = [];
+    for (const raw of list) {
+      if (!raw || typeof raw !== 'object') continue;
+      const kind = typeof raw.kind === 'string' ? raw.kind : '';
+      if (!ALLOWED_NODE_OUTPUT_KINDS.has(kind)) continue;
+      const producerNodeId =
+        typeof raw.producer_node_id === 'string' && raw.producer_node_id.trim()
+          ? raw.producer_node_id.trim().slice(0, 128)
+          : undefined;
+      const assetId =
+        kind !== 'text' && typeof raw.asset_id === 'string' && raw.asset_id.trim()
+          ? raw.asset_id.trim().slice(0, 128)
+          : undefined;
+      const dedupeKey = `${producerNodeId || ''}::${kind}::${assetId || ''}`;
+      if (seen.has(dedupeKey)) continue;
+      seen.add(dedupeKey);
+      const item = { kind };
+      if (producerNodeId) item.producer_node_id = producerNodeId;
+      if (assetId) item.asset_id = assetId;
+      if (!options.omitAllFilenames) {
+        const shortName = truncateDisplayFilename(raw.filename);
+        if (shortName) {
+          if (!options.omitDuplicateFilenames || !seenFilenames.has(shortName)) {
+            item.filename = shortName;
+            seenFilenames.add(shortName);
+          }
+        }
+      }
+      if (typeof raw.modality === 'string' && ALLOWED_FACT_MODALITIES.has(raw.modality)) {
+        item.modality = raw.modality;
+      }
+      if (typeof raw.status === 'string' && ALLOWED_NODE_MEDIA_STATUSES.has(raw.status)) {
+        item.status = raw.status;
+      }
+      if (typeof raw.cache_source === 'string' && ALLOWED_NODE_CACHE_SOURCES.has(raw.cache_source)) {
+        item.cache_source = raw.cache_source;
+      }
+      deduped.push(item);
+    }
+    const items = deduped.slice(0, Math.max(0, maxItems));
+    const omittedCount = Math.max(0, deduped.length - items.length);
+    return { items, omittedCount };
+  }
+
+  function stripBatch3NodeDisplayFields(rawNode) {
+    if (!rawNode || typeof rawNode !== 'object') return rawNode;
+    const copy = JSON.parse(JSON.stringify(rawNode));
+    delete copy._allCandidateModels;
+    delete copy.claimed_inputs;
+    delete copy.actual_inputs;
+    delete copy.actual_outputs;
+    delete copy.exec_mode;
+    delete copy.cache_source;
+    delete copy.was_failover;
+    delete copy.io_fact_source;
+    delete copy.omitted_inputs_count;
+    delete copy.omitted_outputs_count;
+    delete copy.details_incomplete;
+    return copy;
+  }
+
+  function sanitizeNodeForHistory(rawNode, options = {}) {
+    if (!rawNode || typeof rawNode !== 'object') return rawNode;
+    const base = stripBatch3NodeDisplayFields(rawNode);
+    const seenFilenames = options.seenFilenames || new Set();
+    const factOpts = {
+      maxInputs: typeof options.maxInputs === 'number' ? options.maxInputs : MAX_NODE_INPUT_FACTS,
+      maxOutputs: typeof options.maxOutputs === 'number' ? options.maxOutputs : MAX_NODE_OUTPUT_FACTS,
+      omitDuplicateFilenames: Boolean(options.omitDuplicateFilenames),
+      omitAllFilenames: Boolean(options.omitAllFilenames),
+      seenFilenames
+    };
+
+    const claimed = sanitizeNodeInputFacts(rawNode.claimed_inputs, {
+      ...factOpts,
+      maxItems: factOpts.maxInputs
+    });
+    const actualIn = sanitizeNodeInputFacts(rawNode.actual_inputs, {
+      ...factOpts,
+      maxItems: factOpts.maxInputs
+    });
+    const actualOut = sanitizeNodeOutputFacts(rawNode.actual_outputs, {
+      ...factOpts,
+      maxItems: factOpts.maxOutputs
+    });
+
+    if (claimed.items !== undefined) base.claimed_inputs = claimed.items;
+    if (actualIn.items !== undefined) base.actual_inputs = actualIn.items;
+    if (actualOut.items !== undefined) base.actual_outputs = actualOut.items;
+
+    const totalOmittedIn =
+      (Number(rawNode.omitted_inputs_count) || 0) +
+      Math.max(claimed.omittedCount, actualIn.omittedCount);
+    const totalOmittedOut = (Number(rawNode.omitted_outputs_count) || 0) + actualOut.omittedCount;
+    if (totalOmittedIn > 0) base.omitted_inputs_count = totalOmittedIn;
+    if (totalOmittedOut > 0) base.omitted_outputs_count = totalOmittedOut;
+
+    if (typeof rawNode.exec_mode === 'string' && ALLOWED_NODE_EXEC_MODES.has(rawNode.exec_mode)) {
+      base.exec_mode = rawNode.exec_mode;
+    }
+    if (typeof rawNode.cache_source === 'string' && ALLOWED_NODE_CACHE_SOURCES.has(rawNode.cache_source)) {
+      base.cache_source = rawNode.cache_source;
+    }
+    if (typeof rawNode.was_failover === 'boolean') {
+      base.was_failover = rawNode.was_failover;
+    }
+    if (typeof rawNode.duration_ms === 'number' && Number.isFinite(rawNode.duration_ms) && rawNode.duration_ms >= 0) {
+      base.duration_ms = Math.round(rawNode.duration_ms);
+    }
+    if (
+      typeof rawNode.io_fact_source === 'string' &&
+      ALLOWED_NODE_IO_FACT_SOURCES.has(rawNode.io_fact_source)
+    ) {
+      base.io_fact_source = rawNode.io_fact_source;
+    } else if (actualIn.items !== undefined || actualOut.items !== undefined) {
+      base.io_fact_source = 'actual';
+    } else if (claimed.items !== undefined) {
+      base.io_fact_source = 'planned';
+    }
+    if (options.markIncomplete || rawNode.details_incomplete) {
+      base.details_incomplete = true;
+    }
+    return base;
+  }
+
+  function applyHistoryRoundDisplayBudget(envelopeMeta, rawRound) {
+    if (!rawRound || typeof rawRound !== 'object') return rawRound;
+    const rawNodes = Array.isArray(rawRound.nodes) ? rawRound.nodes : [];
+    const { gitStateSnapshot: _ignoredSnap, ...baseRoundFields } = rawRound;
+
+    const legacyRound = {
+      ...baseRoundFields,
+      nodes: rawNodes.map(stripBatch3NodeDisplayFields)
+    };
+    const legacyRoundBytes = utf8ByteLength(JSON.stringify(legacyRound));
+    const legacyReqBytes = utf8ByteLength(JSON.stringify({ ...envelopeMeta, round: legacyRound }));
+    if (legacyRoundBytes > HISTORY_ROUND_UTF8_LIMIT || legacyReqBytes > HISTORY_REQUEST_UTF8_LIMIT) {
+      // Original record already exceeds limits: preserve original data untouched for existing 413 handling.
+      return legacyRound;
+    }
+
+    const fitsBudget = (candidateRound) => {
+      const roundBytes = utf8ByteLength(JSON.stringify(candidateRound));
+      if (roundBytes > HISTORY_ROUND_UTF8_LIMIT) return false;
+      const reqBytes = utf8ByteLength(JSON.stringify({ ...envelopeMeta, round: candidateRound }));
+      return reqBytes <= HISTORY_REQUEST_UTF8_LIMIT;
+    };
+
+    const tiers = [
+      { maxInputs: MAX_NODE_INPUT_FACTS, maxOutputs: MAX_NODE_OUTPUT_FACTS, omitDuplicateFilenames: false, omitAllFilenames: false, markIncomplete: false },
+      { maxInputs: MAX_NODE_INPUT_FACTS, maxOutputs: MAX_NODE_OUTPUT_FACTS, omitDuplicateFilenames: true, omitAllFilenames: false, markIncomplete: false },
+      { maxInputs: 8, maxOutputs: 4, omitDuplicateFilenames: true, omitAllFilenames: true, markIncomplete: true },
+      { maxInputs: 2, maxOutputs: 2, omitDuplicateFilenames: true, omitAllFilenames: true, markIncomplete: true }
+    ];
+
+    for (const tier of tiers) {
+      const sharedSeenFilenames = new Set();
+      const candidateNodes = rawNodes.map(n =>
+        sanitizeNodeForHistory(n, { ...tier, seenFilenames: sharedSeenFilenames })
+      );
+      const anyTruncated =
+        tier.markIncomplete ||
+        candidateNodes.some(n => (n?.omitted_inputs_count || 0) > 0 || (n?.omitted_outputs_count || 0) > 0);
+      const candidateRound = {
+        ...baseRoundFields,
+        nodes: candidateNodes,
+        ...(anyTruncated ? { displayDetailsIncomplete: true } : {})
+      };
+      if (fitsBudget(candidateRound)) {
+        return candidateRound;
+      }
+    }
+
+    // Final fallback: revert to legacy node structure while marking incomplete display details if budget allows.
+    const markedFallback = {
+      ...legacyRound,
+      displayDetailsIncomplete: true,
+      nodes: legacyRound.nodes.map(n => (n && typeof n === 'object' ? { ...n, details_incomplete: true } : n))
+    };
+    if (fitsBudget(markedFallback)) return markedFallback;
+    const minimalMarkedFallback = { ...legacyRound, displayDetailsIncomplete: true };
+    if (fitsBudget(minimalMarkedFallback)) return minimalMarkedFallback;
+    return legacyRound;
+  }
+
+  function buildBrowserActualInputs(handoverData, actualInputChannels) {
+    if (!actualInputChannels || typeof actualInputChannels !== 'object') {
+      return undefined;
+    }
+    const claimedInputs = Array.isArray(handoverData?.claimed_inputs)
+      ? handoverData.claimed_inputs
+      : null;
+    const usedMediaModality = actualInputChannels.used_media_modality || null;
+    const usedPrompt = Boolean(actualInputChannels.used_prompt);
+    const collected = [];
+
+    if (usedMediaModality === 'image' || usedMediaModality === 'audio') {
+      if (claimedInputs) {
+        for (const item of claimedInputs) {
+          if (
+            (item.kind === 'raw_media' || item.kind === 'generated_media') &&
+            (!item.modality || item.modality === usedMediaModality)
+          ) {
+            collected.push(item);
+          }
+        }
+      }
+      if (collected.length === 0 && Array.isArray(handoverData?.claimed_assets)) {
+        for (const asset of handoverData.claimed_assets) {
+          if (asset?.modality === usedMediaModality && asset.asset_id) {
+            collected.push({
+              source_node_id: asset.source_node_id || '__ORIGIN__',
+              kind: asset.input_kind || (asset.origin === 'generated' ? 'generated_media' : 'raw_media'),
+              asset_id: asset.asset_id,
+              filename: asset.filename,
+              modality: asset.modality
+            });
+          }
+        }
+      }
+    }
+
+    if (usedPrompt) {
+      if (claimedInputs) {
+        for (const item of claimedInputs) {
+          if (
+            item.kind === 'user_prompt' ||
+            item.kind === 'upstream_text' ||
+            item.kind === 'history_context' ||
+            item.kind === 'document_text' ||
+            item.kind === 'cached_text'
+          ) {
+            collected.push(item);
+          }
+        }
+      } else {
+        if (handoverData?.raw_upstream_output) {
+          collected.push({ source_node_id: '__UPSTREAM__', kind: 'upstream_text' });
+        }
+        if (handoverData?.user_prompt) {
+          collected.push({ source_node_id: '__ORIGIN__', kind: 'user_prompt' });
+        }
+      }
+    }
+
+    return sanitizeNodeInputFacts(collected).items || [];
+  }
+
+  function confirmCommittedMediaForRun(nodes, { accountId, sessionId, runId, confirmedAssetIds } = {}) {
+    if (!Array.isArray(nodes) || !accountId || !sessionId || !runId) return;
+    if (window.historyAccountId && accountId !== window.historyAccountId) return;
+    if (window.chatSessionId && sessionId !== window.chatSessionId) return;
+    const confirmedSet = new Set(
+      Array.isArray(confirmedAssetIds)
+        ? confirmedAssetIds.filter(id => typeof id === 'string' && id.length > 0)
+        : []
+    );
+    if (confirmedSet.size === 0) return;
+    for (const node of nodes) {
+      if (!node || !Array.isArray(node.actual_outputs)) continue;
+      for (const out of node.actual_outputs) {
+        if (
+          out &&
+          (out.kind === 'image' || out.kind === 'audio') &&
+          out.asset_id &&
+          confirmedSet.has(out.asset_id)
+        ) {
+          out.status = 'committed';
+        }
+      }
+    }
+  }
+
+  function getRunScopedGeneratedAssetIds(runId, modalityFilter = null) {
+    const cleanRunId = typeof runId === 'string' && runId.trim() ? runId.trim() : '';
+    return (window._currentRoundGeneratedAssets || [])
+      .filter(asset => {
+        if (!asset?.assetId) return false;
+        if (modalityFilter && asset.modality !== modalityFilter) return false;
+        if (cleanRunId && asset.runId && asset.runId !== cleanRunId) return false;
+        return true;
+      })
+      .map(asset => asset.assetId);
+  }
+
   function saveTraceToHistory(record) {
     const accountId = window.historyAccountId;
     const sessionId = record.sessionId || window.chatSessionId;
@@ -3056,8 +3570,36 @@ document.addEventListener('DOMContentLoaded', async () => {
       cached: record.cached ?? previous?.cached,
       timestamp: Date.now()
     };
+    const roundCacheKey = `${accountId}::${sessionId}::${record.round.runId}`;
+    let finalRound = _firstSavedRoundCache.get(roundCacheKey);
+    if (!finalRound) {
+      const envelopeMeta = {
+        sessionId: item.sessionId,
+        id: item.id,
+        title: item.title,
+        cost: item.cost,
+        duration: item.duration,
+        nodesCount: item.nodesCount,
+        cached: item.cached
+      };
+      finalRound = applyHistoryRoundDisplayBudget(envelopeMeta, record.round);
+      _firstSavedRoundCache.set(roundCacheKey, finalRound);
+      if (_firstSavedRoundCache.size > 30) {
+        const oldestKey = _firstSavedRoundCache.keys().next().value;
+        if (oldestKey) _firstSavedRoundCache.delete(oldestKey);
+      }
+      if (finalRound?.displayDetailsIncomplete) {
+        const isEn = typeof getLocale === 'function' && getLocale() === 'en';
+        localToast(
+          isEn
+            ? 'Node display details were partially omitted to stay within history size limits.'
+            : '为满足历史体积限制，部分节点展示详情未完整保存。',
+          'info'
+        );
+      }
+    }
     // The outbox is keyed per run so separate tabs never replace each other's pending rounds.
-    void syncSaveHistoryToCloud({ ...item, round: record.round }, accountId);
+    void syncSaveHistoryToCloud({ ...item, round: finalRound }, accountId);
     try {
       writeLocalHistory([item, ...history.filter(entry => entry.sessionId !== sessionId)], accountId);
       renderHistoryList();
@@ -3168,8 +3710,24 @@ document.addEventListener('DOMContentLoaded', async () => {
         const gallery = row.querySelector('.history-generated-media');
         if (!gallery) continue;
         gallery.innerHTML = '';
-        const ids = generatedByRun[round.runId] || round.generatedImageIds ||
-          commits[round.runId]?.generated_asset_ids || [];
+        const hasRunMediaMap =
+          Boolean(round.runId) &&
+          Object.prototype.hasOwnProperty.call(generatedByRun, round.runId) &&
+          Array.isArray(generatedByRun[round.runId]);
+        const hasLocalMediaIds = Array.isArray(round.generatedImageIds);
+        const commitEntry = round.runId ? commits[round.runId] : null;
+        const roundRev = Number(round.revision || 1);
+        const canFallbackToCommit =
+          Boolean(commitEntry && Array.isArray(commitEntry.generated_asset_ids)) &&
+          Number(commitEntry.revision || 1) === roundRev &&
+          (!round.baseRunId || round.baseRunId === round.runId);
+        const ids = hasRunMediaMap
+          ? generatedByRun[round.runId]
+          : hasLocalMediaIds
+            ? round.generatedImageIds
+            : canFallbackToCommit
+              ? commitEntry.generated_asset_ids
+              : [];
         if (!Array.isArray(ids)) continue;
         for (const id of new Set(ids.filter(id => typeof id === 'string'))) {
           const asset = byId.get(id);
@@ -3410,6 +3968,8 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   function restoreConversationFromHistory(record, snapshot = null, before = null) {
     if (!record) return;
+    restoredLegacyConfirmedTurns = 0;
+    workspaceView.reset();
 
     // 1. Abort any currently running chat stream
     if (window.activeChatAbortController) {
@@ -3454,8 +4014,9 @@ document.addEventListener('DOMContentLoaded', async () => {
     const lastRound = lastSuccessfulInGroup || lastSuccessfulOverall || lastGroup[lastGroup.length - 1] || {};
     const targetGroup = allGroups.find(g => g.includes(lastRound)) || lastGroup;
     const firstOfLastGroup = targetGroup[0] || lastRound;
-    const nodesToRender = (lastRound.nodes && lastRound.nodes.length > 0) ? lastRound.nodes : (record.nodes || []);
-    activeDagNodes = JSON.parse(JSON.stringify(nodesToRender || []));
+    // Never borrow another run's record.nodes when this round lacks trusted node records.
+    const nodesToRender = Array.isArray(lastRound.nodes) ? lastRound.nodes : [];
+    activeDagNodes = JSON.parse(JSON.stringify(nodesToRender));
 
     window.activeRoundPayload = {
       prompt: lastRound.userPrompt || record.title || '',
@@ -3477,6 +4038,14 @@ document.addEventListener('DOMContentLoaded', async () => {
       setTimeout(() => renderDagSvgConnectors(), 80);
       setTimeout(() => renderDagSvgConnectors(), 220);
       setTimeout(() => renderDagSvgConnectors(), 520);
+    } else {
+      const nodesContainer = document.getElementById('dag-nodes-container');
+      const svgCanvas = document.getElementById('dag-svg-canvas');
+      if (svgCanvas) svgCanvas.innerHTML = '';
+      if (nodesContainer) {
+        const isEn = typeof getLocale === 'function' && getLocale() === 'en';
+        nodesContainer.innerHTML = `<div class="dag-nodes-unavailable" style="padding:18px 20px;border-radius:10px;border:1px dashed var(--border-color,rgba(148,163,184,0.35));color:var(--text-secondary,#64748b);font-size:0.86rem;text-align:center;">${isEn ? 'Node execution details unavailable for this historical round.' : '当前历史轮次的节点执行详情不可用。'}</div>`;
+      }
     }
 
     window.currentRunningTemplateObj = lastRound.template || null;
@@ -3490,6 +4059,11 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     // 11. Restore session parameters & full Git tree topology for next follow-up round
     const successfulGroupsCount = allGroups.filter(g => g.some(r => !isRoundFailed(r))).length;
+    const latestRoundIndex = Number(lastRound.roundIndex) || 0;
+    restoredLegacyConfirmedTurns =
+      successfulGroupsCount >= 2
+        ? successfulGroupsCount
+        : (before && successfulGroupsCount >= 1 && latestRoundIndex >= 2 ? latestRoundIndex : successfulGroupsCount);
     window.chatSessionId = record.sessionId || record.id;
     window.chatRoundIndex = Number(lastRound.roundIndex) || successfulGroupsCount || roundGroups.size;
     window.lastRoundSummary = lastRound.assistantOutput ? lastRound.assistantOutput.slice(0, 4000) : '';
@@ -3498,6 +4072,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     window._currentPreFlightSnapshot = null;
     window._currentStagedNewFiles = [];
     window._currentRoundGeneratedAssets = [];
+    resetRunTrackingCaches({ clearFirstSaved: true });
     window._pendingRoundTrace = null;
     window._pendingClarificationContext = null;
 
@@ -4049,7 +4624,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         const nodeId = card.getAttribute('data-node-id');
         const roleId = card.getAttribute('data-role-id');
         if (roleId === 'role_edge_firewall' || roleId === 'role_unreachable' || roleId === 'role_branch_clarification' || roleId === 'role_evidence_reducer' || roleId === 'role_doc_reader') return;
-        const nodeData = activeDagNodes.find(nd => (nd.node_id || nd.role_id) === nodeId || nd.role_id === roleId);
+        const nodeData = findActiveDagNode(activeDagNodes, { nodeId, roleId });
         if (nodeData) openNodeInspector(card, nodeData);
       };
     });
@@ -4524,8 +5099,8 @@ document.addEventListener('DOMContentLoaded', async () => {
         window.originalNodeConfigs = JSON.parse(JSON.stringify(draft.prevOriginalNodeConfigs));
       }
       if (Array.isArray(draft.prevActiveDagNodes) && draft.prevActiveDagNodes.length > 0) {
-        const currentIds = (activeDagNodes || []).map(n => n.role_id).join(',');
-        const prevIds = draft.prevActiveDagNodes.map(n => n.role_id).join(',');
+        const currentIds = (activeDagNodes || []).map(n => n.node_id || n.role_id).join(',');
+        const prevIds = draft.prevActiveDagNodes.map(n => n.node_id || n.role_id).join(',');
         activeDagNodes = JSON.parse(JSON.stringify(draft.prevActiveDagNodes));
         window.currentRoundIntentState = draft.prevIntentState ?? null;
         if ((currentIds !== prevIds || draft.didRenderDagPlan) && typeof renderDagNodesWithAnchors === 'function') {
@@ -4800,7 +5375,8 @@ document.addEventListener('DOMContentLoaded', async () => {
           statusEl.style.display = 'none';
         }
       };
-      promptEl.onblur = () => {
+      promptEl.onblur = (event) => {
+        if (event?.relatedTarget?.closest?.('#workspace-view-switcher')) return;
         autoSaveNodeConfig();
         if (window.pendingModifiedRoleIds?.has(nodeKey)) {
           showSaveStatus('saved');
@@ -4878,6 +5454,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
     window._currentStagedNewFiles = [];
     window._currentRoundGeneratedAssets = [];
+    resetRunTrackingCaches();
     window._pendingRoundTrace = null;
     window._pendingClientTailCommit = null;
     rollbackStagedCanvasDraft();
@@ -4939,6 +5516,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   function buildHistoryRound(data) {
     const frozen = window._currentRoundFrozenInput;
     const constraints = window._lastChatEnvelope?.constraint_context;
+    const sourceNodes = Array.isArray(data.nodes) ? data.nodes : (activeDagNodes || []);
     return {
       runId: data.runId,
       baseRunId: data.baseRunId || data.runId,
@@ -4953,7 +5531,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       generatedImageIds: data.isFastFailed ? [] : (data.generatedImageIds || []),
       template: window.currentRunningTemplateObj || null,
       candidateTemplates: currentCandidateTemplates || [],
-      nodes: JSON.parse(JSON.stringify(activeDagNodes || [])),
+      nodes: JSON.parse(JSON.stringify(sourceNodes)),
       steps: data.steps || [],
       intentState: window.currentRoundIntentState || null,
       branchId: window.activeBranchId,
@@ -5019,10 +5597,20 @@ document.addEventListener('DOMContentLoaded', async () => {
         else rollbackStagedCanvasDraft();
         const output = sanitizePromptLeakage(result.final_output);
         const media = result.generated_media || [];
+        const useActiveNodes = !context.restored && runIsLatest;
+        if (useActiveNodes) {
+          confirmCommittedMediaForRun(activeDagNodes, {
+            accountId,
+            sessionId,
+            runId: result.run_id,
+            confirmedAssetIds: media.map(asset => asset.asset_id)
+          });
+        }
         const round = buildHistoryRound({
           runId: result.run_id, baseRunId: result.base_run_id, revision: result.revision,
           roundIndex: result.round_index, userPrompt: context.restored ? (result.user_prompt ?? userText) : userText, finalOutput: output,
-          generatedImageIds: media.filter(asset => asset.modality === 'image').map(asset => asset.asset_id)
+          generatedImageIds: media.filter(asset => asset.modality === 'image').map(asset => asset.asset_id),
+          nodes: useActiveNodes ? activeDagNodes : []
         });
         if (context.restored) {
           const commit = result.state?.commits?.[result.base_run_id];
@@ -5147,32 +5735,22 @@ document.addEventListener('DOMContentLoaded', async () => {
     const input = document.getElementById('chat-input');
     let rawInputText = reRouteOptions.isSwitch
       ? (window._currentRoundFrozenInput?.userText ?? reRouteOptions.customPrompt ?? window.lastUserPrompt ?? '')
-      : (reRouteOptions.customPrompt || input.value.trim() || window.lastUserPrompt || '');
+      : input.value.trim();
 
-    // If user is replying to an active branch-delivery clarification via the existing input box,
-    // restore their original prompt + staged attachments cleanly and pass resolvedClarificationTargetBranchId!
-    let resolvedClarificationTargetBranchId = reRouteOptions.resolvedClarificationTargetBranchId || null;
-    if (!reRouteOptions.isSwitch && window._pendingClarificationContext && rawInputText) {
-      const clarCtx = window._pendingClarificationContext;
-      const replyLower = rawInputText.toLowerCase();
-      const matchedTarget = (clarCtx.candidateTargets || []).find(ct =>
-        replyLower.includes((ct.branch_id || '').toLowerCase()) ||
-        (ct.topic && replyLower.includes(ct.topic.toLowerCase())) ||
-        (ct.relation === 'historical' && /(回到|历史|原分支|旧分支|branch a|return)/i.test(rawInputText)) ||
-        (ct.relation === 'current' && /(当前|留在|本分支|branch b|stay|current)/i.test(rawInputText))
-      );
-      if (matchedTarget) {
-        resolvedClarificationTargetBranchId = matchedTarget.branch_id;
-      } else if (clarCtx.candidateTargets && clarCtx.candidateTargets[0]) {
-        resolvedClarificationTargetBranchId = clarCtx.candidateTargets[0].branch_id;
+    // Only a branch button confirms a destination. Send typed clarification through
+    // the same safety and intent checks as the original request.
+    const pending = !reRouteOptions.isSwitch && window._pendingClarificationContext;
+    const resolvedClarificationTargetBranchId = pending ? reRouteOptions.resolvedClarificationTargetBranchId : undefined;
+    let effectiveSelectedFiles = selectedFiles;
+    if (pending) {
+      if (!resolvedClarificationTargetBranchId && !input.value.trim()) return;
+      rawInputText = [pending.originalPrompt, input.value.trim()].filter(Boolean).join('\n');
+      const combined = [...new Set([...(pending.stagedFiles || []), ...selectedFiles])];
+      if (combined.length > MAX_FILES) {
+        localToast(t('error.maxFiles', { n: MAX_FILES }));
+        return;
       }
-      if (Array.isArray(clarCtx.stagedFiles) && clarCtx.stagedFiles.length > 0 && selectedFiles.length === 0) {
-        selectedFiles = clarCtx.stagedFiles;
-      }
-      if (clarCtx.originalPrompt) {
-        rawInputText = clarCtx.originalPrompt;
-      }
-      window._pendingClarificationContext = null;
+      effectiveSelectedFiles = combined;
     }
     const userText = rawInputText;
     if (reRouteOptions.isSwitch) {
@@ -5182,17 +5760,18 @@ document.addEventListener('DOMContentLoaded', async () => {
         return;
       }
     } else {
-      if (!userText && selectedFiles.length === 0) {
+      if (!userText && effectiveSelectedFiles.length === 0) {
         return;
       }
-      if (selectedFiles.some(f => f.uploadStatus === 'uploading')) {
+      if (effectiveSelectedFiles.some(f => f.uploadStatus === 'uploading')) {
         localToast(isEn ? 'Attachments are uploading, please wait...' : '附件正在上传中，请稍候...', 'info');
         return;
       }
-      if (selectedFiles.some(f => f.uploadStatus === 'error')) {
+      if (effectiveSelectedFiles.some(f => f.uploadStatus === 'error')) {
         localToast(isEn ? 'Some attachments failed to upload. Please remove or retry before submitting.' : '部分附件上传失败，请移除或重新上传后再提交。', 'warning');
         return;
       }
+      if (pending) selectedFiles = effectiveSelectedFiles;
     }
 
     const clientOpId = reRouteOptions.retryClientOpId || (typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : ('op-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8)));
@@ -5249,6 +5828,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
 
     // Trigger Stage 2: The "Panic" Split Transition
+    workspaceView.beginRun(window.historyAccountId ? gsAtPreflight : null, reRouteOptions.isSwitch, getWorkspaceSyncOptions());
     setWorkflowActive(true);
     setWorkflowExecutionLocked(true);
 
@@ -5415,6 +5995,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     // 1. Pre-flight Snapshot for Atomic Rollback on Fast-Failed / Error / Clarification
     window._currentPreFlightSnapshot = {
+      chatRoundIndex: window.chatRoundIndex,
       gitStateSnapshot: JSON.parse(JSON.stringify(window.gitState || createEmptyGitState())),
       sessionAssets: JSON.parse(JSON.stringify(window.sessionAssets || [])),
       currentRoundAssets: JSON.parse(JSON.stringify(window.currentRoundAssets || [])),
@@ -5432,6 +6013,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       introducedRound: window.chatRoundIndex + 1
     }));
     window._currentRoundGeneratedAssets = [];
+    resetRunTrackingCaches();
     window._pendingRoundTrace = null;
     window._isCurrentTurnRolledBack = false;
     window._isCurrentTurnClarification = false;
@@ -5489,6 +6071,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     };
 
     if (!reRouteOptions.isSwitch) {
+      if (pending) window._pendingClarificationContext = null;
       input.value = '';
       input.style.height = 'auto';
       selectedFiles = [];
@@ -5802,6 +6385,9 @@ document.addEventListener('DOMContentLoaded', async () => {
         respEl.innerHTML = `<span style="color:var(--error-color)">❌ 任务调度失败: ${escapeHtml(err.message)}</span>`;
       }
     } finally {
+      if (!reRouteOptions.isSwitch && currentActiveRunId === runId) {
+        workspaceView.finishFollowup(window.historyAccountId ? window.gitState : null, getWorkspaceSyncOptions());
+      }
       if (!isAwaitingCommitResolution && !isAwaitingRunResult) {
         sendBtn.disabled = false;
       }
@@ -5888,47 +6474,108 @@ document.addEventListener('DOMContentLoaded', async () => {
     const arbText = document.getElementById('arb-text');
 
     if (event === 'dag_resume') {
-      const resumedStep = Number(data.resumed_step || 0);
-      if (Array.isArray(activeDagNodes)) {
-        activeDagNodes.forEach((n, idx) => {
-          if (idx < resumedStep) {
-            const nodeKey = n.node_id || n.role_id;
-            const card = document.getElementById('dag-node-' + nodeKey);
+      if (!isMatchingActiveRunEvent(data, assistantId)) return;
+      if (data.run_id && !window._activeServerRunId) {
+        window._activeServerRunId = data.run_id;
+      }
+      // Synchronize DAG card model names and activeDagNodes from server resumed state using exact node_id matching.
+      if (Array.isArray(data.nodes)) {
+        data.nodes.forEach(n => {
+          const activeNode = findActiveDagNode(activeDagNodes, {
+            nodeId: n.node_id,
+            roleId: n.role_id
+          });
+          if (!activeNode) return;
+          const resolvedKey = activeNode.node_id || activeNode.role_id;
+          if (n.selected_model) {
+            activeNode.selected_model = n.selected_model;
+            const card = document.getElementById('dag-node-' + resolvedKey);
             if (card) {
-              card.classList.remove('running', 'is-downloading');
-              card.classList.add('completed');
+              const modelNameEl =
+                document.getElementById('node-model-label-' + resolvedKey) ||
+                card.querySelector('.node-card-model, .dag-node-model, .node-model');
+              if (modelNameEl) {
+                modelNameEl.textContent = n.selected_model.display_name;
+              }
             }
-            const meta = document.getElementById('node-meta-' + nodeKey);
-            if (meta && !meta.textContent.includes('✓')) {
-              meta.textContent = '✓ 已完成';
-            }
+          }
+          if (n.was_failover) {
+            activeNode.was_failover = true;
           }
         });
       }
-      // Synchronize DAG card model names and activeDagNodes from server resumed state
-      if (Array.isArray(data.nodes)) {
-        data.nodes.forEach(n => {
-          const nodeKey = n.node_id || n.role_id;
-          const card = document.getElementById('dag-node-' + nodeKey);
-          if (card && n.selected_model) {
-            const modelNameEl =
-              document.getElementById('node-model-label-' + nodeKey) ||
-              card.querySelector('.node-card-model, .dag-node-model, .node-model');
-            if (modelNameEl) {
-              modelNameEl.textContent = n.selected_model.display_name;
+      // Only record browser intermediate completion when server explicitly confirms completed_browser_node.
+      if (data.completed_browser_node && typeof data.completed_browser_node === 'object') {
+        const cb = data.completed_browser_node;
+        const completedNode = findActiveDagNode(activeDagNodes, {
+          nodeId: cb.node_id,
+          roleId: cb.role_id
+        });
+        if (completedNode) {
+          const resolvedNodeId = completedNode.node_id || completedNode.role_id;
+          completedNode.exec_mode = 'browser';
+          completedNode.io_fact_source = 'actual';
+          if (cb.model_id) {
+            completedNode.selected_model = {
+              ...(completedNode.selected_model || {}),
+              model_id: cb.model_id,
+              display_name: cb.model_name || completedNode.selected_model?.display_name || cb.model_id,
+              inference_target: 'browser'
+            };
+          }
+          if (cb.was_failover) {
+            completedNode.was_failover = true;
+          }
+          if (Array.isArray(cb.outputs)) {
+            completedNode.actual_outputs = sanitizeNodeOutputFacts(cb.outputs).items || [];
+          }
+          const localExec = lookupBrowserLocalNodeExec({
+            accountId: window.historyAccountId,
+            sessionId: window.chatSessionId,
+            runId: data.run_id || window._activeServerRunId,
+            nodeId: resolvedNodeId,
+            handshakeId: cb.handshake_id || data.handshake_id
+          });
+          if (localExec) {
+            if (Array.isArray(localExec.actual_inputs)) {
+              completedNode.actual_inputs = localExec.actual_inputs;
+            }
+            if (typeof localExec.duration_ms === 'number' && Number.isFinite(localExec.duration_ms)) {
+              completedNode.duration_ms = Math.round(localExec.duration_ms);
             }
           }
-          const activeNode = (activeDagNodes || []).find(an => (an.node_id || an.role_id) === nodeKey || an.role_id === n.role_id || an.role?.role_id === n.role_id);
-          if (activeNode && n.selected_model) {
-            activeNode.selected_model = n.selected_model;
+          const card = document.getElementById('dag-node-' + resolvedNodeId);
+          if (card) {
+            card.classList.remove('running', 'is-downloading');
+            card.classList.add('completed');
+            if (cb.model_name) {
+              const modelNameEl =
+                document.getElementById('node-model-label-' + resolvedNodeId) ||
+                card.querySelector('.node-card-model, .dag-node-model, .node-model');
+              if (modelNameEl) modelNameEl.textContent = cb.model_name;
+            }
           }
-        });
+          const meta = document.getElementById('node-meta-' + resolvedNodeId);
+          if (meta && !meta.textContent.includes('✓')) {
+            meta.textContent =
+              typeof completedNode.duration_ms === 'number'
+                ? `⚡ 本地 ${completedNode.duration_ms}ms`
+                : '✓ 已完成';
+          }
+        }
       }
       requestAnimationFrame(() => renderDagSvgConnectors());
       return;
     }
 
     if (event === 'dag_plan') {
+      if (
+        (data?.account_id && window.historyAccountId && data.account_id !== window.historyAccountId) ||
+        (data?.session_id && window.chatSessionId && data.session_id !== window.chatSessionId)
+      ) {
+        return;
+      }
+      clearBrowserLocalNodeExecCache();
       for (const node of data.nodes || []) {
         if (!node.unavailable_chosen_model_id) continue;
         const actual = node.selected_model?.display_name || node.selected_model?.model_id || '';
@@ -5944,12 +6591,22 @@ document.addEventListener('DOMContentLoaded', async () => {
       }
       if (data.run_id) {
         window._activeServerRunId = data.run_id;
+        window._activeDagRunId = data.run_id;
         if (!streamOptions?.isReRun && window._currentRoundFrozenInput && !data.is_clarification_required) {
           window._currentRoundFrozenInput.baseRunId = data.run_id;
         }
+      } else {
+        window._activeDagRunId = null;
       }
       activeDagNodes = (data.nodes || []).map(n => {
-        if (window.activeCustomRolePrompts && window.activeCustomRolePrompts[n.role_id] !== undefined) {
+        const promptKey = n.node_id || n.role_id;
+        if (window.activeCustomRolePrompts && window.activeCustomRolePrompts[promptKey] !== undefined) {
+          n.custom_prompt = window.activeCustomRolePrompts[promptKey];
+        } else if (
+          window.activeCustomRolePrompts &&
+          !n.node_id &&
+          window.activeCustomRolePrompts[n.role_id] !== undefined
+        ) {
           n.custom_prompt = window.activeCustomRolePrompts[n.role_id];
         }
         const seenModelIds = new Set();
@@ -6090,6 +6747,8 @@ document.addEventListener('DOMContentLoaded', async () => {
       const isEn = getLocale() === 'en';
       window._isCurrentTurnClarification = true;
       if (window._currentPreFlightSnapshot) {
+        // Clarification ends this request without committing a conversation round.
+        window.chatRoundIndex = window._currentPreFlightSnapshot.chatRoundIndex;
         if (window._currentPreFlightSnapshot.gitStateSnapshot) {
           window.gitState = window._currentPreFlightSnapshot.gitStateSnapshot;
         }
@@ -6100,10 +6759,10 @@ document.addEventListener('DOMContentLoaded', async () => {
       window._currentRoundGeneratedAssets = [];
       window._pendingClarificationContext = {
         originalPrompt: userPrompt,
-        stagedFiles: stagedRawFiles,
-        candidateTargets: data.candidate_targets || []
+        stagedFiles: stagedRawFiles
       };
 
+      const promptContext = window._pendingClarificationContext;
       const targetsHtml = (data.candidate_targets || []).map(ct => `
         <button type="button" class="clarification-choice-btn" data-branch-id="${escapeHtml(ct.branch_id)}">
           ${ct.relation === 'current' ? (isEn ? 'Stay on current:' : '留在当前分支:') : (isEn ? 'Return to:' : '回到历史分支:')} ${escapeHtml(ct.topic || ct.branch_id)}
@@ -6114,28 +6773,40 @@ document.addEventListener('DOMContentLoaded', async () => {
         respEl.innerHTML = `
           <div class="clarification-banner">
             <div style="font-weight:600; margin-bottom:6px;">🔀 ${escapeHtml(isEn ? data.reason_en : data.reason_zh)}</div>
-            <div style="font-size:0.84rem; color:var(--text-secondary);">
-              ${isEn ? 'Reply in the input box below or select a target branch to proceed without re-uploading attachments:' : '请在下方输入框回复目标分支，或直接点选下方分支继续（已暂存您刚才的附件，0 算力预扣）：'}
+            <div class="clarification-hint" style="font-size:0.84rem; color:var(--text-secondary);">
+              ${isEn ? 'Describe the file in the input box or choose the destination branch. Your attachments are retained.' : '可在输入框补充文件信息，或选择结果写入的分支。已暂存本轮附件。'}
             </div>
-            <div class="clarification-actions">${targetsHtml}</div>
+            <div class="clarification-actions">
+              ${targetsHtml}
+              <button type="button" class="clarification-cancel-btn">${isEn ? 'Cancel' : '取消澄清'}</button>
+            </div>
           </div>
         `;
         respEl.querySelectorAll('.clarification-choice-btn').forEach(btn => {
           btn.onclick = () => {
             const chosenBid = btn.getAttribute('data-branch-id');
-            const clarCtx = window._pendingClarificationContext;
-            if (!clarCtx) return;
-            window._pendingClarificationContext = null;
-            if (Array.isArray(clarCtx.stagedFiles) && clarCtx.stagedFiles.length > 0) {
-              selectedFiles = clarCtx.stagedFiles;
-              renderFileChips();
-            }
+            if (window._pendingClarificationContext !== promptContext) return;
             sendChatMessage({
-              customPrompt: clarCtx.originalPrompt,
               resolvedClarificationTargetBranchId: chosenBid
             });
           };
         });
+        const cancelBtn = respEl.querySelector('.clarification-cancel-btn');
+        if (cancelBtn) {
+          cancelBtn.onclick = () => {
+            if (window._pendingClarificationContext !== promptContext) return;
+            window._pendingClarificationContext = null;
+            respEl.querySelectorAll('.clarification-choice-btn, .clarification-cancel-btn').forEach(b => {
+              b.disabled = true;
+            });
+            const hint = respEl.querySelector('.clarification-hint');
+            if (hint) {
+              hint.textContent = isEn
+                ? 'Clarification cancelled. You can send a new message.'
+                : '已取消本次澄清，可直接开始新对话。';
+            }
+          };
+        }
       }
     } else if (event === 'billing_status') {
       const isEn = getLocale() === 'en';
@@ -6144,8 +6815,14 @@ document.addEventListener('DOMContentLoaded', async () => {
         ? (isEn ? 'Billing is pending. The server will retry it.' : '积分待结算，服务端会重试。')
         : (isEn ? 'Billing could not be confirmed for this run.' : '本次积分结算暂无法确认。'), 'warning');
     } else if (event === 'node_status') {
+      if (!isMatchingActiveRunEvent(data, assistantId)) return;
       const isEn = getLocale() === 'en';
-      const targetNodeId = data.node_id || data.role_id;
+      const matchedNode = findActiveDagNode(activeDagNodes, {
+        nodeId: data.node_id,
+        roleId: data.role_id
+      });
+      if (Array.isArray(activeDagNodes) && activeDagNodes.length > 0 && !matchedNode) return;
+      const targetNodeId = matchedNode ? (matchedNode.node_id || matchedNode.role_id) : (data.node_id || data.role_id);
       const nodeCard = document.getElementById('dag-node-' + targetNodeId);
       const meta = document.getElementById('node-meta-' + targetNodeId);
       if (nodeCard && data.status === 'waiting_resource') {
@@ -6157,8 +6834,22 @@ document.addEventListener('DOMContentLoaded', async () => {
       }
       refreshEvidencePrepGroupSummary();
     } else if (event === 'node_start') {
+      if (!isMatchingActiveRunEvent(data, assistantId)) return;
       const isEn = getLocale() === 'en';
-      const targetNodeId = data.node_id || data.role_id;
+      const matchedNode = findActiveDagNode(activeDagNodes, {
+        nodeId: data.node_id,
+        roleId: data.role_id
+      });
+      if (Array.isArray(activeDagNodes) && activeDagNodes.length > 0 && !matchedNode) return;
+      const targetNodeId = matchedNode ? (matchedNode.node_id || matchedNode.role_id) : (data.node_id || data.role_id);
+      if (matchedNode) {
+        if (Array.isArray(data.claimed_inputs)) {
+          matchedNode.claimed_inputs = sanitizeNodeInputFacts(data.claimed_inputs).items || [];
+        }
+        if (!matchedNode.io_fact_source) {
+          matchedNode.io_fact_source = 'planned';
+        }
+      }
       // Execution has officially started: clear visible pending stamps from cards
       if (window._stagedCanvasDraft && window._stagedCanvasDraft.pendingRoleIds) {
         window._stagedCanvasDraft.pendingRoleIds.forEach(roleId => {
@@ -6207,7 +6898,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         let stepBadge = document.getElementById('step-badge-' + currentActiveAssistantId + '-' + targetNodeId);
         const roleName = isEn 
           ? (data.role_name_en || getCompactRoleName(data.role_id, data.role_name)) 
-          : (data.role_name || (activeDagNodes.find(n => (n.node_id || n.role_id) === targetNodeId)?.name_zh) || '处理');
+          : (data.role_name || matchedNode?.name_zh || '处理');
         if (!stepBadge) {
           stepBadge = document.createElement('div');
           stepBadge.className = 'assistant-step-badge running';
@@ -6217,6 +6908,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         stepBadge.innerHTML = `<span class="step-spinner">⠋</span> <span>${escapeHtml(roleName)} ${data.exec_mode === 'parallel' ? (isEn ? 'Parallel...' : '并行执行中...') : (isEn ? 'Processing...' : '执行中...')}</span>`;
       }
     } else if (event === 'client_exec_request' || event === 'dag_handover') {
+      if (!isMatchingActiveRunEvent(data, assistantId)) return;
       const isEn = getLocale() === 'en';
       const isTailNode = event === 'client_exec_request' || !!data.is_tail_node;
       if (event === 'client_exec_request' || data.client_commit_token) {
@@ -6226,7 +6918,19 @@ document.addEventListener('DOMContentLoaded', async () => {
         };
       }
       const roleId = data.role_id;
-      const targetNodeId = data.node_id || roleId;
+      const matchedHandoverNode = findActiveDagNode(activeDagNodes, {
+        nodeId: data.node_id,
+        roleId
+      });
+      const targetNodeId = matchedHandoverNode
+        ? (matchedHandoverNode.node_id || matchedHandoverNode.role_id)
+        : (data.node_id || roleId);
+      if (matchedHandoverNode && Array.isArray(data.claimed_inputs)) {
+        matchedHandoverNode.claimed_inputs = sanitizeNodeInputFacts(data.claimed_inputs).items || [];
+        if (!matchedHandoverNode.io_fact_source) {
+          matchedHandoverNode.io_fact_source = 'planned';
+        }
+      }
       const modelName = data.model_name || 'SmolLM2-135M 本地极速';
       const nodeCard = document.getElementById('dag-node-' + targetNodeId);
       const meta = document.getElementById('node-meta-' + targetNodeId);
@@ -6320,7 +7024,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       }
       window._activeLocalRunnerPromise = new Promise((resolve, reject) => {
         try {
-          const createLocalWorker = () => new Worker('/local-runner.js?v=20261203-browser3', { type: 'module' });
+          const createLocalWorker = () => new Worker('/local-runner.js?v=20261215-views', { type: 'module' });
           if (!window._localWorker) window._localWorker = createLocalWorker();
           let worker = window._localWorker;
           let generationPayload;
@@ -6458,6 +7162,18 @@ document.addEventListener('DOMContentLoaded', async () => {
           worker.onerror = (err) => {
             if (workerCrashed || (err.currentTarget && err.currentTarget !== worker)) return;
             workerCrashed = true;
+            clearBrowserLocalNodeExecCache({
+              runId: data.run_id || window._activeServerRunId || '',
+              nodeId: targetNodeId
+            });
+            if (matchedHandoverNode) {
+              delete matchedHandoverNode.actual_inputs;
+              delete matchedHandoverNode.actual_outputs;
+              matchedHandoverNode.io_fact_source = matchedHandoverNode.claimed_inputs ? 'planned' : undefined;
+            }
+            window._currentRoundGeneratedAssets = (window._currentRoundGeneratedAssets || []).filter(
+              a => a.nodeId !== targetNodeId || a.assetStatus === 'committed'
+            );
             hideCancelDownload();
             if (watchdogTimer) { clearTimeout(watchdogTimer); watchdogTimer = null; }
             if (window._localWorker === worker) {
@@ -6611,9 +7327,11 @@ document.addEventListener('DOMContentLoaded', async () => {
               hideCancelDownload();
               if (watchdogTimer) { clearTimeout(watchdogTimer); watchdogTimer = null; }
               let outputAssetId;
+              let outputFilename;
               if (msg.outputBlob) {
+                const defaultName = msg.outputModality === 'image' ? 'result.png' : 'result.wav';
                 const form = new FormData();
-                form.append('file', msg.outputBlob, msg.outputModality === 'image' ? 'result.png' : 'result.wav');
+                form.append('file', msg.outputBlob, defaultName);
                 form.append('modality', msg.outputModality);
                 if (data.continuation_token) {
                   form.append('continuation_token', data.continuation_token);
@@ -6629,13 +7347,65 @@ document.addEventListener('DOMContentLoaded', async () => {
                   if (!res.ok) throw new Error('端侧产物上传失败');
                   const uploaded = await res.json();
                   outputAssetId = uploaded.assetId;
+                  outputFilename = truncateDisplayFilename(uploaded.filename || defaultName) || defaultName;
                   if (!outputAssetId) throw new Error('缺少产物编号');
                   handleSSEMessage('asset_chunk', {
+                    run_id: data.run_id || window._activeServerRunId,
+                    node_id: targetNodeId,
                     role_id: data.role_id, role_name: data.role_name, asset_id: outputAssetId,
+                    filename: outputFilename,
                     modality: msg.outputModality, mime_type: uploaded.mime_type,
-                    r2_key: uploaded.r2Key, file_size: uploaded.file_size
+                    r2_key: uploaded.r2Key, file_size: uploaded.file_size,
+                    asset_status: 'local_uploaded'
                   }, assistantId, userPrompt);
                 } catch (err) { worker.onerror(err); return; }
+              }
+              const browserActualInputs = buildBrowserActualInputs(data, msg.actual_input_channels);
+              recordBrowserLocalNodeExec({
+                accountId: window.historyAccountId,
+                sessionId: window.chatSessionId,
+                runId: data.run_id || window._activeServerRunId || currentActiveRunId || '',
+                nodeId: targetNodeId,
+                handshakeId: data.handshake_id || '',
+                actual_inputs: browserActualInputs,
+                duration_ms: msg.duration_ms,
+                model_id: data.model_id,
+                model_name: data.model_name,
+                was_failover: Boolean(data.was_failover)
+              });
+              if (isTailNode && matchedHandoverNode) {
+                matchedHandoverNode.exec_mode = 'browser';
+                matchedHandoverNode.duration_ms = typeof msg.duration_ms === 'number' ? Math.round(msg.duration_ms) : matchedHandoverNode.duration_ms;
+                matchedHandoverNode.io_fact_source = 'actual';
+                if (data.was_failover) matchedHandoverNode.was_failover = true;
+                if (data.model_id) {
+                  matchedHandoverNode.selected_model = {
+                    ...(matchedHandoverNode.selected_model || {}),
+                    model_id: data.model_id,
+                    display_name: data.model_name || matchedHandoverNode.selected_model?.display_name || data.model_id,
+                    inference_target: 'browser'
+                  };
+                }
+                if (browserActualInputs !== undefined) {
+                  matchedHandoverNode.actual_inputs = browserActualInputs;
+                }
+                if (outputAssetId && msg.outputModality) {
+                  matchedHandoverNode.actual_outputs = sanitizeNodeOutputFacts([{
+                    producer_node_id: targetNodeId,
+                    kind: msg.outputModality,
+                    asset_id: outputAssetId,
+                    filename: outputFilename,
+                    modality: msg.outputModality,
+                    status: 'local_uploaded'
+                  }]).items || [];
+                } else if (String(msg.output || '').trim()) {
+                  matchedHandoverNode.actual_outputs = sanitizeNodeOutputFacts([{
+                    producer_node_id: targetNodeId,
+                    kind: 'text'
+                  }]).items || [];
+                } else {
+                  matchedHandoverNode.actual_outputs = [];
+                }
               }
               // Complete execution
               if (nodeCard) {
@@ -6745,7 +7515,19 @@ document.addEventListener('DOMContentLoaded', async () => {
                 const baseRunId = window._currentRoundFrozenInput?.baseRunId || serverRunId;
 
                 const finalizeCommittedClientTail = (serverSnap) => {
-                  const generatedImageIds = currentGeneratedImageIds();
+                  const confirmedIds = Array.isArray(serverSnap?.committed_generated_asset_ids)
+                    ? serverSnap.committed_generated_asset_ids
+                    : Array.from(new Set([
+                        ...(outputAssetId ? [outputAssetId] : []),
+                        ...getRunScopedGeneratedAssetIds(serverRunId)
+                      ]));
+                  confirmCommittedMediaForRun(activeDagNodes, {
+                    accountId: window.historyAccountId,
+                    sessionId: window.chatSessionId,
+                    runId: serverRunId,
+                    confirmedAssetIds: confirmedIds
+                  });
+                  const generatedImageIds = getRunScopedGeneratedAssetIds(serverRunId, 'image');
                   if (window._currentRoundFrozenInput) {
                     if (window._currentRoundFrozenInput.candidateRevision) {
                       window._currentRoundFrozenInput.committedRevision = window._currentRoundFrozenInput.candidateRevision;
@@ -7044,6 +7826,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         leaseSignal?.removeEventListener('abort', abortAttachment);
       });
     } else if (event === 'asset_chunk') {
+      if (!isMatchingActiveRunEvent(data, assistantId)) return;
       const isEn = getLocale() === 'en';
       const roleId = data.role_id;
       const assetId = data.asset_id;
@@ -7051,6 +7834,22 @@ document.addEventListener('DOMContentLoaded', async () => {
       const r2Key = data.r2_key;
       const previewUrl = data.preview_url || `/api/assets/${assetId}?key=${encodeURIComponent(r2Key || '')}`;
       const imageExtension = generatedImageExtension(data.mime_type);
+      const matchedAssetNode = findActiveDagNode(activeDagNodes, {
+        nodeId: data.node_id,
+        roleId
+      });
+      const resolvedAssetNodeId = matchedAssetNode
+        ? (matchedAssetNode.node_id || matchedAssetNode.role_id)
+        : (data.node_id || '');
+      const assetStatus =
+        typeof data.asset_status === 'string' && ALLOWED_NODE_MEDIA_STATUSES.has(data.asset_status)
+          ? data.asset_status
+          : 'staging';
+      const shortFilename =
+        truncateDisplayFilename(data.filename) ||
+        (data.role_name
+          ? `${data.role_name}_产物.${imageExtension}`
+          : (isEn ? `Generated_${assetId.slice(0, 8)}.${imageExtension}` : `生成资产_${assetId.slice(0, 8)}.${imageExtension}`));
 
       // Stage generated media artifact in current round buffer (committed atomically on turn completion)
       window._currentRoundGeneratedAssets = window._currentRoundGeneratedAssets || [];
@@ -7058,7 +7857,10 @@ document.addEventListener('DOMContentLoaded', async () => {
         window._currentRoundGeneratedAssets.push({
           id: assetId,
           assetId: assetId,
-          name: data.role_name ? `${data.role_name}_产物.${imageExtension}` : (isEn ? `Generated_${assetId.slice(0, 8)}.${imageExtension}` : `生成资产_${assetId.slice(0, 8)}.${imageExtension}`),
+          runId: data.run_id || window._activeServerRunId || currentActiveRunId || '',
+          nodeId: resolvedAssetNodeId,
+          assetStatus: assetStatus,
+          name: shortFilename,
           modality: modality || 'image',
           type: data.mime_type || (modality === 'image' ? 'image/png' : 'audio/wav'),
           mime_type: data.mime_type || (modality === 'image' ? 'image/png' : 'audio/wav'),
@@ -7128,8 +7930,14 @@ document.addEventListener('DOMContentLoaded', async () => {
         if (runCachePill) runCachePill.style.display = 'inline-flex';
       }
     } else if (event === 'node_complete') {
+      if (!isMatchingActiveRunEvent(data, assistantId)) return;
       const isEn = getLocale() === 'en';
-      const targetNodeId = data.node_id || data.role_id;
+      const completedNode = findActiveDagNode(activeDagNodes, {
+        nodeId: data.node_id,
+        roleId: data.role_id
+      });
+      if (Array.isArray(activeDagNodes) && activeDagNodes.length > 0 && !completedNode) return;
+      const targetNodeId = completedNode ? (completedNode.node_id || completedNode.role_id) : (data.node_id || data.role_id);
       const diag = document.getElementById('preflight-diag-' + currentActiveAssistantId);
       const actualExecutor = document.getElementById('diag-actual-executor-' + currentActiveAssistantId);
       if (diag?.dataset.browserNodeId === targetNodeId && actualExecutor && !data.cache_hit && data.execution_backend) {
@@ -7159,6 +7967,17 @@ document.addEventListener('DOMContentLoaded', async () => {
         } else {
           nodeCard.classList.add('completed');
         }
+        if (data.model_name || data.model_id) {
+          const modelLabelEl =
+            document.getElementById('node-model-label-' + targetNodeId) ||
+            nodeCard.querySelector('.node-card-model, .dag-node-model, .node-model');
+          if (modelLabelEl && data.was_failover) {
+            const compactName = isEn
+              ? getCompactModelName(data.model_id || '', data.model_name || data.model_id)
+              : (data.model_name || data.model_id);
+            modelLabelEl.innerHTML = `${String(data.model_id || '').startsWith('browser-') ? '💻' : '⚙️'} ${escapeHtml(compactName)}`;
+          }
+        }
       }
       if (meta) {
         meta.textContent = data.cache_hit ? '⚡ 0ms' : `${data.duration_ms}ms`;
@@ -7166,12 +7985,37 @@ document.addEventListener('DOMContentLoaded', async () => {
       refreshEvidencePrepGroupSummary();
       requestAnimationFrame(() => renderDagSvgConnectors());
 
-      // Record metrics into activeDagNodes
-      const completedNode = activeDagNodes.find(n => (n.node_id || n.role_id) === targetNodeId);
+      // Record runtime facts & metrics into activeDagNodes (idempotent against duplicate events)
       if (completedNode) {
         completedNode.duration_ms = data.duration_ms;
         completedNode.cache_hit = !!data.cache_hit;
         if (data.output) completedNode.output = data.output;
+        if (typeof data.exec_mode === 'string' && ALLOWED_NODE_EXEC_MODES.has(data.exec_mode)) {
+          completedNode.exec_mode = data.exec_mode;
+        }
+        if (typeof data.cache_source === 'string' && ALLOWED_NODE_CACHE_SOURCES.has(data.cache_source)) {
+          completedNode.cache_source = data.cache_source;
+        }
+        if (typeof data.was_failover === 'boolean') {
+          completedNode.was_failover = data.was_failover;
+        }
+        if (data.model_id) {
+          completedNode.selected_model = {
+            ...(completedNode.selected_model || {}),
+            model_id: data.model_id,
+            display_name: data.model_name || completedNode.selected_model?.display_name || data.model_id
+          };
+        }
+        if (Array.isArray(data.actual_inputs)) {
+          completedNode.actual_inputs = sanitizeNodeInputFacts(data.actual_inputs).items || [];
+        }
+        if (Array.isArray(data.actual_outputs)) {
+          completedNode.actual_outputs = sanitizeNodeOutputFacts(data.actual_outputs).items || [];
+        }
+        completedNode.io_fact_source =
+          Array.isArray(data.actual_inputs) || Array.isArray(data.actual_outputs)
+            ? 'actual'
+            : (completedNode.io_fact_source || 'unknown');
       }
 
       // Update Step Indicator Badge with completed status and latency
@@ -7180,7 +8024,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         let stepBadge = document.getElementById('step-badge-' + currentActiveAssistantId + '-' + targetNodeId);
         const roleName = isEn 
           ? (data.role_name_en || getCompactRoleName(data.role_id, data.role_name)) 
-          : (data.role_name || (activeDagNodes.find(n => (n.node_id || n.role_id) === targetNodeId)?.name_zh) || '节点');
+          : (data.role_name || completedNode?.name_zh || '节点');
         const timeStr = data.cache_hit ? '⚡ 0ms' : `${data.duration_ms}ms`;
         if (!stepBadge) {
           stepBadge = document.createElement('div');
@@ -7191,8 +8035,14 @@ document.addEventListener('DOMContentLoaded', async () => {
         stepBadge.innerHTML = `<span class="step-check">✓</span> <span>${escapeHtml(roleName)} ${isEn ? 'Done' : '完成'}</span> <span class="step-time">${timeStr}</span>`;
       }
     } else if (event === 'node_failover') {
+      if (!isMatchingActiveRunEvent(data, assistantId)) return;
       const isEn = getLocale() === 'en';
-      const targetNodeId = data.node_id || data.role_id;
+      const targetNode = findActiveDagNode(activeDagNodes, {
+        nodeId: data.node_id,
+        roleId: data.role_id
+      });
+      if (Array.isArray(activeDagNodes) && activeDagNodes.length > 0 && !targetNode) return;
+      const targetNodeId = targetNode ? (targetNode.node_id || targetNode.role_id) : (data.node_id || data.role_id);
       const nodeCard = document.getElementById('dag-node-' + targetNodeId);
       if (nodeCard) {
         const modelEl = document.getElementById('node-model-label-' + targetNodeId) || nodeCard.querySelector('.dag-node-model') || nodeCard.querySelector('.node-model');
@@ -7202,9 +8052,13 @@ document.addEventListener('DOMContentLoaded', async () => {
           modelEl.innerHTML = `${isLocal ? '💻' : '⚙️'} ${escapeHtml(compactName)}`;
         }
       }
-      if (data.fallback_model_id && Array.isArray(activeDagNodes)) {
-        const targetNode = activeDagNodes.find(n => (n.node_id || n.role_id) === targetNodeId);
-        if (targetNode) {
+      if (targetNode) {
+        targetNode.was_failover = true;
+        // Clear tentative facts from the failed candidate without touching completed upstream nodes.
+        delete targetNode.actual_inputs;
+        delete targetNode.actual_outputs;
+        targetNode.io_fact_source = targetNode.claimed_inputs ? 'planned' : undefined;
+        if (data.fallback_model_id) {
           targetNode.selected_model = {
             ...(targetNode.selected_model || {}),
             model_id: data.fallback_model_id,
@@ -7212,6 +8066,13 @@ document.addEventListener('DOMContentLoaded', async () => {
           };
         }
       }
+      clearBrowserLocalNodeExecCache({
+        runId: data.run_id || window._activeServerRunId || '',
+        nodeId: targetNodeId
+      });
+      window._currentRoundGeneratedAssets = (window._currentRoundGeneratedAssets || []).filter(
+        a => a.nodeId !== targetNodeId || a.assetStatus === 'committed'
+      );
       if (data.fallback_model_id && targetNodeId) {
         window.originalNodeConfigs = window.originalNodeConfigs || {};
         const prevPrompt = window.originalNodeConfigs[targetNodeId]?.custom_prompt ?? '';
@@ -7372,6 +8233,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       if (actionsEl) actionsEl.style.display = 'none';
 
     } else if (event === 'dag_complete') {
+      if (!isMatchingActiveRunEvent(data, assistantId)) return;
       const awaitsClientTailCommit =
         data.tail_requires_client_commit !== undefined
           ? !!data.tail_requires_client_commit
@@ -7541,6 +8403,15 @@ document.addEventListener('DOMContentLoaded', async () => {
                 window._currentStagedNewFiles = [];
                 const revAfter = window._currentRoundFrozenInput?.committedRevision || 1;
                 const bRun = window._currentRoundFrozenInput?.baseRunId || data.run_id;
+                const retryConfirmedIds = Array.isArray(snap?.committed_generated_asset_ids)
+                  ? snap.committed_generated_asset_ids
+                  : getRunScopedGeneratedAssetIds(data.run_id);
+                confirmCommittedMediaForRun(activeDagNodes, {
+                  accountId: window.historyAccountId,
+                  sessionId: window.chatSessionId,
+                  runId: data.run_id,
+                  confirmedAssetIds: retryConfirmedIds
+                });
                 saveTraceToHistory({
                   sessionId: window.chatSessionId,
                   title: promptText.slice(0, 30) || '多模态任务编排',
@@ -7602,6 +8473,15 @@ document.addEventListener('DOMContentLoaded', async () => {
       const baseRunId = window._currentRoundFrozenInput?.baseRunId || committedRunId;
 
       if (!isFastFailed && !awaitsClientTailCommit) {
+        const confirmedMediaIds = Array.isArray(data.committed_generated_asset_ids)
+          ? data.committed_generated_asset_ids
+          : getRunScopedGeneratedAssetIds(committedRunId);
+        confirmCommittedMediaForRun(activeDagNodes, {
+          accountId: window.historyAccountId,
+          sessionId: window.chatSessionId,
+          runId: committedRunId,
+          confirmedAssetIds: confirmedMediaIds
+        });
         if (Array.isArray(window.currentRoundAssets)) {
           window.currentRoundAssets.forEach(a => { a.isNew = false; });
         }
@@ -7646,6 +8526,8 @@ document.addEventListener('DOMContentLoaded', async () => {
         round: currentRoundData
       });
     } else if (event === 'dag_error') {
+      if (!isMatchingActiveRunEvent(data, assistantId)) return;
+      clearBrowserLocalNodeExecCache();
       rollbackTurnToPreFlight();
       if (window._currentRoundFrozenInput && assistantId === currentActiveAssistantId) {
         window._currentRoundFrozenInput.failedAssistantId = assistantId;
@@ -7688,6 +8570,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   // Close dropdowns & popovers on outside click
   document.addEventListener('click', (e) => {
+    if (e.target.closest('#workspace-view-switcher')) return;
     const macroDropdown = document.getElementById('macro-dropdown');
     if (macroDropdown && !e.target.closest('#macro-capsule-btn') && !e.target.closest('#macro-dropdown')) {
       macroDropdown.style.display = 'none';
@@ -8118,6 +9001,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   // The language button is usable while the login check is still pending.
   refreshWorkflowLocale = () => {
+    workspaceView.sync(window.historyAccountId ? window.gitState : null, getWorkspaceSyncOptions());
     updateRerouteButtonState();
     renderMacroRoute();
     if (window.lastDagNodesToRender) {

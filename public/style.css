@@ -4661,3 +4661,25 @@ button.legal-nav-link {
 .clarification-choice-btn:hover {
   background: rgba(99, 102, 241, 0.3);
 }
+
+.clarification-cancel-btn {
+  padding: 6px 12px;
+  border-radius: 8px;
+  border: 1px solid rgba(148, 163, 184, 0.45);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 0.82rem;
+  cursor: pointer;
+  transition: all 0.2s ease;
+}
+
+.clarification-cancel-btn:hover {
+  background: rgba(148, 163, 184, 0.16);
+  color: var(--text-primary);
+}
+
+.clarification-choice-btn:disabled,
+.clarification-cancel-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}

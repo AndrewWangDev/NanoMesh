@@ -1,5 +1,8 @@
 // tests/unit_test.ts
 import assert from "node:assert/strict";
+import { testHistoryRecall } from "./recall_test";
+import { testIntentReview } from "./intent_test";
+import { history as recallHistory } from "./recall_samples";
 import fs from "node:fs";
 import path from "node:path";
 import vm from "node:vm";
@@ -2709,6 +2712,9 @@ async function runUnitTests() {
   // ----------------------------------------------------
   console.log("\n[Suite 22] Git-Tree Multi-Round State Machine & Compositional Multimodal DAG");
 
+  await testHistoryRecall();
+  await testIntentReview();
+
   // 22.1 Cross-branch candidate retrieval covers inactive branches & respects budget K
   const multiBranchLedger: any[] = [
     {
@@ -2753,7 +2759,7 @@ async function runUnitTests() {
     }
   ];
 
-  const recallRes = recallCrossBranchCandidates(
+  const recallRes = await recallCrossBranchCandidates(
     "参考之前那张蓝色海报配色，和刚才生成的猫头像对比一下",
     {
       activeBranchId: "branch_current",
@@ -2856,29 +2862,36 @@ async function runUnitTests() {
   let jevCallCount = 0;
   const mockEscalationEnv: any = {
     AI: {
-      run: async (model: string) => {
+      run: async (model: string, input: any) => {
+        if (model === "@cf/cloudflare/clef-2") {
+          jevCallCount++;
+          const answers: Record<string, unknown> = {
+            intent_op: { choice: "CROSS_FUSION" },
+            summary_dependency: { choice: "NO_SUMMARY" },
+            reference_group: { choice: "CONTENT" },
+            reference_range: { choice: "INDIVIDUAL" },
+            history_coverage: { choice: "SUFFICIENT" },
+            target_branch: { choice: "branch_current" }
+          };
+          for (const key of Object.keys(input.questions)) {
+            if (key.startsWith("bind_"))
+              answers[key] = { choice: key === "bind_ast_voice_notes" ? "RAW_MEDIA" : "DROP" };
+            if (key.startsWith("inspect_")) answers[key] = { choice: "IRRELEVANT" };
+          }
+          return { answers };
+        }
         if (model === "@cf/meta/llama-3.1-8b-instruct-fast") {
           jevCallCount++;
-          if (jevCallCount === 1) {
-            return {
-              response: JSON.stringify({
-                intent_op: "CROSS_FUSION",
-                target_branch_id: "branch_current",
-                source_branch_ids: [],
-                asset_bindings: [],
-                delivery_confidence: "clear",
-                needs_wider_recall: true
-              })
-            };
-          }
+          assert.equal(jevCallCount, 1);
           return {
             response: JSON.stringify({
               intent_op: "CROSS_FUSION",
               target_branch_id: "branch_current",
-              source_branch_ids: ["branch_poster"],
-              asset_bindings: [{ asset_id: "ast_voice_notes", bind_mode: "RAW_MEDIA" }],
+              summary_branch_ids: [],
+              source_branch_ids: [],
+              asset_bindings: [],
               delivery_confidence: "clear",
-              needs_wider_recall: false
+              needs_wider_recall: true
             })
           };
         }
@@ -3048,6 +3061,7 @@ async function runUnitTests() {
             response: JSON.stringify({
               intent_op: "CROSS_FUSION",
               target_branch_id: "branch_room",
+              summary_branch_ids: ["branch_room"],
               source_branch_ids: [],
               asset_bindings: [{ asset_id: "img_cached", bind_mode: "CACHED_TEXT" }],
               delivery_confidence: "clear",
@@ -3185,6 +3199,133 @@ async function runUnitTests() {
   );
   assert.ok(synthNodes.length >= 1 && synthNodes[0].depends_on?.includes("reducer-merge"));
 
+  // Feed the same long history through both entry points. The existing single
+  // prompt embedding for model scoring is independent of the asset batch.
+  const recallCalls: string[] = [];
+  const longHistory = recallHistory("design");
+  longHistory.activeBranchSummary = "current";
+  const observedEnv = {
+    ...compEnv,
+    AI: {
+      async run(model: string, input: any) {
+        if (model === "@cf/baai/bge-m3" && input.text.length > 1) {
+          recallCalls.push("assets");
+          return { data: input.text.map(() => [1, 1]) };
+        }
+        if (input.questions?.intent_op) {
+          recallCalls.push("intent");
+          const answers: Record<string, unknown> = {
+            intent_op: { choice: "ANCHOR_TAIL" },
+            summary_dependency: { choice: "ACTIVE_SUMMARY" },
+            reference_group: { choice: "NONE" },
+            reference_range: { choice: "INDIVIDUAL" },
+            history_coverage: { choice: "NONE" },
+            target_branch: { choice: "music" }
+          };
+          for (const key of Object.keys(input.questions))
+            if (key.startsWith("bind_")) answers[key] = { choice: "DROP" };
+            else if (key.startsWith("inspect_")) answers[key] = { choice: "IRRELEVANT" };
+          return { answers };
+        }
+        return compEnv.AI.run(model, input);
+      }
+    }
+  };
+  for (const mode of ["switch_template", "switch_model", "normal"] as const) {
+    recallCalls.length = 0;
+    const result = await runOrchestrationPipeline(
+      observedEnv,
+      { ...compEnvelope, instruction_payload: "继续整理", assets_manifest: [] },
+      {
+        ...longHistory,
+        hasPreviousRound: true,
+        reRouteMode: mode,
+        chosenTemplateId: compDag.template.template_id,
+        frozenResolvedPlan:
+          mode === "normal"
+            ? undefined
+            : {
+                inherited_context_slices: [
+                  { branch_id: "music", topic: "music", summary: "frozen", relation: "active" }
+                ]
+              }
+      }
+    );
+    assert.deepEqual(recallCalls, mode === "normal" ? ["assets", "intent"] : [], mode);
+    assert.equal(result.reasoning_trace.is_multi_round, mode === "normal");
+    if (mode !== "normal")
+      assert.equal(result.reasoning_trace.inherited_context_slices?.[0].summary, "frozen");
+    else {
+      assert.equal(result.reasoning_trace.intent_state, "ANCHOR_TAIL");
+      assert.equal(result.reasoning_trace.target_branch_id, "music");
+      assert.deepEqual(
+        result.reasoning_trace.inherited_context_slices?.map((s) => s.summary),
+        ["current"]
+      );
+    }
+  }
+  const drafts = longHistory
+    .sessionAssetLedger!.filter((a) => a.filename === "draft.png")
+    .reverse();
+  const replayEnvelope = {
+    ...compEnvelope,
+    instruction_payload: "Compare the two files named draft.png.",
+    assets_manifest: drafts.map((a) => ({
+      ...a,
+      file_size: 128,
+      mime_type: "image/png",
+      consumed: false,
+      source_digest: a.asset_id
+    }))
+  };
+  const orderedDag = await runOrchestrationPipeline(
+    {
+      ...compEnv,
+      AI: {
+        async run(model: string, input: any) {
+          if (!input.questions?.intent_op) return compEnv.AI.run(model, input);
+          const group = Object.keys(input.questions.reference_group.criteria).find((k) =>
+            input.questions.reference_group.criteria[k].includes("draft.png")
+          );
+          return {
+            answers: {
+              intent_op: { choice: "REBIND_ROOT" },
+              summary_dependency: { choice: "NO_SUMMARY" },
+              target_branch: { choice: "music" },
+              reference_group: { choice: group },
+              reference_range: { choice: "EXACT_2" },
+              history_coverage: { choice: "SUFFICIENT" },
+              bind_a11: { choice: "RAW_MEDIA" },
+              bind_a6: { choice: "UNCERTAIN" }
+            }
+          };
+        }
+      }
+    },
+    replayEnvelope,
+    { ...longHistory, sessionAssetLedger: drafts, hasPreviousRound: true }
+  );
+  assert.deepEqual(
+    replayEnvelope.assets_manifest.map((a: { asset_id: string }) => a.asset_id),
+    ["a6", "a11"]
+  );
+  assert.deepEqual(orderedDag.reasoning_trace.inherited_context_slices, []);
+  const orderedPrep = orderedDag.nodes.filter((n) => n.stage_group === "evidence_prep");
+  assert.deepEqual(
+    orderedPrep.map((n) => [n.claimed_assets?.[0].asset_id, n.evidence_round]),
+    [
+      ["a6", 6],
+      ["a11", 11]
+    ]
+  );
+  assert.deepEqual(
+    orderedDag.nodes.find((n) => n.stage_group === "reducer_merge")?.depends_on,
+    orderedPrep.map((n) => n.node_id)
+  );
+  console.log(
+    "  [PASS] Stage 0A: only input follow-up recalls assets; frozen canvas reruns skip both calls"
+  );
+
   console.log(
     "  ✓ Cross-branch recall, Invariant Guard, Escalation, Compositional Multimodal DAG & Pure Routing: PASSED"
   );
@@ -3227,6 +3368,7 @@ async function runUnitTests() {
   };
   const gitCtx: any = {
     window: mockWin,
+    workspaceView: { sync() {} },
     Date,
     Array,
     Set,
@@ -3377,10 +3519,13 @@ async function runUnitTests() {
         if (model.includes("clef") || model.includes("llama-3.1-8b")) {
           return {
             response: JSON.stringify({
-              intent_op: "ANCHOR_TAIL",
+              intent_op: "CROSS_FUSION",
               target_branch_id: "branch_room",
-              confidence: 0.95,
-              bind_img_custom_only: "CACHED_TEXT"
+              summary_branch_ids: ["branch_room"],
+              source_branch_ids: [],
+              delivery_confidence: "clear",
+              needs_wider_recall: false,
+              asset_bindings: [{ asset_id: "img_custom_only", bind_mode: "RAW_MEDIA" }]
             })
           };
         }
@@ -3679,12 +3824,14 @@ async function runUnitTests() {
   // =========================================================================
   console.log("\n[Suite 24] Testing Frontend public/app.js State Machine Closure (VM)...");
   const appJsRaw = fs.readFileSync(path.resolve(process.cwd(), "public/app.js"), "utf8");
+  const workspaceJs = fs.readFileSync(path.resolve("public/workspace-view.js"), "utf8");
   const rechargeSplitIdx = appJsRaw.indexOf("// --- Recharge & Redeem Modal Logic ---");
   assert.ok(rechargeSplitIdx > 0);
   const appJsMain = appJsRaw
     .slice(0, rechargeSplitIdx)
     .replace(/\r\n/g, "\n")
     .replace(/import\s*\{[\s\S]*?\}\s*from\s*['"][^'"]+['"];?/, "")
+    .replace(/import \{ createWorkspaceView \} from [^;]+;/, workspaceJs.replace(/^export /gm, ""))
     .replace(
       "document.addEventListener('DOMContentLoaded', async () => {",
       "window.__bootApp = async () => {"
@@ -3699,11 +3846,26 @@ async function runUnitTests() {
       fetchCloudHistory,
       rollbackTurnToPreFlight,
       captureCanvasSnapshotDraft,
+      resetToRootInterface,
       restoreConversationFromHistory,
       renderHistoryMedia,
       sendChatMessage,
       handleSSEMessage,
-      setWorkflowExecutionLocked
+      setWorkflowExecutionLocked,
+      findActiveDagNode,
+      applyHistoryRoundDisplayBudget,
+      buildBrowserActualInputs,
+      confirmCommittedMediaForRun,
+      recordBrowserLocalNodeExec,
+      lookupBrowserLocalNodeExec,
+      clearBrowserLocalNodeExecCache,
+      rollbackStagedCanvasDraft,
+      saveTraceToHistory,
+      getActiveDagRunId: () => window._activeDagRunId,
+      getFirstSavedRoundCacheSize: () => _firstSavedRoundCache.size,
+      getBrowserLocalNodeExecCacheSize: () => _browserLocalNodeExecCache.size,
+      getActiveDagNodes: () => activeDagNodes,
+      setActiveDagNodes: (nodes) => { activeDagNodes = nodes; }
     };
     user = { user_id: 'u_vm', username: 'VMUser', credits: 100 };
     // Passkey Add Button`
@@ -3951,6 +4113,13 @@ async function runUnitTests() {
   assert.equal(vmApi.getState().chatRoundIndex, 1);
   assert.equal(vmApi.getState().frozen.committedRevision, 2);
   assert.equal(vmApi.getState().frozen.baseRunId, "cmt_srv_1");
+  const viewSwitch = mockElements.get("workspace-view-switcher");
+  const viewTree = mockElements.get("view-session-tree");
+  const viewWorkflow = mockElements.get("view-workflow");
+  const treePanel = mockElements.get("session-tree-container");
+  assert.equal(viewSwitch.hidden, true, "First turn v2 still has only one commit");
+  viewTree.onclick();
+  assert.equal(treePanel.hidden, true);
 
   // 24.2 A 413 retains the actual pending run and never uploads older local rounds.
   const cloudBodiesSent: any[] = [];
@@ -4124,6 +4293,7 @@ async function runUnitTests() {
   const countChatRequests = () =>
     capturedFetches.filter((request) => request.url === "/api/chat").length;
   const requestsDuringRerun = countChatRequests();
+  assert.equal(viewSwitch.hidden, true, "A first-turn canvas rerun cannot start a follow-up");
   sandboxDocument.getElementById("chat-input").value = "画布运行中不能追问";
   await vmApi.sendChatMessage({ isSwitch: false });
   assert.equal(countChatRequests(), requestsDuringRerun);
@@ -4217,7 +4387,17 @@ async function runUnitTests() {
   capturedFetches.length = 0;
   postChatMode = "followup_ok";
   sandboxDocument.getElementById("chat-input").value = "继续扩展乙版方案";
-  await vmApi.sendChatMessage({ isSwitch: false });
+  const sendingFollowup = vmApi.sendChatMessage({ isSwitch: false });
+  assert.equal(viewSwitch.hidden, false);
+  viewTree.onclick();
+  assert.equal(treePanel.hidden, false);
+  assert.equal(vmApi.getState().gitState.commitOrder.length, 1);
+  assert.equal(vmApi.getState().isWorkflowExecuting, true);
+  await sendingFollowup;
+  assert.equal(treePanel.hidden, false, "A completed run keeps the selected view");
+  assert.equal(vmApi.getState().gitState.commitOrder.length, 2);
+  assert.equal(countChatRequests(), 1);
+  viewWorkflow.onclick();
   const followChatReq = capturedFetches.find((f) => f.url === "/api/chat");
   assert.ok(followChatReq && followChatReq.body.clientOpId);
   assert.equal(followChatReq.body.isReRun, false);
@@ -4558,6 +4738,91 @@ async function runUnitTests() {
   console.log("  [PASS] Actual template route label, rollback, snapshots and locale");
 
   vmSandbox.window.historyAccountId = "u_vm";
+  // Legacy multi-round history with branch catalog only (no gitStateSnapshot, no server commit_order):
+  // switcher must stay reachable as a read-only branch catalog without fabricating parent edges.
+  vmApi.restoreConversationFromHistory({
+    sessionId: "legacy-branch-catalog-5",
+    title: "旧多轮分支历史",
+    rounds: [
+      {
+        runId: "lr1",
+        roundIndex: 1,
+        branchId: "main",
+        userPrompt: "旧轮次 1",
+        assistantOutput: "答复 1",
+        nodes: []
+      },
+      {
+        runId: "lr2",
+        roundIndex: 2,
+        branchId: "A",
+        userPrompt: "旧轮次 2",
+        assistantOutput: "答复 2",
+        nodes: []
+      },
+      {
+        runId: "lr3",
+        roundIndex: 3,
+        branchId: "A",
+        userPrompt: "旧轮次 3",
+        assistantOutput: "答复 3",
+        nodes: []
+      },
+      {
+        runId: "lr4",
+        roundIndex: 4,
+        branchId: "B",
+        userPrompt: "旧轮次 4",
+        assistantOutput: "答复 4",
+        nodes: []
+      },
+      {
+        runId: "lr5",
+        roundIndex: 5,
+        branchId: "B",
+        userPrompt: "旧轮次 5",
+        assistantOutput: "答复 5",
+        nodes: []
+      }
+    ]
+  });
+  assert.equal(vmApi.getState().chatRoundIndex, 5);
+  assert.equal(vmApi.getState().gitState.commitOrder.length, 0);
+  assert.equal(
+    mockElements.get("workspace-view-switcher").hidden,
+    false,
+    "Legacy 5-round history with branch catalog only must expose session tree switcher"
+  );
+  assert.equal(
+    mockElements.get("session-branch-heads").children.length,
+    3,
+    "Legacy branch catalog lists all 3 branches (main, A, B)"
+  );
+  assert.equal(
+    mockElements.get("session-tree-notices").hidden,
+    false,
+    "Legacy branch catalog displays missing-lineage notice"
+  );
+  // Single-round legacy history must still keep switcher hidden
+  vmApi.restoreConversationFromHistory({
+    sessionId: "legacy-single-round",
+    title: "旧单轮历史",
+    rounds: [
+      {
+        runId: "ls1",
+        roundIndex: 1,
+        branchId: "main",
+        userPrompt: "单轮",
+        assistantOutput: "答复",
+        nodes: []
+      }
+    ]
+  });
+  assert.equal(
+    mockElements.get("workspace-view-switcher").hidden,
+    true,
+    "Single-round legacy history keeps switcher hidden"
+  );
   const uploadGrid = makeEl("upload-history-grid");
   const originalGallery = makeEl("original-history-gallery");
   const revisedGallery = makeEl("revised-history-gallery");
@@ -4636,6 +4901,17 @@ async function runUnitTests() {
     throw new Error("Unexpected request during explicit browser cancellation: " + url);
   };
   vmSandbox.window.chatSessionId = "browser-cancel-ui";
+  // Direct handoff bypasses sendChatMessage, which normally starts a fresh signal after history restore.
+  vmSandbox.window.activeChatAbortController = new AbortController();
+  vmApi.hydrateGitStateFromServer({
+    active_branch_id: "main",
+    branches: { main: { branch_id: "main", head_commit_id: "b" } },
+    commits: {
+      a: { commit_id: "a", round_index: 1, revision: 1 },
+      b: { commit_id: "b", round_index: 2, revision: 1 }
+    },
+    commit_order: ["a", "b"]
+  });
   vmApi.setWorkflowExecutionLocked(true);
   vmApi.handleSSEMessage(
     "client_exec_request",
@@ -4649,12 +4925,24 @@ async function runUnitTests() {
     "download-ui-test"
   );
   const downloadWorker = vmSandbox.window._localWorker;
+  const heldLease = browserLeaseTick;
+  assert.ok(heldLease);
+  viewTree.onclick();
+  assert.equal(treePanel.hidden, false);
+  assert.equal(vmSandbox.window._localWorker, downloadWorker);
+  assert.equal(downloadWorker.terminated, false);
+  assert.equal(browserLeaseTick, heldLease);
+  assert.equal(cancelRequests, 0);
   const cancelButton = [...mockElements.values()].findLast((el) => el.textContent === "取消下载");
   assert.ok(cancelButton);
   await downloadWorker.onmessage({
     data: { type: "DOWNLOAD_PROGRESS", loadedBytes: 1024, readyFiles: 1 },
     currentTarget: downloadWorker
   });
+  viewWorkflow.onclick();
+  assert.equal(vmApi.getState().isWorkflowExecuting, true);
+  assert.equal(downloadWorker.terminated, false);
+  console.log("  [PASS] View switch keeps the browser worker, download and session lease");
   await cancelButton.onclick();
   assert.equal(downloadWorker.terminated, true);
   assert.equal(cancelButton.textContent, "重试取消");
@@ -4674,6 +4962,867 @@ async function runUnitTests() {
   console.log(
     "  [PASS] Browser download cancel stops the Worker, retries confirmation and suppresses failover"
   );
+
+  // Clarification is a retry of the same logical turn, even with a partially loaded history.
+  {
+    const win = vmSandbox.window;
+    win.chatSessionId = "clarify-session";
+    win.chatRoundIndex = 7;
+    win.gitState = {
+      activeBranchId: "main",
+      branches: {
+        main: { branchId: "main", headCommitId: "c7", lastValidSummary: "上轮结果" },
+        flat: { branchId: "flat", headCommitId: "c3", lastValidSummary: "装修方案" }
+      },
+      commits: { c7: { round_index: 7 }, c3: { round_index: 3 } },
+      commitOrder: ["c3", "c7"],
+      assetVault: {},
+      perceptualCacheIndex: {}
+    };
+    const input = mockElements.get("chat-input");
+    const findElement = sandboxDocument.getElementById;
+    let cancel: any, confirmBranch: any;
+    sandboxDocument.getElementById = (id: string) => {
+      const el = findElement(id);
+      if (id.startsWith("response-text-")) {
+        el.querySelectorAll = (selector: string) => {
+          if (selector === ".clarification-choice-btn") {
+            confirmBranch = makeEl("branch-choice");
+            confirmBranch.getAttribute = () => "flat";
+            return [confirmBranch];
+          }
+          return selector.includes(".clarification-cancel-btn") ? [confirmBranch, cancel] : [];
+        };
+        el.querySelector = (selector: string) => {
+          if (selector !== ".clarification-cancel-btn") return null;
+          cancel = makeEl("cancel-choice");
+          return cancel;
+        };
+      }
+      return el;
+    };
+    const requests: any[] = [];
+    const saved: any[] = [];
+    let clarify = true;
+    customFetchHandler = async (url, init) => {
+      if (url === "/api/history" && init?.method === "POST") {
+        const { sessionId, round } = JSON.parse(init.body);
+        saved.push(round);
+        return Response.json({ success: true, sessionId, runId: round.runId });
+      }
+      if (url !== "/api/chat") return previousFetch!(url, init);
+      const body = JSON.parse(init.body);
+      requests.push(body);
+      const run_id = "clarify-" + requests.length;
+      const plan = event("dag_plan", {
+        run_id,
+        is_clarification_required: clarify,
+        template: chatTemplate,
+        nodes: [],
+        reasoning_trace: { target_branch_id: body.resolvedClarificationTargetBranchId || "main" }
+      });
+      if (clarify) {
+        return makeSseResponse([
+          plan,
+          event("clarification_required", {
+            candidate_targets: [{ branch_id: "flat", topic: "装修", relation: "historical" }]
+          }),
+          event("dag_complete", { is_clarification_required: true, total_cost: 0 })
+        ]);
+      }
+      return makeSseResponse([
+        plan,
+        event("dag_complete", { run_id, state_committed: true, final_output: "完成" })
+      ]);
+    };
+    const attach = (assetId: string) => {
+      vm.runInContext(
+        `selectedFiles = [{assetId: "${assetId}", name: "test.png", type: "image/png", uploadStatus: "ready"}]`,
+        vmSandbox
+      );
+    };
+
+    input.value = "比较旧物料";
+    attach("old");
+    await vmApi.sendChatMessage();
+    cancel.onclick();
+    assert.equal(win._pendingClarificationContext, null);
+    assert.ok(cancel.disabled && confirmBranch.disabled);
+    confirmBranch.onclick();
+    await vmApi.sendChatMessage();
+    input.value = "   ";
+    await vmApi.sendChatMessage();
+    assert.equal(requests.length, 1, "Cancel then blank send must not repeat the old prompt");
+    assert.equal(win.chatRoundIndex, 7);
+    console.log("  [PASS] Cancel clarification then blank or whitespace input sends nothing");
+
+    attach("new");
+    await vmApi.sendChatMessage();
+    const next = requests[1].envelope;
+    assert.equal(next.instruction_payload, "请解析附带材料并输出核心结论");
+    assert.deepEqual(
+      next.assets_manifest.map((a: any) => a.asset_id),
+      ["new"]
+    );
+    assert.equal(requests[1].resolvedClarificationTargetBranchId, undefined);
+    assert.equal(next.round_index, 8);
+    console.log(
+      "  [PASS] Attachment-only input uses the default instruction and only the new file"
+    );
+
+    cancel.onclick();
+    attach("floor");
+    for (const text of ["继续装修", "只看第二张", "选左侧那份"]) {
+      input.value = text;
+      await vmApi.sendChatMessage();
+      assert.equal(win.chatRoundIndex, 7);
+      assert.equal(win.gitState.commitOrder.length, 2);
+      assert.equal(saved.length, 0);
+    }
+    assert.deepEqual(
+      requests.map((r) => r.envelope.round_index),
+      [8, 8, 8, 8, 8]
+    );
+    console.log("  [PASS] Repeated clarification keeps the original round without saving history");
+
+    const pendingClarification = win._pendingClarificationContext;
+    viewTree.onclick();
+    assert.equal(treePanel.hidden, false);
+    assert.equal(win._pendingClarificationContext, pendingClarification);
+    assert.equal(mockElements.get("session-branch-heads").children.length, 2);
+    clarify = false;
+    confirmBranch.onclick();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(treePanel.hidden, true, "Confirmation returns to the live workflow");
+    assert.equal(requests.length, 6);
+    const confirmed = requests[5];
+    assert.equal(confirmed.resolvedClarificationTargetBranchId, "flat");
+    assert.equal(confirmed.envelope.instruction_payload, "继续装修\n只看第二张\n选左侧那份");
+    assert.deepEqual(
+      confirmed.envelope.assets_manifest.map((a: any) => a.asset_id),
+      ["floor"]
+    );
+    assert.equal(confirmed.envelope.round_index, 8);
+    assert.equal(win.gitState.activeBranchId, "flat");
+    assert.equal(win.chatRoundIndex, 8);
+    assert.equal(win._pendingClarificationContext, null);
+    assert.deepEqual(
+      saved.map((r) => r.roundIndex),
+      [8]
+    );
+    const viewSnapshot = () =>
+      JSON.stringify([
+        vmApi.getState(),
+        win.activeChosenRoleModels,
+        win.activeCustomRolePrompts,
+        [...win.pendingModifiedRoleIds],
+        input.value,
+        input.disabled
+      ]);
+    input.value = "继续总结";
+    const beforeView = viewSnapshot();
+    const beforeRequests = capturedFetches.length;
+    viewTree.onclick();
+    assert.equal(treePanel.hidden, false);
+    assert.equal(mockElements.get("dag-canvas-container").inert, true);
+    assert.equal(mockElements.get("unified-control-bar").inert, true);
+    viewWorkflow.onclick();
+    assert.equal(mockElements.get("dag-canvas-container").inert, false);
+    viewTree.onclick();
+    assert.equal(capturedFetches.length, beforeRequests);
+    assert.equal(viewSnapshot(), beforeView);
+    const locateCurrentBtn = mockElements.get("session-tree-locate-current");
+    if (locateCurrentBtn && typeof locateCurrentBtn.onclick === "function") {
+      locateCurrentBtn.onclick();
+    }
+    assert.equal(capturedFetches.length, beforeRequests);
+    assert.equal(viewSnapshot(), beforeView);
+    await vmApi.sendChatMessage();
+    assert.equal(treePanel.hidden, true);
+    assert.equal(requests[6].previousRoundSummary, "完成");
+    assert.equal(requests[6].activeBranchId, "flat");
+    assert.equal(requests[6].envelope.round_index, 9);
+    assert.deepEqual(requests[6].envelope.assets_manifest, []);
+    assert.equal(requests[6].resolvedClarificationTargetBranchId, undefined);
+    assert.deepEqual(
+      saved.map((r) => r.roundIndex),
+      [8, 9]
+    );
+    sandboxDocument.getElementById = findElement;
+    customFetchHandler = previousFetch;
+    console.log("  [PASS] Confirming the branch commits round 8 once, then advances to round 9");
+
+    win.activeCustomRolePrompts = { writer: "精简" };
+    win.activeChosenRoleModels = { writer: "model-2" };
+    win.pendingModifiedRoleIds.add("writer");
+    const dirtyView = viewSnapshot();
+    viewTree.onclick();
+    input.value = "禁止发送";
+    const beforeBlocked = capturedFetches.length;
+    await vmApi.sendChatMessage();
+    assert.equal(capturedFetches.length, beforeBlocked);
+    assert.equal(treePanel.hidden, false);
+    input.value = "";
+    viewWorkflow.onclick();
+    assert.equal(viewSnapshot(), dirtyView);
+    win.pendingModifiedRoleIds.clear();
+    vmApi.setWorkflowExecutionLocked(true);
+    const lockedView = viewSnapshot();
+    viewTree.onclick();
+    assert.equal(input.disabled, true);
+    viewWorkflow.onclick();
+    assert.equal(viewSnapshot(), lockedView);
+    vmApi.setWorkflowExecutionLocked(false);
+    viewTree.onclick();
+    vmApi.resetToRootInterface();
+    assert.equal(treePanel.hidden, true);
+    assert.equal(viewSwitch.hidden, true);
+    assert.equal(mockElements.get("session-branch-heads").children.length, 0);
+    console.log("  [PASS] Workspace browsing preserves drafts, locks, clarification and follow-up");
+
+    // -----------------------------------------------------------------------
+    // Batch 3 Frontend Closure Regressions (Node Matching, Revision Media Guard,
+    // SSE/Browser IO Consumption, Allowlist & UTF-8 History Capacity Guard)
+    // -----------------------------------------------------------------------
+    // 1. Same-role 2-image duplicate-name node matching & reverse dag_resume
+    const twoImgNodes = [
+      {
+        node_id: "prep-image-0-a",
+        role_id: "role_vision",
+        role_name: "识图",
+        selected_model: { model_id: "m0", name: "Model 0" },
+        standby_models: [{ model_id: "spare0", name: "Spare 0" }],
+        bound_assets: [{ asset_id: "a0", filename: "photo.png", modality: "image" }]
+      },
+      {
+        node_id: "prep-image-1-b",
+        role_id: "role_vision",
+        role_name: "识图",
+        selected_model: { model_id: "m1", name: "Model 1" },
+        standby_models: [{ model_id: "spare1", name: "Spare 1" }],
+        bound_assets: [{ asset_id: "a1", filename: "photo.png", modality: "image" }]
+      }
+    ];
+    assert.equal(
+      vmApi.findActiveDagNode(twoImgNodes, { nodeId: "prep-image-0-a", roleId: "role_vision" })
+        ?.selected_model?.model_id,
+      "m0"
+    );
+    assert.equal(
+      vmApi.findActiveDagNode(twoImgNodes, { nodeId: "prep-image-1-b", roleId: "role_vision" })
+        ?.selected_model?.model_id,
+      "m1",
+      "Exact node_id lookup must select second same-role node instead of first"
+    );
+    assert.equal(
+      vmApi.findActiveDagNode(twoImgNodes, { nodeId: "unknown-node", roleId: "role_vision" }),
+      null,
+      "Unknown node_id must NOT fall back to first same-role node"
+    );
+    assert.equal(
+      vmApi.findActiveDagNode(twoImgNodes, { roleId: "role_vision" }),
+      null,
+      "Ambiguous legacy role-only lookup with 2 matching nodes must NOT mutate first node"
+    );
+    assert.equal(
+      vmApi.findActiveDagNode([twoImgNodes[0]], { roleId: "role_vision" })?.node_id,
+      "prep-image-0-a",
+      "Legacy role-only lookup succeeds ONLY when exactly one node matches role_id"
+    );
+
+    // Reverse dag_resume updates each same-role node accurately and ignores unknown / ambiguous events
+    win.historyAccountId = "u_vm";
+    win.chatSessionId = "sess_b3_vm";
+    win._activeDagRunId = "run_b3_vm_1";
+    vmApi.setActiveDagNodes(JSON.parse(JSON.stringify(twoImgNodes)));
+    vmApi.handleSSEMessage(
+      "dag_resume",
+      {
+        run_id: "run_b3_vm_1",
+        resumed_step: 2,
+        nodes: [
+          {
+            node_id: "prep-image-1-b",
+            role_id: "role_vision",
+            selected_model: { model_id: "spare1", name: "Spare 1" },
+            standby_models: [{ model_id: "m1", name: "Model 1" }]
+          },
+          {
+            node_id: "prep-image-0-a",
+            role_id: "role_vision",
+            selected_model: { model_id: "spare0", name: "Spare 0" },
+            standby_models: [{ model_id: "m0", name: "Model 0" }]
+          }
+        ]
+      },
+      "msg_b3_1"
+    );
+    assert.equal(vmApi.getActiveDagNodes()[0].selected_model.model_id, "spare0");
+    assert.equal(vmApi.getActiveDagNodes()[1].selected_model.model_id, "spare1");
+    // Late event from another run must be ignored
+    vmApi.handleSSEMessage(
+      "node_complete",
+      {
+        run_id: "run_b3_stale_old",
+        node_id: "prep-image-0-a",
+        role_id: "role_vision",
+        model_id: "wrong_old",
+        duration_ms: 999,
+        actual_inputs: [{ source_node_id: "__ORIGIN__", kind: "user_prompt" }],
+        actual_outputs: [{ kind: "text" }]
+      },
+      "msg_b3_1"
+    );
+    assert.equal(vmApi.getActiveDagNodes()[0].duration_ms, undefined);
+
+    // 2. Full SSE lifecycle: node_start -> node_failover cleanup -> asset_chunk -> node_complete -> dag_complete commit
+    vmApi.handleSSEMessage(
+      "node_start",
+      {
+        run_id: "run_b3_vm_1",
+        node_id: "prep-image-0-a",
+        role_id: "role_vision",
+        model_id: "spare0",
+        claimed_inputs: [
+          {
+            source_node_id: "__ORIGIN__",
+            kind: "raw_media",
+            asset_id: "a0",
+            filename: "photo.png",
+            modality: "image"
+          }
+        ]
+      },
+      "msg_b3_1"
+    );
+    assert.equal(vmApi.getActiveDagNodes()[0].claimed_inputs?.length, 1);
+    assert.equal(vmApi.getActiveDagNodes()[0].io_fact_source, "planned");
+    // Tentative staging media on node 0 before failover
+    vmApi.handleSSEMessage(
+      "asset_chunk",
+      {
+        run_id: "run_b3_vm_1",
+        node_id: "prep-image-0-a",
+        role_id: "role_vision",
+        asset_id: "tmp_failed_img",
+        modality: "image",
+        mime_type: "image/png",
+        filename: "tmp_failed_img.png",
+        asset_status: "staging"
+      },
+      "msg_b3_1"
+    );
+    // Failover clears tentative outputs/media on node 0 without touching completed node 1
+    vmApi.handleSSEMessage(
+      "node_complete",
+      {
+        run_id: "run_b3_vm_1",
+        node_id: "prep-image-1-b",
+        role_id: "role_vision",
+        model_id: "spare1",
+        model_name: "Spare 1",
+        duration_ms: 13,
+        exec_mode: "edge",
+        actual_inputs: [
+          {
+            source_node_id: "__ORIGIN__",
+            kind: "raw_media",
+            asset_id: "a1",
+            filename: "photo.png",
+            modality: "image"
+          }
+        ],
+        actual_outputs: [{ kind: "text" }]
+      },
+      "msg_b3_1"
+    );
+    vmApi.handleSSEMessage(
+      "node_failover",
+      {
+        run_id: "run_b3_vm_1",
+        node_id: "prep-image-0-a",
+        role_id: "role_vision",
+        failed_model: "spare0",
+        fallback_model: "m0",
+        fallback_name: "Model 0"
+      },
+      "msg_b3_1"
+    );
+    assert.equal(
+      vmApi.getActiveDagNodes()[0].actual_outputs,
+      undefined,
+      "node_failover clears tentative outputs"
+    );
+    assert.equal(
+      vmApi.getActiveDagNodes()[1].duration_ms,
+      13,
+      "node_failover preserves completed sibling node"
+    );
+
+    vmApi.handleSSEMessage(
+      "asset_chunk",
+      {
+        run_id: "run_b3_vm_1",
+        node_id: "prep-image-0-a",
+        role_id: "role_vision",
+        asset_id: "img_ok_0",
+        modality: "image",
+        mime_type: "image/png",
+        filename: "img_ok_0.png",
+        asset_status: "staging"
+      },
+      "msg_b3_1"
+    );
+    vmApi.handleSSEMessage(
+      "node_complete",
+      {
+        run_id: "run_b3_vm_1",
+        node_id: "prep-image-0-a",
+        role_id: "role_vision",
+        model_id: "m0",
+        model_name: "Model 0",
+        duration_ms: 12,
+        exec_mode: "edge",
+        was_failover: true,
+        actual_inputs: [
+          {
+            source_node_id: "__ORIGIN__",
+            kind: "raw_media",
+            asset_id: "a0",
+            filename: "photo.png",
+            modality: "image"
+          }
+        ],
+        actual_outputs: [
+          {
+            kind: "image",
+            asset_id: "img_ok_0",
+            filename: "img_ok_0.png",
+            modality: "image",
+            status: "staging"
+          }
+        ]
+      },
+      "msg_b3_1"
+    );
+    assert.equal(vmApi.getActiveDagNodes()[0].actual_outputs[0].status, "staging");
+    vmApi.confirmCommittedMediaForRun(vmApi.getActiveDagNodes(), {
+      accountId: "u_vm",
+      sessionId: "sess_b3_vm",
+      runId: "run_b3_vm_1",
+      confirmedAssetIds: ["img_ok_0"]
+    });
+    assert.equal(
+      vmApi.getActiveDagNodes()[0].actual_outputs[0].status,
+      "committed",
+      "confirmCommittedMediaForRun must promote only confirmed run-scoped media to committed"
+    );
+
+    // 3. Browser completed_browser_node + local exec cache matching (missing cache leaves actual_inputs undefined)
+    vmApi.clearBrowserLocalNodeExecCache();
+    vmApi.recordBrowserLocalNodeExec({
+      accountId: "u_vm",
+      sessionId: "sess_b3_vm",
+      runId: "run_b3_vm_1",
+      nodeId: "prep-image-0-a",
+      handshakeId: "hs_1",
+      actual_inputs: [
+        { source_node_id: "__ORIGIN__", kind: "raw_media", asset_id: "a0", modality: "image" }
+      ],
+      duration_ms: 42
+    });
+    vmApi.handleSSEMessage(
+      "dag_resume",
+      {
+        run_id: "run_b3_vm_1",
+        resumed_step: 1,
+        nodes: twoImgNodes,
+        completed_browser_node: {
+          node_id: "prep-image-0-a",
+          role_id: "role_vision",
+          model_id: "browser_standby_1",
+          model_name: "Browser Standby",
+          exec_mode: "browser",
+          was_failover: true,
+          handshake_id: "hs_1",
+          actual_outputs: [{ kind: "text" }]
+        }
+      },
+      "msg_b3_1"
+    );
+    assert.equal(vmApi.getActiveDagNodes()[0].exec_mode, "browser");
+    assert.equal(vmApi.getActiveDagNodes()[0].duration_ms, 42);
+    assert.equal(vmApi.getActiveDagNodes()[0].actual_inputs?.[0]?.asset_id, "a0");
+
+    // 3b. Scoped clearBrowserLocalNodeExecCache must intersect filters (runId AND nodeId)
+    vmApi.clearBrowserLocalNodeExecCache();
+    vmApi.recordBrowserLocalNodeExec({
+      accountId: "u_vm",
+      sessionId: "sess_b3_vm",
+      runId: "run_scope_1",
+      nodeId: "node_a",
+      handshakeId: "hs_a",
+      duration_ms: 11
+    });
+    vmApi.recordBrowserLocalNodeExec({
+      accountId: "u_vm",
+      sessionId: "sess_b3_vm",
+      runId: "run_scope_1",
+      nodeId: "node_b",
+      handshakeId: "hs_b",
+      duration_ms: 22
+    });
+    vmApi.recordBrowserLocalNodeExec({
+      accountId: "u_vm",
+      sessionId: "sess_b3_vm",
+      runId: "run_scope_2",
+      nodeId: "node_b",
+      handshakeId: "hs_c",
+      duration_ms: 33
+    });
+    vmApi.clearBrowserLocalNodeExecCache({});
+    assert.equal(
+      vmApi.getBrowserLocalNodeExecCacheSize(),
+      3,
+      "Empty scope object must not wipe browser local exec cache"
+    );
+    vmApi.clearBrowserLocalNodeExecCache({ runId: "run_scope_1", nodeId: "node_b" });
+    assert.equal(
+      vmApi.lookupBrowserLocalNodeExec({ runId: "run_scope_1", nodeId: "node_b" }),
+      null,
+      "Scoped clear must remove matching (runId, nodeId)"
+    );
+    assert.equal(
+      vmApi.lookupBrowserLocalNodeExec({ runId: "run_scope_1", nodeId: "node_a" })?.duration_ms,
+      11,
+      "Scoped clear for (run_scope_1, node_b) must preserve sibling node_a in same run"
+    );
+    assert.equal(
+      vmApi.lookupBrowserLocalNodeExec({ runId: "run_scope_2", nodeId: "node_b" })?.duration_ms,
+      33,
+      "Scoped clear for (run_scope_1, node_b) must preserve same nodeId in another run"
+    );
+
+    // 3c. Run tracking caches & _activeDagRunId must reset on rollback, root reset, and history restore
+    vmApi.handleSSEMessage("dag_plan", { run_id: "run_track_1", nodes: twoImgNodes }, "msg_b3_1");
+    assert.equal(vmApi.getActiveDagRunId(), "run_track_1");
+    vmApi.recordBrowserLocalNodeExec({
+      accountId: "u_vm",
+      sessionId: "sess_b3_vm",
+      runId: "run_track_1",
+      nodeId: "node_a",
+      duration_ms: 15
+    });
+    vmApi.rollbackTurnToPreFlight();
+    assert.equal(
+      vmApi.getActiveDagRunId(),
+      null,
+      "rollbackTurnToPreFlight must clear _activeDagRunId"
+    );
+    assert.equal(
+      vmApi.getBrowserLocalNodeExecCacheSize(),
+      0,
+      "rollbackTurnToPreFlight must clear browser local exec cache"
+    );
+    vmApi.handleSSEMessage("dag_plan", { run_id: "run_track_2", nodes: twoImgNodes }, "msg_b3_1");
+    vmApi.saveTraceToHistory({
+      sessionId: "sess_b3_vm",
+      title: "Cache reset check",
+      round: {
+        runId: "run_track_2",
+        roundIndex: 1,
+        userPrompt: "hi",
+        assistantOutput: "ok",
+        nodes: []
+      }
+    });
+    assert.ok(vmApi.getFirstSavedRoundCacheSize() >= 1);
+    vmApi.resetToRootInterface();
+    assert.equal(
+      vmApi.getActiveDagRunId(),
+      null,
+      "resetToRootInterface must clear _activeDagRunId"
+    );
+    assert.equal(
+      vmApi.getFirstSavedRoundCacheSize(),
+      0,
+      "resetToRootInterface must clear _firstSavedRoundCache"
+    );
+    vmApi.handleSSEMessage("dag_plan", { run_id: "run_track_3", nodes: twoImgNodes }, "msg_b3_1");
+    vmApi.saveTraceToHistory({
+      sessionId: "sess_b3_vm",
+      title: "History restore reset check",
+      round: {
+        runId: "run_track_3",
+        roundIndex: 1,
+        userPrompt: "hi",
+        assistantOutput: "ok",
+        nodes: []
+      }
+    });
+    vmApi.restoreConversationFromHistory({
+      sessionId: "sess_hist_other",
+      title: "Other session",
+      rounds: [
+        { runId: "run_hist_1", roundIndex: 1, userPrompt: "old", assistantOutput: "ans", nodes: [] }
+      ]
+    });
+    assert.equal(
+      vmApi.getActiveDagRunId(),
+      null,
+      "restoreConversationFromHistory must clear _activeDagRunId"
+    );
+    assert.equal(
+      vmApi.getFirstSavedRoundCacheSize(),
+      0,
+      "restoreConversationFromHistory must clear _firstSavedRoundCache"
+    );
+
+    // 3d. rollbackStagedCanvasDraft must compare node_id || role_id when same-role multi-node IDs differ
+    const prevNodesSameRole = [
+      { node_id: "prep-image-0-old", role_id: "role_vision", selected_model: { model_id: "m0" } },
+      { node_id: "prep-image-1-old", role_id: "role_vision", selected_model: { model_id: "m1" } }
+    ];
+    const currNodesSameRole = [
+      { node_id: "prep-image-0-new", role_id: "role_vision", selected_model: { model_id: "m0" } },
+      { node_id: "prep-image-1-new", role_id: "role_vision", selected_model: { model_id: "m1" } }
+    ];
+    vmApi.setActiveDagNodes(prevNodesSameRole);
+    win._stagedCanvasDraft = vmApi.captureCanvasSnapshotDraft("template_switch");
+    vmApi.setActiveDagNodes(currNodesSameRole);
+    const nodesContainerEl = sandboxDocument.getElementById("dag-nodes-container");
+    nodesContainerEl.innerHTML = "STALE_NEW_DOM";
+    vmApi.rollbackStagedCanvasDraft();
+    assert.deepEqual(
+      Array.from(vmApi.getActiveDagNodes().map((n: any) => n.node_id)),
+      ["prep-image-0-old", "prep-image-1-old"],
+      "rollbackStagedCanvasDraft must restore previous node_ids"
+    );
+    assert.notEqual(
+      nodesContainerEl.innerHTML,
+      "STALE_NEW_DOM",
+      "rollbackStagedCanvasDraft must re-render DAG nodes when node_id list differs despite identical role_ids"
+    );
+
+    // Browser actual input channels (Whisper audio-only vs Vision image-only vs Text prompt-only)
+    const asrInputs = vmApi.buildBrowserActualInputs(
+      {
+        claimed_inputs: [
+          { source_node_id: "__ORIGIN__", kind: "user_prompt" },
+          {
+            source_node_id: "__ORIGIN__",
+            kind: "raw_media",
+            asset_id: "aud1",
+            modality: "audio",
+            filename: "a.wav"
+          }
+        ]
+      },
+      { used_prompt: false, used_media_modality: "audio" }
+    );
+    assert.deepEqual(
+      Array.from(asrInputs.map((x: any) => `${x.kind}:${x.asset_id || ""}`)),
+      ["raw_media:aud1"],
+      "Whisper browser actual inputs must exclude handover prompt when used_prompt=false"
+    );
+    const localRunnerSrc = fs.readFileSync(path.resolve("public/local-runner.js"), "utf8");
+    assert.ok(
+      localRunnerSrc.includes("actual_input_channels") &&
+        localRunnerSrc.includes("used_media_modality: 'audio'") &&
+        localRunnerSrc.includes("used_media_modality: 'image'") &&
+        localRunnerSrc.includes("used_prompt: false"),
+      "local-runner.js must emit actual_input_channels across media and text branches"
+    );
+
+    // 4. renderHistoryMedia revision guard: missing fields + Rev-2 commit MUST NOT render Rev-2 image on Rev-1
+    const makeMediaEntry = (runId: string, revision: number, generatedImageIds?: string[]) => {
+      const gallery = makeEl(`hist_gallery_${runId}`);
+      gallery.appendChild = (child: any) => {
+        gallery.children.push(child);
+        return child;
+      };
+      const row = makeEl(`hist_row_${runId}`);
+      row.isConnected = true;
+      row.querySelector = (sel: string) => (sel === ".history-generated-media" ? gallery : null);
+      return {
+        gallery,
+        row,
+        isUser: false,
+        round: {
+          runId,
+          baseRunId: "run_rev1",
+          revision,
+          ...(generatedImageIds !== undefined ? { generatedImageIds } : {})
+        }
+      };
+    };
+    const rev2CommitLedger = [
+      {
+        asset_id: "img_rev2_b",
+        modality: "image",
+        origin: "generated",
+        r2_key: "generated/u_vm/img_rev2_b.png",
+        filename: "b.png"
+      }
+    ];
+    const rev2CommitsMap = {
+      run_rev1: { commit_id: "run_rev1", revision: 2, generated_asset_ids: ["img_rev2_b"] }
+    };
+    const eRev1Missing = makeMediaEntry("run_rev1", 1, undefined);
+    vmApi.renderHistoryMedia([eRev1Missing], rev2CommitLedger, rev2CommitsMap, {});
+    assert.equal(
+      eRev1Missing.gallery.children.length,
+      0,
+      "Rev-1 missing generatedImageIds & server map MUST NOT inherit Rev-2 commit image B"
+    );
+    const eRev1MatchingCommit = makeMediaEntry("run_rev1", 1, undefined);
+    vmApi.renderHistoryMedia(
+      [eRev1MatchingCommit],
+      rev2CommitLedger,
+      { run_rev1: { commit_id: "run_rev1", revision: 1, generated_asset_ids: ["img_rev2_b"] } },
+      {}
+    );
+    assert.equal(
+      eRev1MatchingCommit.gallery.children.length,
+      1,
+      "Commit fallback is allowed ONLY when commit revision matches round revision and baseRunId === runId"
+    );
+
+    // 5. History allowlist, 24/8 caps, 80-char filename, UTF-8 512 KiB budget & 413 baseline preservation
+    const noisyInputs = Array.from({ length: 30 }, (_, i) => ({
+      source_node_id: "__ORIGIN__",
+      kind: "raw_media",
+      asset_id: `a_${i}`,
+      filename:
+        i === 0
+          ? "https://evil.example/uploads/secret.png"
+          : "超长中文文件名".repeat(20) + `${i}.png`,
+      modality: "image",
+      r2_key: "secret/r2/key",
+      token: "secret-jwt",
+      prompt: "secret prompt text"
+    }));
+    const noisyOutputs = Array.from({ length: 12 }, (_, i) => ({
+      kind: "image",
+      asset_id: `out_${i}`,
+      filename: `out_${i}.png`,
+      status: "committed",
+      base64: "AAAA",
+      url: "https://signed.example/img"
+    }));
+    const budgetedNormal = vmApi.applyHistoryRoundDisplayBudget(
+      { sessionId: "sess_b3", title: "T", model: "M" },
+      {
+        runId: "run_budget_1",
+        userPrompt: "Keep my prompt intact",
+        assistantOutput: "Keep my answer intact",
+        generatedImageIds: ["out_0"],
+        nodes: [
+          {
+            node_id: "n0",
+            role_id: "r0",
+            actual_inputs: noisyInputs,
+            actual_outputs: noisyOutputs
+          }
+        ]
+      }
+    );
+    const n0 = budgetedNormal.nodes[0];
+    assert.equal(n0.actual_inputs.length, 24, "Must cap actual_inputs at 24");
+    assert.equal(n0.omitted_inputs_count, 6);
+    assert.equal(n0.actual_outputs.length, 8, "Must cap actual_outputs at 8");
+    assert.equal(n0.omitted_outputs_count, 4);
+    assert.equal(n0.actual_inputs[0].filename, undefined, "URL-shaped filename must be stripped");
+    assert.ok(
+      Array.from(n0.actual_inputs[1].filename).length <= 80,
+      "Long CJK filename must be capped at 80 chars"
+    );
+    assert.equal(n0.actual_inputs[0].r2_key, undefined, "Disallow r2_key in history facts");
+    assert.equal(n0.actual_inputs[0].token, undefined, "Disallow token in history facts");
+    assert.equal(n0.actual_outputs[0].base64, undefined, "Disallow base64 in history facts");
+    assert.equal(n0.actual_outputs[0].url, undefined, "Disallow url in history facts");
+    assert.equal(budgetedNormal.displayDetailsIncomplete, true);
+
+    // Near-512KiB base round + heavy display facts -> degrades display details to stay <= 512 KiB while preserving prompt/output/generatedImageIds
+    const nearLimitOutput = "x".repeat(505 * 1024);
+    const manyNodes = Array.from({ length: 20 }, (_, i) => ({
+      node_id: `node_${i}`,
+      role_id: `role_${i}`,
+      actual_inputs: Array.from({ length: 20 }, (_, j) => ({
+        source_node_id: "__ORIGIN__",
+        kind: "raw_media",
+        asset_id: `asset_${i}_${j}`,
+        filename: `shared_report_name_${j}_${"a".repeat(40)}.png`,
+        modality: "image"
+      })),
+      actual_outputs: [{ kind: "text" }]
+    }));
+    const degraded = vmApi.applyHistoryRoundDisplayBudget(
+      { sessionId: "sess_b3", title: "T", model: "M" },
+      {
+        runId: "run_budget_degrade",
+        userPrompt: "Preserve full prompt",
+        assistantOutput: nearLimitOutput,
+        generatedImageIds: ["keep_me_img"],
+        nodes: manyNodes
+      }
+    );
+    const degradedBytes = Buffer.byteLength(JSON.stringify(degraded), "utf8");
+    assert.ok(
+      degradedBytes <= 512 * 1024,
+      `Degraded round must fit <= 512 KiB (actual ${degradedBytes})`
+    );
+    assert.equal(degraded.assistantOutput, nearLimitOutput, "Must NEVER truncate assistantOutput");
+    assert.deepEqual(
+      Array.from(degraded.generatedImageIds || []),
+      ["keep_me_img"],
+      "Must NEVER drop media IDs"
+    );
+    assert.equal(degraded.displayDetailsIncomplete, true);
+
+    // Already > 512 KiB baseline -> preserves original output untouched for existing 413 handling
+    const overLimitOutput = "y".repeat(520 * 1024);
+    const overBaseline = vmApi.applyHistoryRoundDisplayBudget(
+      { sessionId: "sess_b3", title: "T", model: "M" },
+      {
+        runId: "run_budget_413",
+        userPrompt: "Oversized baseline",
+        assistantOutput: overLimitOutput,
+        nodes: manyNodes
+      }
+    );
+    assert.equal(
+      overBaseline.assistantOutput.length,
+      overLimitOutput.length,
+      "Oversized baseline must NOT be truncated (keeps existing 413 path)"
+    );
+    assert.equal(overBaseline.nodes[0].actual_inputs, undefined);
+
+    // restoreConversationFromHistory with missing lastRound.nodes MUST NOT borrow record.nodes
+    vmApi.restoreConversationFromHistory({
+      id: "sess_b3_missing_nodes",
+      sessionId: "sess_b3_missing_nodes",
+      title: "Missing Nodes",
+      nodes: [{ node_id: "stale_record_node", role_id: "stale_role" }],
+      rounds: [
+        {
+          roundIndex: 1,
+          runId: "run_missing_nodes_1",
+          userPrompt: "Hello",
+          assistantOutput: "World"
+        }
+      ]
+    });
+    assert.equal(
+      vmApi.getActiveDagNodes().length,
+      0,
+      "Missing lastRound.nodes must NOT borrow record.nodes"
+    );
+
+    console.log(
+      "  [PASS] Batch 3 Frontend Closure (Node Matching, Revision Media Guard, SSE/Browser IO, Allowlist & UTF-8 History Budget)"
+    );
+  }
 
   // Suite 24b: Phase 4 Closure - Delete 409 keeps local drawer/view & AWAITING_COMMIT lock + abandon (NM-STATE-R01/R03)
   assert.ok(
@@ -5306,25 +6455,49 @@ async function runUnitTests() {
   );
 
   // P1-1: Cache-busting ?v= version synchronization across HTML & Worker entries
-  const appAssetVersion = "20261205-locale";
-  const policyAssetVersion = "20261205-copy";
-  const browserAssetVersion = "20261203-browser3";
+  const appAssetVersion = "20261215-views";
+  const unchangedBrowserDepVersion = "20261203-browser3";
   const indexHtmlSrc = fs.readFileSync(path.join(process.cwd(), "public/index.html"), "utf8");
   const loginHtmlSrc = fs.readFileSync(path.join(process.cwd(), "public/login.html"), "utf8");
   const registerHtmlSrc = fs.readFileSync(path.join(process.cwd(), "public/register.html"), "utf8");
+  const privacyHtmlSrc = fs.readFileSync(path.join(process.cwd(), "public/privacy.html"), "utf8");
+  const termsHtmlSrc = fs.readFileSync(path.join(process.cwd(), "public/terms.html"), "utf8");
+  const adminHtmlSrc = fs.readFileSync(path.join(process.cwd(), "public/admin.html"), "utf8");
+  const notFoundHtmlSrc = fs.readFileSync(path.join(process.cwd(), "public/404.html"), "utf8");
   const authJsSrc = fs.readFileSync(path.join(process.cwd(), "public/auth.js"), "utf8");
+  const i18nInitJsSrc = fs.readFileSync(path.join(process.cwd(), "public/i18n-init.js"), "utf8");
+  const privacyJsSrc = fs.readFileSync(path.join(process.cwd(), "public/privacy.js"), "utf8");
+  const termsJsSrc = fs.readFileSync(path.join(process.cwd(), "public/terms.js"), "utf8");
   assert.ok(
-    indexHtmlSrc.includes(`/app.js?v=${appAssetVersion}`) &&
-      indexHtmlSrc.includes(`/i18n-init.js?v=${policyAssetVersion}`) &&
-      loginHtmlSrc.includes(`/auth.js?v=${policyAssetVersion}`) &&
-      loginHtmlSrc.includes(`/i18n-init.js?v=${policyAssetVersion}`) &&
-      registerHtmlSrc.includes(`/auth.js?v=${policyAssetVersion}`) &&
-      registerHtmlSrc.includes(`/i18n-init.js?v=${policyAssetVersion}`) &&
-      authJsSrc.includes(`./i18n.js?v=${policyAssetVersion}`) &&
-      freshAppJs.includes(`./i18n.js?v=${policyAssetVersion}`) &&
-      freshAppJs.includes(`/local-runner.js?v=${browserAssetVersion}`) &&
-      localRunnerSource.includes(`./local-image-generation.js?v=${browserAssetVersion}`),
-    "The updated app and unchanged browser dependencies must use their expected cache versions"
+    indexHtmlSrc.includes(`/style.css?v=${appAssetVersion}`) &&
+      loginHtmlSrc.includes(`/style.css?v=${appAssetVersion}`) &&
+      registerHtmlSrc.includes(`/style.css?v=${appAssetVersion}`) &&
+      privacyHtmlSrc.includes(`/style.css?v=${appAssetVersion}`) &&
+      termsHtmlSrc.includes(`/style.css?v=${appAssetVersion}`) &&
+      adminHtmlSrc.includes(`/style.css?v=${appAssetVersion}`) &&
+      notFoundHtmlSrc.includes(`/style.css?v=${appAssetVersion}`) &&
+      indexHtmlSrc.includes(`/app.js?v=${appAssetVersion}`) &&
+      indexHtmlSrc.includes(`/visualization.css?v=${appAssetVersion}`) &&
+      freshAppJs.includes(`./workspace-view.js?v=${appAssetVersion}`) &&
+      indexHtmlSrc.includes(`/i18n-init.js?v=${appAssetVersion}`) &&
+      loginHtmlSrc.includes(`/auth.js?v=${appAssetVersion}`) &&
+      loginHtmlSrc.includes(`/i18n-init.js?v=${appAssetVersion}`) &&
+      registerHtmlSrc.includes(`/auth.js?v=${appAssetVersion}`) &&
+      registerHtmlSrc.includes(`/i18n-init.js?v=${appAssetVersion}`) &&
+      privacyHtmlSrc.includes(`/privacy.js?v=${appAssetVersion}`) &&
+      termsHtmlSrc.includes(`/terms.js?v=${appAssetVersion}`) &&
+      i18nInitJsSrc.includes(`./i18n.js?v=${appAssetVersion}`) &&
+      authJsSrc.includes(`./i18n.js?v=${appAssetVersion}`) &&
+      privacyJsSrc.includes(`./i18n.js?v=${appAssetVersion}`) &&
+      termsJsSrc.includes(`./i18n.js?v=${appAssetVersion}`) &&
+      freshAppJs.includes(`./i18n.js?v=${appAssetVersion}`) &&
+      freshAppJs.includes(`/local-runner.js?v=${appAssetVersion}`) &&
+      localRunnerSource.includes(`./local-image-generation.js?v=${unchangedBrowserDepVersion}`),
+    "All modified app/style/i18n/worker assets and unchanged browser deps must use their expected cache versions"
+  );
+  assert.ok(
+    freshAppJs.includes("resetRunTrackingCaches({ clearFirstSaved: true })"),
+    "Account switch, logout, delete, reset, and restore paths must clear run tracking caches"
   );
 
   // P1-2: Every OAuth redirect error code emitted in auth.ts has a localized message
@@ -7364,8 +8537,933 @@ async function runUnitTests() {
     "  ✓ Suite 32 (Final Targeted Closure — Media Budget, Safety Fallback Budget, Markdown URL/CSS, Reset Turnstile & Error i18n): PASSED"
   );
 
+  // =========================================================================
+  // Suite 33: Read-Only Git Session Tree Model, SVG Lineage, Source Refs & UX
+  // =========================================================================
+  console.log(
+    "\n[Suite 33] Testing Read-Only Git Session Tree Layout, Refs, Anomalies & Browsing..."
+  );
+  {
+    const wsSource = fs.readFileSync(
+      path.join(process.cwd(), "public", "workspace-view.js"),
+      "utf8"
+    );
+    const i18nRaw = fs.readFileSync(path.join(process.cwd(), "public", "i18n.js"), "utf8");
+    const i18nApi = vm.runInNewContext(
+      `${i18nRaw.replace(/^export /gm, "")}\n({ t, setLocale, getCompactIntentName });`,
+      {
+        window: { dispatchEvent: () => {} },
+        document: {
+          documentElement: { lang: "" },
+          querySelectorAll: () => []
+        },
+        CustomEvent: class CustomEvent {
+          type: string;
+          detail: any;
+          constructor(type: string, opts?: any) {
+            this.type = type;
+            this.detail = opts?.detail;
+          }
+        },
+        localStorage: { getItem: () => "zh", setItem: () => {} },
+        navigator: { language: "zh-CN" }
+      }
+    );
+    i18nApi.setLocale("zh");
+
+    // Verify all workspace.tree.* keys are mirrored in both zh and en dictionaries
+    for (const k of [...seenI18n.zh]) {
+      if (k.startsWith("workspace.")) {
+        assert.ok(seenI18n.en.has(k), `i18n en missing ${k}`);
+      }
+    }
+    for (const k of [...seenI18n.en]) {
+      if (k.startsWith("workspace.")) {
+        assert.ok(seenI18n.zh.has(k), `i18n zh missing ${k}`);
+      }
+    }
+
+    // Rich DOM mock with attributes, tree traversal, focus & scroll tracking
+    const createRichNode = (tagName: string, id = "") => {
+      const attrs = new Map<string, string>();
+      const classes = new Set<string>();
+      const node: any = {
+        tagName: tagName.toUpperCase(),
+        id,
+        hidden: false,
+        disabled: false,
+        inert: false,
+        tabIndex: 0,
+        textContent: "",
+        scrollTop: 0,
+        scrollLeft: 0,
+        focused: false,
+        scrolled: false,
+        dataset: {} as Record<string, string>,
+        style: {
+          setProperty(k: string, v: string) {
+            this[k] = v;
+          }
+        } as Record<string, any>,
+        children: [] as any[],
+        classList: {
+          add: (...c: string[]) => c.forEach((x) => classes.add(x)),
+          remove: (...c: string[]) => c.forEach((x) => classes.delete(x)),
+          toggle: (c: string, force?: boolean) =>
+            force === undefined
+              ? classes.has(c)
+                ? classes.delete(c)
+                : classes.add(c)
+              : force
+                ? classes.add(c)
+                : classes.delete(c),
+          contains: (c: string) => classes.has(c)
+        },
+        set className(v: string) {
+          classes.clear();
+          String(v || "")
+            .split(/\s+/)
+            .filter(Boolean)
+            .forEach((c) => classes.add(c));
+          attrs.set("class", String(v || ""));
+        },
+        get className() {
+          return [...classes].join(" ");
+        },
+        setAttribute(k: string, v: string) {
+          const val = String(v);
+          attrs.set(k, val);
+          if (k === "class") this.className = val;
+          if (k === "id") this.id = val;
+        },
+        getAttribute(k: string) {
+          return attrs.has(k) ? attrs.get(k)! : null;
+        },
+        removeAttribute(k: string) {
+          attrs.delete(k);
+        },
+        appendChild(child: any) {
+          this.children.push(child);
+          return child;
+        },
+        replaceChildren(...children: any[]) {
+          if (treeDoc.activeElement && walkNodes(this).includes(treeDoc.activeElement)) {
+            treeDoc.activeElement = null;
+          }
+          this.children = [...children];
+        },
+        focus() {
+          this.focused = true;
+          treeDoc.activeElement = this;
+        },
+        scrollIntoView() {
+          this.scrolled = true;
+        },
+        querySelector(sel: string) {
+          const matchCommit = /^button\[data-commit-id="(.+)"\]$/.exec(sel);
+          if (matchCommit) {
+            const target = matchCommit[1].replace(/\\"/g, '"');
+            return findFirst(this, (n) => n.tagName === "BUTTON" && n.dataset.commitId === target);
+          }
+          return null;
+        }
+      };
+      return node;
+    };
+
+    const walkNodes = (root: any, acc: any[] = []): any[] => {
+      if (!root) return acc;
+      acc.push(root);
+      for (const c of root.children || []) walkNodes(c, acc);
+      return acc;
+    };
+    const findFirst = (root: any, pred: (n: any) => boolean): any =>
+      walkNodes(root).find(pred) || null;
+
+    const treeEls = new Map<string, any>();
+    for (const id of [
+      "workbench-canvas-pane",
+      "workspace-view-switcher",
+      "view-workflow",
+      "view-session-tree",
+      "session-tree-container",
+      "session-tree-count",
+      "session-branch-heads",
+      "session-tree-locate-current",
+      "session-tree-notices",
+      "session-tree-graph",
+      "session-tree-detail",
+      "dag-canvas-container",
+      "unified-control-bar",
+      "node-inspector-popover"
+    ]) {
+      treeEls.set(id, createRichNode(id.startsWith("view-") ? "button" : "div", id));
+    }
+    treeEls.get("workspace-view-switcher").hidden = true;
+    treeEls.get("session-tree-container").hidden = true;
+
+    let redrawCount = 0;
+    let closeInspectorCount = 0;
+    const treeDoc: any = {
+      activeElement: null,
+      getElementById: (id: string) => treeEls.get(id) || null,
+      createElement: (tag: string) => createRichNode(tag),
+      createElementNS: (_ns: string, tag: string) => createRichNode(tag)
+    };
+    const treeModule = vm.runInNewContext(
+      `${wsSource.replace(/^export /gm, "")}\n({ buildSessionTreeModel, createWorkspaceView });`,
+      {
+        document: treeDoc,
+        window: { i18n: { getCompactIntentName: i18nApi.getCompactIntentName } },
+        requestAnimationFrame: (fn: () => void) => fn()
+      }
+    );
+    const { buildSessionTreeModel, createWorkspaceView } = treeModule;
+    const view = createWorkspaceView(
+      i18nApi.t,
+      () => {
+        redrawCount += 1;
+      },
+      () => {
+        closeInspectorCount += 1;
+      }
+    );
+
+    // 33.1 Single turn + multiple revisions + follow-up start/fail
+    const singleTurnGs = {
+      activeBranchId: "main",
+      commitOrder: ["c1"],
+      branches: { main: { branchId: "main", topic: "初始任务", headCommitId: "c1" } },
+      commits: {
+        c1: {
+          commit_id: "c1",
+          parents: [],
+          branch_id: "main",
+          round_index: 1,
+          revision: 3,
+          intent_op: "DETACH_RESET",
+          user_prompt: "首轮微调至 v3",
+          mounted_assets: [],
+          introduced_asset_ids: [],
+          generated_asset_ids: [],
+          source_refs: []
+        }
+      },
+      assetVault: {}
+    };
+    view.sync(singleTurnGs);
+    assert.equal(
+      treeEls.get("workspace-view-switcher").hidden,
+      true,
+      "Single turn with v3 stays single-view"
+    );
+    view.beginRun(singleTurnGs, true);
+    assert.equal(
+      treeEls.get("workspace-view-switcher").hidden,
+      true,
+      "Canvas rerun on single turn keeps switcher hidden"
+    );
+    view.beginRun(singleTurnGs, false);
+    assert.equal(
+      treeEls.get("workspace-view-switcher").hidden,
+      false,
+      "First follow-up reveals switcher"
+    );
+    assert.equal(
+      walkNodes(treeEls.get("session-tree-graph")).filter(
+        (n) => n.tagName === "BUTTON" && n.dataset.commitId
+      ).length,
+      1,
+      "Pending follow-up must NOT render a fake uncommitted commit node"
+    );
+    view.finishFollowup(singleTurnGs);
+    assert.equal(
+      treeEls.get("workspace-view-switcher").hidden,
+      true,
+      "Failed follow-up restores single view"
+    );
+
+    // 33.2 All 5 intent_ops, multi-root DETACH_RESET, SWITCH_BRANCH back to older branch,
+    //      same-source multi-asset ref dedupe, branch-only ref (must NOT invent commit_id from branch head),
+    //      duplicate filenames & overlapping mounted/introduced/generated assets.
+    const richGs = {
+      activeBranchId: "b_design",
+      commitOrder: ["c1", "c2", "c3", "c4", "c5", "c6"],
+      branches: {
+        b_design: {
+          branchId: "b_design",
+          topic: "设计方案<script>alert(1)</script>",
+          headCommitId: "c6"
+        },
+        b_budget: { branchId: "b_budget", topic: "预算核对", headCommitId: "c4" }
+      },
+      commits: {
+        c1: {
+          commit_id: "c1",
+          parents: [],
+          branch_id: "b_design",
+          round_index: 1,
+          revision: 1,
+          intent_op: "DETACH_RESET",
+          user_prompt: "上传两份同名报告并分析",
+          mounted_assets: [
+            { asset_id: "a_dup_1", bind_mode: "RAW_MEDIA" },
+            { asset_id: "a_dup_2", bind_mode: "RAW_MEDIA" },
+            { asset_id: "a_dup_1", bind_mode: "RAW_MEDIA" },
+            { asset_id: "a_dropped", bind_mode: "DROP" }
+          ],
+          introduced_asset_ids: ["a_dup_1", "a_dup_2", "a_dup_1"],
+          generated_asset_ids: ["a_gen_1"],
+          source_refs: [],
+          timestamp: 1000
+        },
+        c2: {
+          commit_id: "c2",
+          parents: ["c1"],
+          branch_id: "b_design",
+          round_index: 2,
+          revision: 2,
+          intent_op: "ANCHOR_TAIL",
+          user_prompt: "细化结构并保留原图",
+          mounted_assets: [{ asset_id: "a_gen_1", bind_mode: "RAW_MEDIA" }],
+          introduced_asset_ids: [],
+          generated_asset_ids: ["a_gen_1"],
+          source_refs: [
+            {
+              asset_id: "a_dup_1",
+              branch_id: "b_design",
+              commit_id: "c1",
+              bind_mode: "CACHED_TEXT"
+            }
+          ],
+          timestamp: 1000
+        },
+        c3: {
+          commit_id: "c3",
+          parents: [],
+          branch_id: "b_budget",
+          round_index: 3,
+          revision: 1,
+          intent_op: "DETACH_RESET",
+          user_prompt: "开启独立预算主题",
+          mounted_assets: [],
+          introduced_asset_ids: ["a_budget_csv"],
+          generated_asset_ids: [],
+          source_refs: [],
+          timestamp: 1000
+        },
+        c4: {
+          commit_id: "c4",
+          parents: ["c3"],
+          branch_id: "b_budget",
+          round_index: 4,
+          revision: 1,
+          intent_op: "CROSS_FUSION",
+          user_prompt: "把设计稿的两份报告和预算表合并对比",
+          mounted_assets: [
+            { asset_id: "a_dup_1", bind_mode: "RAW_MEDIA" },
+            { asset_id: "a_dup_2", bind_mode: "CACHED_TEXT" },
+            { asset_id: "a_budget_csv", bind_mode: "RAW_MEDIA" }
+          ],
+          introduced_asset_ids: [],
+          generated_asset_ids: [],
+          source_refs: [
+            { asset_id: "a_dup_1", branch_id: "b_design", commit_id: "c1", bind_mode: "RAW_MEDIA" },
+            {
+              asset_id: "a_dup_2",
+              branch_id: "b_design",
+              commit_id: "c1",
+              bind_mode: "CACHED_TEXT"
+            },
+            { asset_id: "a_gen_1", branch_id: "b_design", bind_mode: "CACHED_TEXT" } // branch-only ref without commit_id
+          ],
+          timestamp: 1000
+        },
+        c5: {
+          commit_id: "c5",
+          parents: ["c2"],
+          branch_id: "b_design",
+          round_index: 5,
+          revision: 1,
+          intent_op: "REBIND_ROOT",
+          user_prompt: "重新以原图审视设计方案",
+          mounted_assets: [{ asset_id: "a_dup_1", bind_mode: "RAW_MEDIA" }],
+          introduced_asset_ids: [],
+          generated_asset_ids: [],
+          source_refs: [
+            { asset_id: "a_dup_1", branch_id: "b_design", commit_id: "c1", bind_mode: "RAW_MEDIA" }
+          ],
+          timestamp: 1000
+        },
+        c6: {
+          commit_id: "c6",
+          parents: ["c5"],
+          branch_id: "b_design",
+          round_index: 6,
+          revision: 1,
+          intent_op: "SWITCH_BRANCH",
+          user_prompt: "回到设计方案继续输出终版",
+          mounted_assets: [],
+          introduced_asset_ids: [],
+          generated_asset_ids: [],
+          source_refs: [],
+          timestamp: 1000
+        }
+      },
+      assetVault: {
+        a_dup_1: {
+          assetId: "a_dup_1",
+          filename: "report.pdf",
+          modality: "text_doc",
+          origin: "upload"
+        },
+        a_dup_2: {
+          assetId: "a_dup_2",
+          filename: "report.pdf",
+          modality: "text_doc",
+          origin: "upload"
+        },
+        a_gen_1: {
+          assetId: "a_gen_1",
+          filename: "draft.png",
+          modality: "image",
+          origin: "generated"
+        },
+        a_budget_csv: {
+          assetId: "a_budget_csv",
+          filename: "budget.csv",
+          modality: "text_doc",
+          origin: "upload"
+        }
+      }
+    };
+    const gsBeforeModel = JSON.stringify(richGs);
+    const model = buildSessionTreeModel(richGs);
+    assert.equal(
+      JSON.stringify(richGs),
+      gsBeforeModel,
+      "buildSessionTreeModel must NEVER mutate gs"
+    );
+    assert.equal(model.rows.length, 6);
+    assert.equal(model.lanes.map((l: any) => l.branchId).join(","), "b_design,b_budget");
+    assert.equal(model.currentCommitId, "c6", "Current commit tracks activeBranchId head");
+    assert.equal(
+      model.rows.filter((r: any) => r.isCurrent).length,
+      1,
+      "At most one current marker"
+    );
+
+    // Solid parent edges must match real parents exactly (no link c2 -> c3 across DETACH_RESET)
+    assert.deepEqual(
+      Array.from(model.parentEdges, (e: any) => `${e.fromId}->${e.toId}`),
+      ["c1->c2", "c3->c4", "c2->c5", "c5->c6"]
+    );
+    assert.equal(model.rowById.get("c1").isRoot, true);
+    assert.equal(model.rowById.get("c3").isRoot, true);
+
+    // Same-source multi-ref c1 -> c4 merged into one dashed edge keeping both duplicate-named assets
+    const c1ToC4 = model.refEdges.filter((e: any) => e.fromId === "c1" && e.toId === "c4");
+    assert.equal(
+      c1ToC4.length,
+      1,
+      "Multiple refs from the same source commit merge into one dashed edge"
+    );
+    assert.deepEqual(
+      Array.from(c1ToC4[0].assets, (a: any) => a.assetId),
+      ["a_dup_1", "a_dup_2"],
+      "Duplicate filenames with distinct asset_ids must both be preserved"
+    );
+    // Branch-only ref on c4 must NOT synthesize an edge from b_design's current head (c6)
+    assert.ok(
+      !model.refEdges.some((e: any) => e.fromId === "c6" && e.toId === "c4"),
+      "Missing commit_id in source_refs must NEVER fabricate an edge from branch current head"
+    );
+    assert.equal(model.rowById.get("c4").branchOnlyRefs.length, 1);
+    assert.equal(model.rowById.get("c4").branchOnlyRefs[0].branchId, "b_design");
+    assert.equal(model.duplicateFilenames.has("report.pdf"), true);
+
+    // Overlapping mounted & generated asset_id on c2 is allowed while each bucket deduplicates by asset_id
+    assert.deepEqual(
+      Array.from(model.rowById.get("c1").mountedAssets, (a: any) => a.assetId),
+      ["a_dup_1", "a_dup_2"]
+    );
+    assert.deepEqual(
+      Array.from(model.rowById.get("c2").mountedAssets, (a: any) => a.assetId),
+      ["a_gen_1"]
+    );
+    assert.deepEqual(
+      Array.from(model.rowById.get("c2").generatedAssets, (a: any) => a.assetId),
+      ["a_gen_1"]
+    );
+
+    // Switch active branch back to older b_budget: currentCommitId must become c4 (not last row c6)
+    const switchedModel = buildSessionTreeModel({ ...richGs, activeBranchId: "b_budget" });
+    assert.equal(switchedModel.currentCommitId, "c4");
+    assert.equal(switchedModel.rows.filter((r: any) => r.isCurrent).length, 1);
+
+    // Render view & verify browsing selection stays isolated from activeBranchId and survives incoming sync
+    view.sync(richGs);
+    treeEls.get("view-session-tree").onclick();
+    assert.equal(treeEls.get("session-tree-container").hidden, false);
+    assert.equal(closeInspectorCount, 1);
+    const graphNodes = walkNodes(treeEls.get("session-tree-graph"));
+    const renderedParentPaths = graphNodes.filter(
+      (n) => n.getAttribute?.("data-edge-type") === "parent"
+    );
+    const renderedRefPaths = graphNodes.filter((n) => n.getAttribute?.("data-edge-type") === "ref");
+    const renderedCommitButtons = graphNodes.filter(
+      (n) => n.tagName === "BUTTON" && n.dataset.commitId
+    );
+    assert.equal(renderedCommitButtons.length, 6);
+    assert.equal(renderedParentPaths.length, 4);
+    assert.equal(renderedRefPaths.length, 3);
+    assert.ok(renderedRefPaths.every((p) => p.getAttribute("stroke-dasharray") === "4 3"));
+
+    // Verify first-open auto-follow: restore 5-turn session while staying in workflow, then commit turn 6;
+    // opening session tree for the first time must default to the newest commit (r6), NOT stale r5.
+    view.reset();
+    const restored5Gs = {
+      activeBranchId: "main",
+      commitOrder: ["r1", "r2", "r3", "r4", "r5"],
+      branches: { main: { branchId: "main", topic: "主线", headCommitId: "r5" } },
+      commits: {
+        r1: {
+          commit_id: "r1",
+          parents: [],
+          branch_id: "main",
+          round_index: 1,
+          revision: 1,
+          user_prompt: "轮 1"
+        },
+        r2: {
+          commit_id: "r2",
+          parents: ["r1"],
+          branch_id: "main",
+          round_index: 2,
+          revision: 1,
+          user_prompt: "轮 2"
+        },
+        r3: {
+          commit_id: "r3",
+          parents: ["r2"],
+          branch_id: "main",
+          round_index: 3,
+          revision: 1,
+          user_prompt: "轮 3"
+        },
+        r4: {
+          commit_id: "r4",
+          parents: ["r3"],
+          branch_id: "main",
+          round_index: 4,
+          revision: 1,
+          user_prompt: "轮 4"
+        },
+        r5: {
+          commit_id: "r5",
+          parents: ["r4"],
+          branch_id: "main",
+          round_index: 5,
+          revision: 2,
+          user_prompt: "轮 5"
+        }
+      }
+    };
+    view.sync(restored5Gs);
+    assert.equal(treeEls.get("session-tree-container").hidden, true);
+    const restored6Gs = {
+      ...restored5Gs,
+      commitOrder: [...restored5Gs.commitOrder, "r6"],
+      branches: { main: { branchId: "main", topic: "主线", headCommitId: "r6" } },
+      commits: {
+        ...restored5Gs.commits,
+        r6: {
+          commit_id: "r6",
+          parents: ["r5"],
+          branch_id: "main",
+          round_index: 6,
+          revision: 1,
+          user_prompt: "轮 6"
+        }
+      }
+    };
+    view.sync(restored6Gs);
+    treeEls.get("view-session-tree").onclick();
+    const btnR6OnFirstOpen = walkNodes(treeEls.get("session-tree-graph")).find(
+      (n) => n.tagName === "BUTTON" && n.dataset.commitId === "r6"
+    );
+    assert.equal(
+      btnR6OnFirstOpen.dataset.viewing,
+      "true",
+      "First open of session tree after new commit must follow latest head r6"
+    );
+    const detailTextR6 = walkNodes(treeEls.get("session-tree-detail"))
+      .map((n) => n.textContent || "")
+      .join(" ");
+    assert.ok(detailTextR6.includes("第 6 轮"), "Detail panel defaults to turn 6 on first open");
+
+    // Re-sync richGs (with reset so follow-current starts fresh on c6)
+    view.reset();
+    view.sync(richGs);
+    treeEls.get("view-session-tree").onclick();
+
+    // Select an older commit (c3): in-place DOM update preserves exact button instance & keyboard focus
+    const btnC3 = walkNodes(treeEls.get("session-tree-graph")).find(
+      (n) => n.tagName === "BUTTON" && n.dataset.commitId === "c3"
+    );
+    assert.ok(btnC3);
+    btnC3.focus();
+    btnC3.onclick();
+    const btnC3SameRef = walkNodes(treeEls.get("session-tree-graph")).find(
+      (n) => n.tagName === "BUTTON" && n.dataset.commitId === "c3"
+    );
+    assert.equal(
+      btnC3SameRef,
+      btnC3,
+      "Clicking a commit updates selection in place without rebuilding DOM"
+    );
+    assert.equal(
+      treeDoc.activeElement,
+      btnC3,
+      "Clicking a commit preserves active button focus for keyboard nav"
+    );
+    // Keyboard ArrowDown after click must move to c4 and keep focus
+    btnC3.onkeydown({ key: "ArrowDown", preventDefault: () => {} });
+    const btnC4 = walkNodes(treeEls.get("session-tree-graph")).find(
+      (n) => n.tagName === "BUTTON" && n.dataset.commitId === "c4"
+    );
+    assert.equal(btnC4.dataset.viewing, "true");
+    assert.equal(treeDoc.activeElement, btnC4);
+    // Pressing Enter (triggering onclick) must NOT drop focus
+    btnC4.onclick();
+    assert.equal(treeDoc.activeElement, btnC4, "Re-selecting focused node keeps keyboard focus");
+    // Re-select c3 manually for follow-preservation check
+    btnC3.focus();
+    btnC3.onclick();
+    assert.equal(
+      richGs.activeBranchId,
+      "b_design",
+      "Selecting a node must never mutate activeBranchId"
+    );
+    treeEls.get("session-tree-container").scrollTop = 140;
+    const richGsWithC7 = {
+      ...richGs,
+      commitOrder: [...richGs.commitOrder, "c7"],
+      branches: {
+        ...richGs.branches,
+        b_design: { ...richGs.branches.b_design, headCommitId: "c7" }
+      },
+      commits: {
+        ...richGs.commits,
+        c7: {
+          commit_id: "c7",
+          parents: ["c6"],
+          branch_id: "b_design",
+          round_index: 7,
+          revision: 1,
+          intent_op: "ANCHOR_TAIL",
+          user_prompt: "新结果到达",
+          mounted_assets: [],
+          introduced_asset_ids: [],
+          generated_asset_ids: [],
+          source_refs: []
+        }
+      }
+    };
+    view.sync(richGsWithC7);
+    assert.equal(
+      treeEls.get("session-tree-container").scrollTop,
+      140,
+      "Incoming update preserves user scroll position"
+    );
+    const btnC3After = walkNodes(treeEls.get("session-tree-graph")).find(
+      (n) => n.tagName === "BUTTON" && n.dataset.commitId === "c3"
+    );
+    assert.equal(btnC3After.dataset.viewing, "true", "Incoming update preserves user viewing node");
+    assert.equal(
+      treeDoc.activeElement,
+      btnC3After,
+      "Full rebuild on incoming commit restores focus to previously focused node"
+    );
+    const btnC7After = walkNodes(treeEls.get("session-tree-graph")).find(
+      (n) => n.tagName === "BUTTON" && n.dataset.commitId === "c7"
+    );
+    assert.equal(btnC7After.dataset.current, "true", "Current badge advances to active head c7");
+
+    // Locate current jumps selection back to c7 AND restores auto-follow for subsequent commits (c8)
+    treeEls.get("session-tree-locate-current").onclick();
+    const btnC7Located = walkNodes(treeEls.get("session-tree-graph")).find(
+      (n) => n.tagName === "BUTTON" && n.dataset.commitId === "c7"
+    );
+    assert.equal(btnC7Located.dataset.viewing, "true");
+    assert.equal(btnC7Located.focused, true);
+    assert.equal(btnC7Located.scrolled, true);
+
+    const richGsWithC8 = {
+      ...richGsWithC7,
+      commitOrder: [...richGsWithC7.commitOrder, "c8"],
+      branches: {
+        ...richGsWithC7.branches,
+        b_design: { ...richGsWithC7.branches.b_design, headCommitId: "c8" }
+      },
+      commits: {
+        ...richGsWithC7.commits,
+        c8: {
+          commit_id: "c8",
+          parents: ["c7"],
+          branch_id: "b_design",
+          round_index: 8,
+          revision: 1,
+          intent_op: "ANCHOR_TAIL",
+          user_prompt: "定位后继续跟随"
+        }
+      }
+    };
+    view.sync(richGsWithC8);
+    const btnC8Followed = walkNodes(treeEls.get("session-tree-graph")).find(
+      (n) => n.tagName === "BUTTON" && n.dataset.commitId === "c8"
+    );
+    assert.equal(
+      btnC8Followed.dataset.viewing,
+      "true",
+      "Clicking Locate current restores auto-follow on subsequent commits"
+    );
+
+    // Keyboard navigation (Home)
+    btnC8Followed.onkeydown({ key: "Home", preventDefault: () => {} });
+    const btnC1Focused = walkNodes(treeEls.get("session-tree-graph")).find(
+      (n) => n.tagName === "BUTTON" && n.dataset.commitId === "c1"
+    );
+    assert.equal(btnC1Focused.dataset.viewing, "true");
+    assert.equal(btnC1Focused.focused, true);
+
+    // Return to workflow triggers redraw
+    const redrawBeforeWorkflow = redrawCount;
+    treeEls.get("view-workflow").onclick();
+    assert.equal(redrawCount, redrawBeforeWorkflow + 1);
+
+    // 33.3 Anomalies: missing parent, dangling ref, self-parent, self-ref, duplicate order/parent,
+    //      cycle (A <-> B), branch-catalog-only, unloaded commits, legacy commit without round_index, out-of-order arrival
+    const anomalousGs = {
+      activeBranchId: "b_cyc",
+      commitOrder: ["cycA", "cycA", "cycB", "unloaded_c", "legacy_no_round"],
+      branches: {
+        b_cyc: { branchId: "b_cyc", topic: "异常测试", headCommitId: "unloaded_head" }
+      },
+      commits: {
+        cycA: {
+          commit_id: "cycA",
+          parents: ["cycB", "cycA", "cycB", "ghost_parent"],
+          branch_id: "b_cyc",
+          round_index: 2,
+          revision: 1,
+          user_prompt: "环路节点 A",
+          source_refs: [
+            { asset_id: "a1", branch_id: "b_cyc", commit_id: "cycA", bind_mode: "RAW_MEDIA" },
+            {
+              asset_id: "a2",
+              branch_id: "b_other",
+              commit_id: "missing_src",
+              bind_mode: "CACHED_TEXT"
+            }
+          ]
+        },
+        cycB: {
+          commit_id: "cycB",
+          parents: ["cycA"],
+          branch_id: "b_cyc",
+          round_index: 1,
+          revision: 1,
+          user_prompt: "环路节点 B（乱序到达）",
+          source_refs: []
+        },
+        legacy_no_round: {
+          commit_id: "legacy_no_round",
+          parents: [],
+          branch_id: "b_legacy",
+          evidence_source_branches: ["b_cyc"],
+          user_prompt: ""
+        }
+      },
+      assetVault: {}
+    };
+    const anomModel = buildSessionTreeModel(anomalousGs);
+    assert.equal(
+      anomModel.rows.length,
+      3,
+      "Duplicate and unloaded commitOrder entries deduplicated/skipped"
+    );
+    assert.deepEqual(Array.from(anomModel.duplicateOrderIds), ["cycA"]);
+    assert.deepEqual(Array.from(anomModel.missingOrderIds), ["unloaded_c"]);
+    assert.equal(anomModel.currentCommitId, null);
+    assert.equal(anomModel.missingCurrentHead, true);
+    assert.deepEqual(Array.from(anomModel.cycleCommitIds).sort(), ["cycA", "cycB"]);
+    assert.ok(
+      anomModel.rowById.get("cycA").anomalies.some((a: any) => a.type === "missing_parent")
+    );
+    assert.ok(anomModel.rowById.get("cycA").anomalies.some((a: any) => a.type === "self_parent"));
+    assert.ok(
+      anomModel.rowById.get("cycA").anomalies.some((a: any) => a.type === "duplicate_parent")
+    );
+    assert.ok(anomModel.rowById.get("cycA").anomalies.some((a: any) => a.type === "self_ref"));
+    assert.ok(anomModel.rowById.get("cycA").anomalies.some((a: any) => a.type === "dangling_ref"));
+    assert.equal(
+      anomModel.rowById.get("legacy_no_round").roundIndex,
+      null,
+      "Missing round_index stays null"
+    );
+    assert.equal(anomModel.rowById.get("legacy_no_round").branchOnlyRefs.length, 1);
+    view.sync(anomalousGs);
+    assert.equal(treeEls.get("session-tree-notices").hidden, false);
+    assert.equal(treeEls.get("session-tree-locate-current").disabled, true);
+
+    const catalogOnlyModel = buildSessionTreeModel({
+      activeBranchId: "main",
+      commitOrder: ["missing_1", "missing_2"],
+      branches: { main: { branchId: "main", topic: "仅目录", headCommitId: "missing_2" } },
+      commits: {}
+    });
+    assert.equal(catalogOnlyModel.branchCatalogOnly, true);
+    assert.equal(catalogOnlyModel.rows.length, 0);
+    view.sync({
+      activeBranchId: "main",
+      commitOrder: ["missing_1", "missing_2"],
+      branches: { main: { branchId: "main", topic: "仅目录", headCommitId: "missing_2" } },
+      commits: {}
+    });
+    assert.equal(
+      treeEls.get("workspace-view-switcher").hidden,
+      false,
+      "Unloaded multi-turn catalog remains inspectable"
+    );
+
+    // Legacy multi-round history with empty commitOrder and branch catalog only
+    const legacyEmptyOrderGs = {
+      activeBranchId: "B",
+      commitOrder: [],
+      branches: {
+        main: { branchId: "main", topic: "主分支", headCommitId: null },
+        A: { branchId: "A", topic: "分支 A", headCommitId: null },
+        B: { branchId: "B", topic: "分支 B", headCommitId: null }
+      },
+      commits: {}
+    };
+    const legacyEmptyModel = buildSessionTreeModel(legacyEmptyOrderGs);
+    assert.equal(legacyEmptyModel.branchCatalogOnly, true);
+    assert.equal(
+      legacyEmptyModel.parentEdges.length,
+      0,
+      "Never fabricate parent edges for legacy catalog"
+    );
+    view.sync(legacyEmptyOrderGs, { legacyConfirmedTurns: 5 });
+    assert.equal(
+      treeEls.get("workspace-view-switcher").hidden,
+      false,
+      "Legacy multi-round catalog with empty commitOrder must remain reachable"
+    );
+    assert.equal(treeEls.get("session-branch-heads").children.length, 3);
+    assert.equal(treeEls.get("session-tree-notices").hidden, false);
+    assert.equal(
+      walkNodes(treeEls.get("session-tree-graph")).filter(
+        (n) => n.getAttribute("data-edge-type") === "parent"
+      ).length,
+      0,
+      "Legacy branch catalog renders zero parent edges"
+    );
+    // Single-round legacy catalog still stays hidden
+    view.sync(legacyEmptyOrderGs, { legacyConfirmedTurns: 1 });
+    assert.equal(
+      treeEls.get("workspace-view-switcher").hidden,
+      true,
+      "Single-round legacy history without commits stays hidden"
+    );
+    view.reset();
+
+    // Verify visualization.css scopes .session-tree-notices display rule with :not([hidden])
+    const vizCss = fs.readFileSync(path.resolve(process.cwd(), "public/visualization.css"), "utf8");
+    assert.ok(
+      vizCss.includes(".session-tree-notices:not([hidden])"),
+      "visualization.css must scope .session-tree-notices display with :not([hidden])"
+    );
+    assert.ok(
+      !/^\s*\.session-tree-notices\s*\{/m.test(vizCss),
+      "visualization.css must not define bare .session-tree-notices display rule overriding [hidden]"
+    );
+
+    // 33.4 130+ turns scale test & long titles
+    const bigOrder: string[] = [];
+    const bigCommits: Record<string, any> = {};
+    const bigBranches: Record<string, any> = {};
+    let expectedParents = 0;
+    for (let i = 1; i <= 130; i++) {
+      const bIdx = i % 4;
+      const bId = `branch_${bIdx}`;
+      const cid = `run_${i}`;
+      const prevOnBranch = bigBranches[bId]?.headCommitId || null;
+      const isNewRoot = i === 1 || i === 41 || i === 81 || i === 121;
+      const parents = !isNewRoot && prevOnBranch ? [prevOnBranch] : [];
+      expectedParents += parents.length;
+      bigOrder.push(cid);
+      bigCommits[cid] = {
+        commit_id: cid,
+        parents,
+        branch_id: bId,
+        round_index: i,
+        revision: i % 5 === 0 ? 2 : 1,
+        intent_op: isNewRoot ? "DETACH_RESET" : i % 7 === 0 ? "CROSS_FUSION" : "ANCHOR_TAIL",
+        user_prompt: `超长提问标题-${i}-` + "测试内容".repeat(45),
+        mounted_assets: [],
+        introduced_asset_ids: [],
+        generated_asset_ids: [],
+        source_refs:
+          i > 10 && i % 7 === 0
+            ? [
+                {
+                  asset_id: `asset_${i}`,
+                  branch_id: "branch_0",
+                  commit_id: "run_4",
+                  bind_mode: "CACHED_TEXT"
+                }
+              ]
+            : []
+      };
+      bigBranches[bId] = {
+        branchId: bId,
+        topic: `长分支名称_${bIdx}_${"标题".repeat(20)}`,
+        headCommitId: cid
+      };
+    }
+    const bigGs = {
+      activeBranchId: "branch_2",
+      commitOrder: bigOrder,
+      branches: bigBranches,
+      commits: bigCommits,
+      assetVault: {}
+    };
+    const bigModel = buildSessionTreeModel(bigGs);
+    assert.equal(bigModel.rows.length, 130, "130 commits produce exactly 130 unique nodes");
+    assert.equal(
+      bigModel.parentEdges.length,
+      expectedParents,
+      "Solid edges match real parents 1:1"
+    );
+    assert.equal(bigModel.rows.filter((r: any) => r.isCurrent).length, 1);
+    assert.equal(bigModel.currentCommitId, bigBranches.branch_2.headCommitId);
+    view.sync(bigGs);
+    const bigButtons = walkNodes(treeEls.get("session-tree-graph")).filter(
+      (n) => n.tagName === "BUTTON" && n.dataset.commitId
+    );
+    assert.equal(bigButtons.length, 130);
+    view.reset();
+    assert.equal(treeEls.get("workspace-view-switcher").hidden, true);
+    assert.equal(treeEls.get("session-tree-graph").children.length, 0);
+  }
+  console.log(
+    "  ✓ Suite 33 (Read-Only Git Session Tree Layout, SVG Edges, Source Refs, Anomalies & 130+ Scale): PASSED"
+  );
+
   console.log("\n==================================================");
-  console.log("   🎉 ALL 32 UNIT TEST SUITES PASSED (100%)!      ");
+  console.log("   🎉 ALL 33 UNIT TEST SUITES PASSED (100%)!      ");
   console.log("==================================================");
 }
 
