@@ -1171,17 +1171,40 @@ button.top-pill {
   .header { 
     padding: 0.5rem 0.75rem; 
     gap: 0.35rem; 
+    width: 100%;
+    max-width: 100%;
+    box-sizing: border-box;
   }
   .header-left { 
     gap: 0.35rem; 
     font-size: 0.95rem; 
+    min-width: 0;
+    flex: 0 1 auto;
+  }
+  .header-left > span {
+    display: inline;
+    font-size: 0.95rem;
+    font-weight: 600;
+    margin-left: 2px;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .header-left .history-drawer-toggle {
+    flex-shrink: 0;
+    margin-right: 0;
+  }
+  .header-left .mesh-logo,
+  .header-left .status-tooltip-wrapper {
     flex-shrink: 0;
   }
-  .header-left > span { display: inline; font-size: 0.95rem; font-weight: 600; margin-left: 2px; }
   .mesh-logo { width: 24px; height: 24px; font-size: 1.2rem !important; }
   .header-right { 
     gap: 0.35rem; 
     margin-left: auto;
+    min-width: 0;
+    flex-shrink: 0;
   }
   
   /* Header buttons clean sizing */
@@ -1193,6 +1216,12 @@ button.top-pill {
     display: inline-flex; 
     align-items: center; 
     justify-content: center; 
+  }
+  .header-right .notif-btn {
+    width: 32px;
+    height: 32px;
+    padding: 0;
+    flex-shrink: 0;
   }
   .avatar { 
     width: 32px; 
@@ -1262,6 +1291,81 @@ button.top-pill {
     padding: 1.25rem 1rem calc(1.5rem + env(safe-area-inset-bottom, 0px)) !important;
     transform: none !important;
     z-index: 1050 !important;
+  }
+}
+
+@media (max-width: 540px) {
+  .header {
+    padding: 0.45rem 0.5rem;
+    gap: 0.25rem;
+  }
+  .header-left {
+    gap: 0.25rem;
+    font-size: 0.875rem;
+  }
+  .header-left > span {
+    font-size: 0.875rem;
+    margin-left: 0;
+  }
+  .header-left .history-drawer-toggle {
+    width: 28px;
+    height: 28px;
+    padding: 4px;
+  }
+  .chat-body .header-left .mesh-logo {
+    display: none;
+  }
+  .header-left .status-dot {
+    margin-left: 0;
+  }
+  .header-left .custom-tooltip {
+    display: none;
+  }
+  .header-left .status-tooltip-wrapper:hover .custom-tooltip {
+    display: block;
+    max-width: calc(100vw - 24px);
+    white-space: normal;
+  }
+  .header-right {
+    gap: 0.25rem;
+  }
+  .header-right .top-pill,
+  .header-right .badge {
+    padding: 0 6px;
+    font-size: 0.72rem;
+    height: 28px;
+    gap: 3px;
+  }
+  .header-right .badge svg {
+    width: 13px;
+    height: 13px;
+  }
+  .header-right .notif-btn {
+    width: 28px;
+    height: 28px;
+    padding: 0;
+  }
+  .header-right .notif-btn svg {
+    width: 14px;
+    height: 14px;
+  }
+  .header-right .avatar {
+    width: 28px;
+    height: 28px;
+    font-size: 0.8rem;
+  }
+  .header-right .notif-popover,
+  .header-right #credits-menu {
+    position: fixed;
+    top: 50px;
+    left: 8px;
+    right: 8px;
+    min-width: 0;
+    width: auto;
+    max-width: calc(100vw - 16px);
+  }
+  .header-right #user-menu {
+    max-width: calc(100vw - 16px);
   }
 }
 @keyframes shakeHighlight {
@@ -3066,12 +3170,11 @@ button.legal-nav-link {
   max-height: calc(100vh - 60px);
   overflow: hidden;
   position: relative;
-  transition: all 0.5s cubic-bezier(0.16, 1, 0.3, 1);
 }
 
 .workspace-viewport.workflow-active {
   flex-direction: row;
-  width: 100vw;
+  width: 100%;
   height: calc(100vh - 60px);
   overflow: hidden;
 }
