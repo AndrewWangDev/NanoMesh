@@ -2964,18 +2964,67 @@ export async function executeDAGStream(
             return `[${sourceLabel}: ${generatedAssetId}.${extension} (体积: ${(imageBuffer.byteLength / 1024).toFixed(1)} KB)]\n提示词: ${usedPrompt}`;
           }
 
+          const buildPromptTextActualInputs = (
+            contextWindow: number,
+            maxOutputTokens: number
+          ): NodeInputFact[] => {
+            const facts: NodeInputFact[] = [];
+            const keptPromptRanges: Array<[number, number]> = [
+              computeContextWindowKeptRange(
+                systemPrompt,
+                promptContent,
+                contextWindow,
+                maxOutputTokens
+              )
+            ];
+            if (userPromptSpan && evaluateSpanCoverage(userPromptSpan, keptPromptRanges)) {
+              facts.push({ source_node_id: "__ORIGIN__", kind: "user_prompt" });
+            }
+            if (upstreamTextSpan && evaluateSpanCoverage(upstreamTextSpan, keptPromptRanges)) {
+              for (const depId of upstreamTextSourceNodeIds) {
+                facts.push({ source_node_id: depId, kind: "upstream_text" });
+              }
+            }
+            if (historyContextSpan && evaluateSpanCoverage(historyContextSpan, keptPromptRanges)) {
+              facts.push({ source_node_id: "__HISTORY__", kind: "history_context" });
+            }
+            if (docsBaseOffsetInPrompt !== null && docSpansInAttachedSection.length > 0) {
+              for (const sp of docSpansInAttachedSection) {
+                const cov = evaluateSpanCoverage(
+                  [docsBaseOffsetInPrompt + sp.start, docsBaseOffsetInPrompt + sp.end],
+                  keptPromptRanges
+                );
+                if (!cov) continue;
+                const resolved = resolveAssetInputOrigin(
+                  sp.asset,
+                  currentRoundGeneratedMap,
+                  envelope.round_index
+                );
+                facts.push({
+                  source_node_id: resolved.source_node_id,
+                  kind: "document_text",
+                  asset_id: sp.asset.asset_id,
+                  filename: truncateShortFilename(sp.asset.filename),
+                  modality: sp.asset.modality,
+                  coverage: mergeCoverage(sp.preGuardCoverage, cov) || cov
+                });
+              }
+            }
+            return dedupeNodeInputFacts(facts);
+          };
+
           async function dispatchBrowserNodeExecution(
             browserModel: ModelMetadata,
             isFailoverDispatch: boolean,
             remainingStandbyCount: number
           ): Promise<{ handedOver: boolean }> {
+            const browserContextWindow = browserModel.context_window || 4096;
             const { systemPrompt: guardedBrowserSysPrompt, promptContent: guardedBrowserPrompt } =
-              applyContextWindowGuard(
-                systemPrompt,
-                promptContent,
-                browserModel.context_window || 4096,
-                512
-              );
+              applyContextWindowGuard(systemPrompt, promptContent, browserContextWindow, 512);
+            const browserPromptActualInputs = buildPromptTextActualInputs(
+              browserContextWindow,
+              512
+            );
             const serializedClaimed = nodeCtx.claimed_assets.map((a) => {
               const resolved = resolveAssetInputOrigin(
                 a,
@@ -3054,7 +3103,8 @@ export async function executeDAGStream(
                 handshake_id: handshakeId,
                 continuation_token: continuationToken,
                 claimed_assets: serializedClaimed,
-                claimed_inputs: claimedInputs
+                claimed_inputs: claimedInputs,
+                prompt_actual_inputs: browserPromptActualInputs
               });
               return { handedOver: false };
             }
@@ -3088,7 +3138,8 @@ export async function executeDAGStream(
               run_id: options.runId,
               expires_in: handoverSeconds,
               claimed_assets: serializedClaimed,
-              claimed_inputs: claimedInputs
+              claimed_inputs: claimedInputs,
+              prompt_actual_inputs: browserPromptActualInputs
             });
             return { handedOver: true };
           }
@@ -3670,56 +3721,7 @@ export async function executeDAGStream(
                         }
                       }
                     } else {
-                      const keptPromptRanges: Array<[number, number]> = [
-                        computeContextWindowKeptRange(
-                          systemPrompt,
-                          promptContent,
-                          candidateContextWindow,
-                          1024
-                        )
-                      ];
-                      if (
-                        userPromptSpan &&
-                        evaluateSpanCoverage(userPromptSpan, keptPromptRanges)
-                      ) {
-                        facts.push({ source_node_id: "__ORIGIN__", kind: "user_prompt" });
-                      }
-                      if (
-                        upstreamTextSpan &&
-                        evaluateSpanCoverage(upstreamTextSpan, keptPromptRanges)
-                      ) {
-                        for (const depId of upstreamTextSourceNodeIds) {
-                          facts.push({ source_node_id: depId, kind: "upstream_text" });
-                        }
-                      }
-                      if (
-                        historyContextSpan &&
-                        evaluateSpanCoverage(historyContextSpan, keptPromptRanges)
-                      ) {
-                        facts.push({ source_node_id: "__HISTORY__", kind: "history_context" });
-                      }
-                      if (docsBaseOffsetInPrompt !== null && docSpansInAttachedSection.length > 0) {
-                        for (const sp of docSpansInAttachedSection) {
-                          const cov = evaluateSpanCoverage(
-                            [docsBaseOffsetInPrompt + sp.start, docsBaseOffsetInPrompt + sp.end],
-                            keptPromptRanges
-                          );
-                          if (!cov) continue;
-                          const resolved = resolveAssetInputOrigin(
-                            sp.asset,
-                            currentRoundGeneratedMap,
-                            envelope.round_index
-                          );
-                          facts.push({
-                            source_node_id: resolved.source_node_id,
-                            kind: "document_text",
-                            asset_id: sp.asset.asset_id,
-                            filename: truncateShortFilename(sp.asset.filename),
-                            modality: sp.asset.modality,
-                            coverage: mergeCoverage(sp.preGuardCoverage, cov) || cov
-                          });
-                        }
-                      }
+                      facts.push(...buildPromptTextActualInputs(candidateContextWindow, 1024));
                     }
 
                     if (branch === "http_chat" || branch === "http_google_ai") {

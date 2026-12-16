@@ -32,7 +32,14 @@ function hasUsableNodes(round) {
  */
 export function isHistoryRoundFailed(round) {
   if (!round || typeof round !== 'object') return false;
-  if (round.isFastFailed || round.failed === true || round.status === 'failed') {
+  if (
+    round.isFastFailed ||
+    round.failed === true ||
+    round.status === 'failed' ||
+    round.status === 'error' ||
+    round.status === 'aborted' ||
+    (Boolean(round.error) && !String(round.assistantOutput || '').trim())
+  ) {
     return true;
   }
   if (Array.isArray(round.nodes)) {

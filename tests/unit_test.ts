@@ -3870,6 +3870,11 @@ async function runUnitTests() {
       findActiveDagNode,
       applyHistoryRoundDisplayBudget,
       buildBrowserActualInputs,
+      buildBrowserActualInputsResult,
+      sanitizeNodeForHistory,
+      computeConfirmedSessionRoundIndex,
+      locateCommitMessageInStream,
+      syncHistoryStreamFromCache,
       confirmCommittedMediaForRun,
       recordBrowserLocalNodeExec,
       lookupBrowserLocalNodeExec,
@@ -3882,6 +3887,9 @@ async function runUnitTests() {
       resetHistoryDagPreviewAndCache,
       getHistoryDagPreviewState: () => ({ ...historyDagPreviewState }),
       getSessionHistoryCache: () => _sessionHistoryCache,
+      getActiveRequestRoundIndex: () => window._activeRequestRoundIndex,
+      getPreFlightSnapshot: () => window._currentPreFlightSnapshot,
+      getHistoryStreamState: () => ({ ..._historyStreamState }),
       seedSessionHistoryCache: (accountId, sessionId, payload) => {
         window.historyAccountId = accountId;
         window.chatSessionId = sessionId;
@@ -10639,8 +10647,820 @@ async function runUnitTests() {
     "  ✓ Suite 35 (Historical Commit DAG Resolution, Asset Lineage, Live Isolation, Pagination & Safety Guards): PASSED"
   );
 
+  // =========================================================================
+  // Suite 36: Workbench Visualization & Multi-Round 6-Fix Closure Regressions
+  // =========================================================================
+  console.log("\n[Suite 36] Workbench Visualization & Multi-Round 6-Fix Regressions...");
+  {
+    const testApi = vmSandbox.window._testApi;
+    const dagEdgesModB6 = vm.runInNewContext(
+      fs
+        .readFileSync(path.join(process.cwd(), "public", "dag-edges.js"), "utf8")
+        .replace(/^export /gm, "") +
+        "\n({ buildDagEdgeModel, projectDagEdgesToVisible, formatEdgeLabelSummary, formatEdgeTooltipSummary, disambiguateEdgeFacts, truncatePillFilename });",
+      {}
+    );
+
+    // 36.1 Issue 1: Browser actual inputs trimmed docs, pure vision/ASR, standby & legacy unknown guard
+    const resShort = testApi.buildBrowserActualInputsResult(
+      {
+        claimed_inputs: [
+          { source_node_id: "__ORIGIN__", kind: "user_prompt" },
+          {
+            source_node_id: "__ORIGIN__",
+            kind: "document_text",
+            asset_id: "d1",
+            filename: "a.txt"
+          },
+          { source_node_id: "__ORIGIN__", kind: "document_text", asset_id: "d2", filename: "b.txt" }
+        ],
+        prompt_actual_inputs: [
+          { source_node_id: "__ORIGIN__", kind: "user_prompt" },
+          {
+            source_node_id: "__ORIGIN__",
+            kind: "document_text",
+            asset_id: "d1",
+            filename: "a.txt",
+            coverage: "full"
+          },
+          {
+            source_node_id: "__ORIGIN__",
+            kind: "document_text",
+            asset_id: "d2",
+            filename: "b.txt",
+            coverage: "full"
+          }
+        ]
+      },
+      { used_prompt: true, used_media_modality: null }
+    );
+    assert.ok(resShort && Array.isArray(resShort.items));
+    assert.equal(resShort.items.filter((x: any) => x.kind === "document_text").length, 2);
+
+    const resTrimmed = testApi.buildBrowserActualInputsResult(
+      {
+        claimed_inputs: [
+          { source_node_id: "__ORIGIN__", kind: "user_prompt" },
+          { source_node_id: "__HISTORY__", kind: "history_context" },
+          {
+            source_node_id: "__ORIGIN__",
+            kind: "document_text",
+            asset_id: "d1",
+            filename: "long.txt"
+          },
+          {
+            source_node_id: "__ORIGIN__",
+            kind: "document_text",
+            asset_id: "d2",
+            filename: "dropped.txt"
+          }
+        ],
+        prompt_actual_inputs: [
+          { source_node_id: "__ORIGIN__", kind: "user_prompt" },
+          {
+            source_node_id: "__ORIGIN__",
+            kind: "document_text",
+            asset_id: "d1",
+            filename: "long.txt",
+            coverage: "partial"
+          }
+        ]
+      },
+      { used_prompt: true, used_media_modality: null }
+    );
+    assert.ok(resTrimmed && Array.isArray(resTrimmed.items));
+    assert.equal(resTrimmed.items.find((x: any) => x.asset_id === "d1")?.coverage, "partial");
+    assert.equal(
+      resTrimmed.items.find((x: any) => x.asset_id === "d2"),
+      undefined
+    );
+    assert.equal(
+      resTrimmed.items.find((x: any) => x.kind === "history_context"),
+      undefined
+    );
+
+    const resPureVision = testApi.buildBrowserActualInputsResult(
+      {
+        claimed_inputs: [
+          { source_node_id: "__ORIGIN__", kind: "user_prompt" },
+          {
+            source_node_id: "__ORIGIN__",
+            kind: "raw_media",
+            asset_id: "img1",
+            filename: "pic.png",
+            modality: "image"
+          }
+        ],
+        prompt_actual_inputs: [{ source_node_id: "__ORIGIN__", kind: "user_prompt" }]
+      },
+      { used_prompt: false, used_media_modality: "image" }
+    );
+    assert.deepEqual(
+      Array.from(resPureVision.items, (x: any) => x.asset_id),
+      ["img1"],
+      "Pure vision browser node must record only image, never prompt"
+    );
+
+    const resPureAudio = testApi.buildBrowserActualInputsResult(
+      {
+        claimed_inputs: [
+          { source_node_id: "__ORIGIN__", kind: "user_prompt" },
+          {
+            source_node_id: "__ORIGIN__",
+            kind: "raw_media",
+            asset_id: "aud1",
+            filename: "voice.wav",
+            modality: "audio"
+          }
+        ],
+        prompt_actual_inputs: [{ source_node_id: "__ORIGIN__", kind: "user_prompt" }]
+      },
+      { used_prompt: false, used_media_modality: "audio" }
+    );
+    assert.deepEqual(
+      Array.from(resPureAudio.items, (x: any) => x.asset_id),
+      ["aud1"],
+      "Pure ASR browser node must record only audio, never prompt"
+    );
+
+    const resLegacyUnknown = testApi.buildBrowserActualInputsResult(
+      {
+        claimed_inputs: [
+          { source_node_id: "__ORIGIN__", kind: "user_prompt" },
+          {
+            source_node_id: "__ORIGIN__",
+            kind: "document_text",
+            asset_id: "d_old",
+            filename: "old.txt"
+          }
+        ]
+      },
+      { used_prompt: true, used_media_modality: null }
+    );
+    assert.equal(
+      resLegacyUnknown,
+      null,
+      "Legacy handover without prompt_actual_inputs must return null (unknown)"
+    );
+
+    // Edge model must NOT fall back to claimed_inputs when io_fact_source === "unknown"
+    const unknownEdgeModel = dagEdgesModB6.buildDagEdgeModel([
+      {
+        node_id: "n_legacy_browser",
+        role_id: "role_writer",
+        status: "done",
+        io_fact_source: "unknown",
+        claimed_inputs: [
+          {
+            source_node_id: "__ORIGIN__",
+            kind: "document_text",
+            asset_id: "d_old",
+            filename: "old.txt"
+          }
+        ]
+      }
+    ]);
+    const unknownOriginEdge = unknownEdgeModel.rawEdges.find(
+      (e: any) => e.sourceNodeId === "__ORIGIN__" && e.targetNodeId === "n_legacy_browser"
+    );
+    assert.equal(unknownOriginEdge?.factSource, "unknown");
+    assert.equal(
+      unknownOriginEdge?.facts?.length || 0,
+      0,
+      "Legacy browser node with io_fact_source=unknown must NOT show claimed_inputs as confirmed actual inputs"
+    );
+
+    // 36.2 Issue 4: Omitted counts preserved from SSE -> live node -> history -> DAG arrows + legacy compat
+    testApi.setWorkflowExecutionLocked(false);
+    const thirtyInputs = Array.from({ length: 30 }, (_, i) => ({
+      source_node_id: "__ORIGIN__",
+      kind: "document_text",
+      asset_id: `doc_cap_${String(i).padStart(2, "0")}`,
+      filename: `doc_${i}.txt`,
+      modality: "text_doc",
+      coverage: "full"
+    }));
+    const twelveOutputs = Array.from({ length: 12 }, (_, i) => ({
+      kind: "image",
+      asset_id: `out_img_${String(i).padStart(2, "0")}`,
+      filename: `gen_${i}.png`,
+      modality: "image",
+      status: "committed"
+    }));
+    testApi.handleSSEMessage(
+      "dag_plan",
+      {
+        run_id: "run_omit_1",
+        nodes: [
+          {
+            node_id: "n_cap",
+            role_id: "role_writer",
+            status: "pending",
+            depends_on: ["__ORIGIN__"],
+            selected_model: { model_id: "m_cap", display_name: "CapModel" }
+          }
+        ]
+      },
+      "msg_omit_1"
+    );
+    testApi.handleSSEMessage(
+      "node_start",
+      { run_id: "run_omit_1", node_id: "n_cap", claimed_inputs: thirtyInputs },
+      "msg_omit_1"
+    );
+    let capNode = testApi.getActiveDagNodes().find((n: any) => n.node_id === "n_cap");
+    assert.equal(capNode.claimed_inputs.length, 24);
+    assert.equal(capNode.omitted_inputs_count, 6);
+
+    testApi.handleSSEMessage(
+      "node_complete",
+      {
+        run_id: "run_omit_1",
+        node_id: "n_cap",
+        actual_inputs: thirtyInputs,
+        actual_outputs: twelveOutputs,
+        duration_ms: 42
+      },
+      "msg_omit_1"
+    );
+    capNode = testApi.getActiveDagNodes().find((n: any) => n.node_id === "n_cap");
+    assert.equal(capNode.actual_inputs.length, 24);
+    assert.equal(capNode.omitted_inputs_count, 6);
+    assert.equal(capNode.actual_outputs.length, 8);
+    assert.equal(capNode.omitted_outputs_count, 4);
+
+    // sanitizeNodeForHistory preserves omitted counts idempotently without double-counting claimed vs actual
+    const sanitized1 = testApi.sanitizeNodeForHistory(capNode);
+    assert.equal(sanitized1.omitted_inputs_count, 6);
+    assert.equal(sanitized1.omitted_outputs_count, 4);
+    assert.equal(sanitized1._claimed_omitted_inputs_count, undefined);
+    const sanitized2 = testApi.sanitizeNodeForHistory(sanitized1);
+    assert.equal(
+      sanitized2.omitted_inputs_count,
+      6,
+      "Repeated sanitizeNodeForHistory must not double-count"
+    );
+    assert.equal(sanitized2.omitted_outputs_count, 4);
+
+    // Exact cap (24 inputs, 8 outputs) & dedupe before cap -> 0 omitted
+    const dupInputs = [
+      ...Array.from({ length: 25 }, () => ({
+        source_node_id: "__ORIGIN__",
+        kind: "document_text",
+        asset_id: "same_doc",
+        filename: "same.txt"
+      })),
+      ...Array.from({ length: 23 }, (_, i) => ({
+        source_node_id: "__ORIGIN__",
+        kind: "document_text",
+        asset_id: `uniq_${i}`,
+        filename: `u_${i}.txt`
+      }))
+    ];
+    const exactNode = testApi.sanitizeNodeForHistory({
+      node_id: "n_exact",
+      role_id: "role_writer",
+      actual_inputs: dupInputs,
+      actual_outputs: twelveOutputs.slice(0, 8)
+    });
+    assert.equal(exactNode.actual_inputs.length, 24);
+    assert.equal(exactNode.omitted_inputs_count, undefined);
+    assert.equal(exactNode.actual_outputs.length, 8);
+    assert.equal(exactNode.omitted_outputs_count, undefined);
+
+    // Secondary history budget shrink (Tier 3) accumulates omitted_inputs_count and sets displayDetailsIncomplete
+    const hugePromptNode = {
+      ...sanitized1,
+      actual_inputs: sanitized1.actual_inputs.map((f: any, idx: number) => ({
+        ...f,
+        filename: `long_name_${idx}_${"x".repeat(60)}.txt`
+      })),
+      output: "Z".repeat(512 * 1024 - 2500)
+    };
+    const budgetedRound = testApi.applyHistoryRoundDisplayBudget(
+      { sessionId: "sess_omit_budget", title: "Budget test" },
+      {
+        runId: "run_omit_budget",
+        roundIndex: 1,
+        userPrompt: "Budget test",
+        assistantOutput: "ok",
+        nodes: [hugePromptNode]
+      }
+    );
+    assert.equal(budgetedRound.displayDetailsIncomplete, true);
+    assert.ok(
+      budgetedRound.nodes[0].actual_inputs.length < 24,
+      "Secondary budget shrink must reduce actual_inputs below 24"
+    );
+    assert.equal(
+      budgetedRound.nodes[0].actual_inputs.length + budgetedRound.nodes[0].omitted_inputs_count,
+      30,
+      "Retained + omitted_inputs_count must conserve exact total 30 inputs across secondary budget shrink"
+    );
+
+    // DAG edge model & label formatting read omitted_inputs_count/omitted_outputs_count AND legacy fields
+    const omittedEdgesModel = dagEdgesModB6.buildDagEdgeModel([
+      {
+        node_id: "n_up",
+        role_id: "role_vision",
+        status: "done",
+        actual_outputs: twelveOutputs.slice(0, 8),
+        omitted_outputs_count: 4
+      },
+      {
+        node_id: "n_down",
+        role_id: "role_writer",
+        status: "done",
+        depends_on: ["n_up"],
+        actual_inputs: [
+          { source_node_id: "n_up", kind: "upstream_text" },
+          ...thirtyInputs.slice(0, 24)
+        ],
+        omitted_inputs_count: 6
+      }
+    ]);
+    const upDownEdge = omittedEdgesModel.rawEdges.find(
+      (e: any) => e.sourceNodeId === "n_up" && e.targetNodeId === "n_down"
+    );
+    assert.ok(upDownEdge, "Must create n_up -> n_down edge");
+    assert.equal(upDownEdge.omittedCount, 6);
+    const lblSummary = dagEdgesModB6.formatEdgeLabelSummary(upDownEdge, { locale: "zh" });
+    assert.ok(
+      lblSummary.text.includes("+6"),
+      `Edge label must display +6 omitted, got: ${lblSummary.text}`
+    );
+    const tipSummary = dagEdgesModB6.formatEdgeTooltipSummary(upDownEdge, { locale: "zh" });
+    assert.ok(tipSummary.includes("6"), "Tooltip must mention omitted count");
+
+    // Legacy inputs_omitted_count fallback
+    const legacyOmitModel = dagEdgesModB6.buildDagEdgeModel([
+      { node_id: "n_leg_a", role_id: "r1", status: "done" },
+      {
+        node_id: "n_leg_b",
+        role_id: "r2",
+        status: "done",
+        depends_on: ["n_leg_a"],
+        actual_inputs: [{ source_node_id: "n_leg_a", kind: "upstream_text" }],
+        inputs_omitted_count: 3
+      }
+    ]);
+    const legEdge = legacyOmitModel.rawEdges.find(
+      (e: any) => e.sourceNodeId === "n_leg_a" && e.targetNodeId === "n_leg_b"
+    );
+    assert.equal(legEdge?.omittedCount, 3);
+
+    // 36.3 Issue 5: Adaptive unique asset prefix + Unicode-safe truncation preserving full suffix
+    const same6Facts = [
+      { kind: "raw_media", asset_id: "abcdef111111", filename: "photo.png", modality: "image" },
+      { kind: "raw_media", asset_id: "abcdef222222", filename: "photo.png", modality: "image" }
+    ];
+    const dis6 = dagEdgesModB6.disambiguateEdgeFacts(same6Facts);
+    assert.notEqual(dis6[0].displayName, dis6[1].displayName);
+    assert.equal(dis6[0].displayName, "photo.png #abcdef1");
+    assert.equal(dis6[1].displayName, "photo.png #abcdef2");
+
+    const same12Facts = [
+      {
+        kind: "document_text",
+        asset_id: "abcdef123456a99",
+        filename: "这是一份非常非常长的中文产品需求文档最终修订版.pdf",
+        modality: "text_doc"
+      },
+      {
+        kind: "document_text",
+        asset_id: "abcdef123456b99",
+        filename: "这是一份非常非常长的中文产品需求文档最终修订版.pdf",
+        modality: "text_doc"
+      },
+      {
+        kind: "document_text",
+        asset_id: "zzzzzz999999c99",
+        filename: "这是一份非常非常长的中文产品需求文档最终修订版.pdf",
+        modality: "text_doc"
+      }
+    ];
+    const dis12 = dagEdgesModB6.disambiguateEdgeFacts(same12Facts);
+    assert.equal(new Set(dis12.map((f: any) => f.displayName)).size, 3);
+    assert.ok(dis12[0].displayName.endsWith(" #abcdef123456a"));
+    assert.ok(dis12[1].displayName.endsWith(" #abcdef123456b"));
+    const trunc0 = dagEdgesModB6.truncatePillFilename(dis12[0].displayName, 18);
+    const trunc1 = dagEdgesModB6.truncatePillFilename(dis12[1].displayName, 18);
+    assert.ok(
+      trunc0.endsWith(" #abcdef123456a"),
+      `Full disambiguating suffix must be preserved: ${trunc0}`
+    );
+    assert.ok(
+      trunc1.endsWith(" #abcdef123456b"),
+      `Full disambiguating suffix must be preserved: ${trunc1}`
+    );
+    assert.notEqual(trunc0, trunc1);
+
+    // 36.4 Issues 2 & 3: Git tree locates latest successful rev, History DAG cache reused with 0 duplicate fetches
+    const prevFetchB6 = customFetchHandler;
+    let locateFetchCount = 0;
+    const sessLoc = "sess_b6_locate";
+    vmSandbox.window.historyAccountId = "u_vm";
+    vmSandbox.window.chatSessionId = sessLoc;
+    testApi.setWorkflowExecutionLocked(false);
+    const flowElB6 = sandboxDocument.getElementById("messages-flow");
+    flowElB6.innerHTML = "";
+    flowElB6.children = [];
+
+    // Seed cache with page 1 (v3 latest + failed v4) and older page 2 (v1 + v2)
+    testApi.seedSessionHistoryCache("u_vm", sessLoc, {
+      rounds: [
+        {
+          runId: "loc-r2-v1",
+          baseRunId: "loc-r2-v1",
+          roundIndex: 2,
+          revision: 1,
+          timestamp: 2000,
+          userPrompt: "R2 prompt",
+          assistantOutput: "R2 v1 output",
+          nodes: []
+        },
+        {
+          runId: "loc-r2-v2",
+          baseRunId: "loc-r2-v1",
+          roundIndex: 2,
+          revision: 2,
+          timestamp: 2100,
+          userPrompt: "R2 prompt",
+          assistantOutput: "R2 v2 output",
+          nodes: []
+        },
+        {
+          runId: "loc-r2-v3",
+          baseRunId: "loc-r2-v1",
+          roundIndex: 2,
+          revision: 3,
+          timestamp: 2200,
+          userPrompt: "R2 prompt",
+          assistantOutput: "R2 v3 latest output",
+          nodes: []
+        },
+        {
+          runId: "loc-r2-v4-fail",
+          baseRunId: "loc-r2-v1",
+          roundIndex: 2,
+          revision: 4,
+          timestamp: 2300,
+          isFastFailed: true,
+          userPrompt: "R2 prompt",
+          assistantOutput: "",
+          nodes: []
+        }
+      ],
+      nextBefore: null
+    });
+    // Wire querySelector/querySelectorAll/prepend on flowElB6 so locateCommitMessageInStream & syncHistoryStreamFromCache find synced rows in VM
+    const origFlowQs = flowElB6.querySelector;
+    const origFlowQsa = flowElB6.querySelectorAll;
+    const origFlowPrepend = flowElB6.prepend;
+    const findInTree = (root: any, pred: (el: any) => boolean): any => {
+      if (!root) return null;
+      if (pred(root)) return root;
+      for (const ch of root.children || []) {
+        const hit = findInTree(ch, pred);
+        if (hit) return hit;
+      }
+      return null;
+    };
+    const findAllInTree = (root: any, pred: (el: any) => boolean, acc: any[] = []): any[] => {
+      if (!root) return acc;
+      if (pred(root)) acc.push(root);
+      for (const ch of root.children || []) findAllInTree(ch, pred, acc);
+      return acc;
+    };
+    const matchSel = (el: any, sel: string): boolean => {
+      if (!el) return false;
+      const mRun = sel.match(/\[data-run-id="([^"]+)"\]/);
+      if (mRun) return el.dataset?.runId === mRun[1];
+      if (sel.includes(".history-messages-container")) {
+        return !!el.classList?.contains?.("history-messages-container");
+      }
+      if (sel.includes("[data-run-id]")) return !!el.dataset?.runId;
+      return false;
+    };
+    flowElB6.querySelector = (sel: string) => findInTree(flowElB6, (el) => matchSel(el, sel));
+    flowElB6.querySelectorAll = (sel: string) => findAllInTree(flowElB6, (el) => matchSel(el, sel));
+    flowElB6.prepend = (child: any) => {
+      flowElB6.children.unshift(child);
+      return child;
+    };
+    customFetchHandler = async () => {
+      locateFetchCount += 1;
+      return { ok: true, status: 200, json: async () => ({ rounds: [], nextBefore: null }) };
+    };
+
+    try {
+      const locCommitRow = { commitId: "loc-r2-v1", roundIndex: 2, revision: 3 };
+      const locDefault = await testApi.locateCommitMessageInStream(locCommitRow, null, {
+        explicitSelection: false
+      });
+      assert.equal(locDefault, true);
+      const flashedDefault = findInTree(flowElB6, (el) =>
+        el.classList?.contains?.("is-located-flash")
+      );
+      assert.equal(
+        flashedDefault?.dataset?.runId,
+        "loc-r2-v3",
+        "Git tree default locate must target latest successful revision v3 (never v1 or failed v4)"
+      );
+      assert.equal(locateFetchCount, 0, "Cached round from History DAG must trigger 0 fetches");
+      flashedDefault.classList.remove("is-located-flash");
+
+      const locExplicitV1 = await testApi.locateCommitMessageInStream(
+        locCommitRow,
+        { runId: "loc-r2-v1", baseRunId: "loc-r2-v1", roundIndex: 2, revision: 1 },
+        { explicitSelection: true }
+      );
+      assert.equal(locExplicitV1, true);
+      const flashedExplicit = findInTree(flowElB6, (el) =>
+        el.classList?.contains?.("is-located-flash")
+      );
+      assert.equal(
+        flashedExplicit?.dataset?.runId,
+        "loc-r2-v1",
+        "Explicit History DAG selection must locate v1"
+      );
+      assert.equal(
+        locateFetchCount,
+        0,
+        "Repeat locate of already-cached rev must trigger 0 fetches"
+      );
+      flashedExplicit.classList.remove("is-located-flash");
+
+      // Missing exact revision: commit is rev 2, cache only has rev 1 -> must NOT highlight v1
+      testApi.seedSessionHistoryCache("u_vm", sessLoc, {
+        rounds: [
+          {
+            runId: "loc-miss-v1",
+            baseRunId: "loc-miss-v1",
+            roundIndex: 3,
+            revision: 1,
+            timestamp: 3000,
+            userPrompt: "R3",
+            assistantOutput: "R3 v1",
+            nodes: []
+          }
+        ],
+        nextBefore: null
+      });
+      const locMissing = await testApi.locateCommitMessageInStream(
+        { commitId: "loc-miss-v1", roundIndex: 3, revision: 2 },
+        null,
+        { explicitSelection: false }
+      );
+      assert.equal(
+        locMissing,
+        false,
+        "When authoritative commit is rev 2 and only rev 1 exists, locate must NOT highlight rev 1"
+      );
+    } finally {
+      flowElB6.querySelector = origFlowQs;
+      flowElB6.querySelectorAll = origFlowQsa;
+      flowElB6.prepend = origFlowPrepend;
+      customFetchHandler = prevFetchB6;
+    }
+
+    // 36.5 Issue 6: Confirmed-only chatRoundIndex & failed-turn recovery matrix
+    vmSandbox.window.historyAccountId = "u_vm";
+    testApi.resetToRootInterface();
+    assert.equal(testApi.getState().chatRoundIndex, 0);
+
+    // Restore legacy gapped history (1, 3, 5) -> chatRoundIndex = 5
+    testApi.restoreConversationFromHistory({
+      id: "sess_b6_gap_hist",
+      title: "Legacy Gap",
+      rounds: [
+        { runId: "g1", roundIndex: 1, assistantOutput: "ok1", nodes: [] },
+        { runId: "g3", roundIndex: 3, assistantOutput: "ok3", nodes: [] },
+        { runId: "g5", roundIndex: 5, assistantOutput: "ok5", nodes: [] },
+        { runId: "g6_fail", roundIndex: 6, assistantOutput: "", isFastFailed: true, nodes: [] }
+      ]
+    });
+    assert.equal(
+      testApi.getState().chatRoundIndex,
+      5,
+      "Legacy gapped history (1,3,5 + failed 6) must restore confirmed chatRoundIndex=5"
+    );
+
+    // Restore session with ONLY failed rounds -> chatRoundIndex = 0
+    testApi.restoreConversationFromHistory({
+      id: "sess_b6_only_fail",
+      title: "Only Failed",
+      rounds: [
+        { runId: "f1", roundIndex: 1, assistantOutput: "", isFastFailed: true, nodes: [] },
+        { runId: "f2", roundIndex: 2, assistantOutput: "", error: "boom", nodes: [] }
+      ]
+    });
+    assert.equal(
+      testApi.getState().chatRoundIndex,
+      0,
+      "Session with only failed rounds must restore confirmed chatRoundIndex=0"
+    );
+
+    // End-to-end VM sendChatMessage sequence:
+    // Turn 1 fails (dag_error) -> chatRoundIndex stays 0 -> retry sends round_index=1 & commits ->
+    // Turn 2 fails (HTTP 429) -> chatRoundIndex stays 1 -> Turn 2 fails (dag_error) -> chatRoundIndex stays 1,
+    // lastRoundSummary stays 'R1_SUMMARY' -> next follow-up sends round_index=2 & commits ->
+    // Late duplicate dag_error for old assistantId does NOT roll back chatRoundIndex=2!
+    testApi.resetToRootInterface();
+    const sentRoundIndexes: number[] = [];
+    let turnStep = 0;
+    const prevFetchRound = customFetchHandler;
+    customFetchHandler = async (url: string, init?: any) => {
+      if (url === "/api/chat") {
+        const payload = JSON.parse(init.body);
+        sentRoundIndexes.push(payload.envelope?.round_index);
+        turnStep += 1;
+        if (turnStep === 1) {
+          // First turn fails via dag_error
+          const sse =
+            `event: dag_plan\ndata: ${JSON.stringify({ run_id: "r6_fail1", nodes: [{ node_id: "n1", role_id: "role_writer", selected_model: { model_id: "m1", display_name: "M1" } }] })}\n\n` +
+            `event: dag_error\ndata: ${JSON.stringify({ run_id: "r6_fail1", error: "First turn failed" })}\n\n`;
+          return new Response(sse, {
+            status: 200,
+            headers: { "Content-Type": "text/event-stream" }
+          });
+        }
+        if (turnStep === 2) {
+          // Retry turn 1 succeeds and commits round 1
+          const sse =
+            `event: dag_plan\ndata: ${JSON.stringify({ run_id: "r6_ok1", nodes: [{ node_id: "n1", role_id: "role_writer", selected_model: { model_id: "m1", display_name: "M1" } }] })}\n\n` +
+            `event: dag_complete\ndata: ${JSON.stringify({
+              run_id: "r6_ok1",
+              state_committed: true,
+              authoritative_git_state: {
+                active_branch_id: "main",
+                branches: {
+                  main: {
+                    branch_id: "main",
+                    topic: "R1",
+                    head_commit_id: "r6_ok1",
+                    last_summary: "R1_SUMMARY",
+                    dominant_modalities: ["text"],
+                    lineage_asset_ids: []
+                  }
+                },
+                commits: {
+                  r6_ok1: {
+                    commit_id: "r6_ok1",
+                    parents: [],
+                    branch_id: "main",
+                    revision: 1,
+                    output_summary: "R1_SUMMARY",
+                    round_index: 1
+                  }
+                },
+                commit_order: ["r6_ok1"],
+                session_asset_ledger: [],
+                perceptual_cache: {}
+              }
+            })}\n\n`;
+          return new Response(sse, {
+            status: 200,
+            headers: { "Content-Type": "text/event-stream" }
+          });
+        }
+        if (turnStep === 3) {
+          // Turn 2 fails with HTTP 429
+          return new Response(JSON.stringify({ error: "Rate limited" }), {
+            status: 429,
+            headers: { "Content-Type": "application/json" }
+          });
+        }
+        if (turnStep === 4) {
+          // Turn 2 fails via dag_error
+          const sse =
+            `event: dag_plan\ndata: ${JSON.stringify({ run_id: "r6_fail2", nodes: [{ node_id: "n1", role_id: "role_writer", selected_model: { model_id: "m1", display_name: "M1" } }] })}\n\n` +
+            `event: dag_error\ndata: ${JSON.stringify({ run_id: "r6_fail2", error: "Second turn failed" })}\n\n`;
+          return new Response(sse, {
+            status: 200,
+            headers: { "Content-Type": "text/event-stream" }
+          });
+        }
+        // Turn 2 finally commits as round 2
+        const sse =
+          `event: dag_plan\ndata: ${JSON.stringify({ run_id: "r6_ok2", nodes: [{ node_id: "n1", role_id: "role_writer", selected_model: { model_id: "m1", display_name: "M1" } }] })}\n\n` +
+          `event: dag_complete\ndata: ${JSON.stringify({
+            run_id: "r6_ok2",
+            state_committed: true,
+            authoritative_git_state: {
+              active_branch_id: "main",
+              branches: {
+                main: {
+                  branch_id: "main",
+                  topic: "R2",
+                  head_commit_id: "r6_ok2",
+                  last_summary: "R2_SUMMARY",
+                  dominant_modalities: ["text"],
+                  lineage_asset_ids: []
+                }
+              },
+              commits: {
+                r6_ok1: {
+                  commit_id: "r6_ok1",
+                  parents: [],
+                  branch_id: "main",
+                  revision: 1,
+                  output_summary: "R1_SUMMARY",
+                  round_index: 1
+                },
+                r6_ok2: {
+                  commit_id: "r6_ok2",
+                  parents: ["r6_ok1"],
+                  branch_id: "main",
+                  revision: 1,
+                  output_summary: "R2_SUMMARY",
+                  round_index: 2
+                }
+              },
+              commit_order: ["r6_ok1", "r6_ok2"],
+              session_asset_ledger: [],
+              perceptual_cache: {}
+            }
+          })}\n\n`;
+        return new Response(sse, { status: 200, headers: { "Content-Type": "text/event-stream" } });
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        json: async () => ({ success: true })
+      };
+    };
+    try {
+      const chatInput = mockElements.get("chat-input");
+      chatInput.value = "First attempt fails";
+      await testApi.sendChatMessage();
+      assert.equal(
+        testApi.getState().chatRoundIndex,
+        0,
+        "Failed first turn must keep chatRoundIndex=0"
+      );
+
+      chatInput.value = "First attempt retry succeeds";
+      await testApi.sendChatMessage();
+      assert.equal(
+        testApi.getState().chatRoundIndex,
+        1,
+        "Committed first turn must set chatRoundIndex=1"
+      );
+      assert.equal(testApi.getState().lastRoundSummary, "R1_SUMMARY");
+
+      chatInput.value = "Second turn hits 429";
+      await testApi.sendChatMessage();
+      assert.equal(
+        testApi.getState().chatRoundIndex,
+        1,
+        "HTTP 429 must roll back and keep chatRoundIndex=1"
+      );
+
+      chatInput.value = "Second turn hits dag_error";
+      await testApi.sendChatMessage();
+      assert.equal(testApi.getState().chatRoundIndex, 1, "dag_error must keep chatRoundIndex=1");
+      assert.equal(
+        testApi.getState().lastRoundSummary,
+        "R1_SUMMARY",
+        "Failed second turn must preserve R1_SUMMARY for follow-up"
+      );
+
+      chatInput.value = "Second turn follow-up succeeds";
+      await testApi.sendChatMessage();
+      assert.equal(
+        testApi.getState().chatRoundIndex,
+        2,
+        "Follow-up after failures must commit round 2"
+      );
+      assert.deepEqual(
+        sentRoundIndexes,
+        [1, 1, 2, 2, 2],
+        "Request round_index sequence across failures must be [1, 1, 2, 2, 2] without jumping to 3"
+      );
+
+      // Late duplicate dag_error for an earlier assistant must NOT roll back committed chatRoundIndex=2
+      testApi.handleSSEMessage(
+        "dag_error",
+        { run_id: "r6_fail2", error: "Late duplicate error" },
+        "stale-assistant-id"
+      );
+      assert.equal(
+        testApi.getState().chatRoundIndex,
+        2,
+        "Late/duplicate dag_error must never roll back already-committed chatRoundIndex"
+      );
+    } finally {
+      customFetchHandler = prevFetchRound;
+    }
+  }
+  console.log(
+    "  ✓ Suite 36 (Workbench Visualization & Multi-Round 6-Fix Regressions: Browser Actual IO, Locate Latest Rev & Cache Reuse, Omitted Counts, Adaptive Asset Prefix & Round Index Continuity): PASSED"
+  );
+
   console.log("\n==================================================");
-  console.log("   🎉 ALL 35 UNIT TEST SUITES PASSED (100%)!      ");
+  console.log("   🎉 ALL 36 UNIT TEST SUITES PASSED (100%)!      ");
   console.log("==================================================");
 }
 

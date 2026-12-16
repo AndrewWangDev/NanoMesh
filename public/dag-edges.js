@@ -155,6 +155,35 @@ function dedupeFacts(facts, direction = 'input') {
   return Array.from(byKey.values());
 }
 
+function computeUniqueAssetPrefixes(idSet, minLen = 6) {
+  const uniqueIds = Array.from(idSet || []).filter((id) => typeof id === 'string' && id.length > 0);
+  const prefixById = new Map();
+  if (uniqueIds.length <= 1) {
+    for (const id of uniqueIds) prefixById.set(id, id.slice(0, minLen));
+    return prefixById;
+  }
+  const maxLen = uniqueIds.reduce((m, id) => Math.max(m, id.length), minLen);
+  let prefixLen = Math.max(1, minLen);
+  while (prefixLen < maxLen) {
+    const seen = new Set();
+    let collision = false;
+    for (const id of uniqueIds) {
+      const p = id.slice(0, prefixLen);
+      if (seen.has(p)) {
+        collision = true;
+        break;
+      }
+      seen.add(p);
+    }
+    if (!collision) break;
+    prefixLen++;
+  }
+  for (const id of uniqueIds) {
+    prefixById.set(id, id.slice(0, prefixLen));
+  }
+  return prefixById;
+}
+
 export function disambiguateEdgeFacts(facts, sharedAssetIdsByName = null) {
   if (!Array.isArray(facts) || facts.length === 0) return [];
   const assetIdsByName = sharedAssetIdsByName instanceof Map ? sharedAssetIdsByName : new Map();
@@ -167,13 +196,20 @@ export function disambiguateEdgeFacts(facts, sharedAssetIdsByName = null) {
       assetIdsByName.get(fact.filename).add(fact.asset_id);
     }
   }
+  const prefixMapsByName = new Map();
+  for (const [name, idSet] of assetIdsByName.entries()) {
+    if (idSet && idSet.size > 1) {
+      prefixMapsByName.set(name, computeUniqueAssetPrefixes(idSet, 6));
+    }
+  }
   return facts.map((fact) => {
     if (!fact?.filename) return { ...fact };
-    const idSet = assetIdsByName.get(fact.filename);
-    if (idSet && idSet.size > 1 && fact.asset_id) {
+    const prefixMap = prefixMapsByName.get(fact.filename);
+    if (prefixMap && fact.asset_id) {
+      const suffix = prefixMap.get(fact.asset_id) || fact.asset_id.slice(0, 6);
       return {
         ...fact,
-        displayName: `${fact.filename} #${fact.asset_id.slice(0, 6)}`
+        displayName: `${fact.filename} #${suffix}`
       };
     }
     return {
@@ -181,6 +217,11 @@ export function disambiguateEdgeFacts(facts, sharedAssetIdsByName = null) {
       displayName: fact.filename
     };
   });
+}
+
+function readOmittedCount(primary, legacy) {
+  const raw = Number.isFinite(Number(primary)) ? Number(primary) : Number(legacy);
+  return Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 0;
 }
 
 function resolveNodeInputFactBundle(node) {
@@ -196,9 +237,7 @@ function resolveNodeInputFactBundle(node) {
       facts: dedupeFacts(facts, 'input'),
       isL2Cache,
       plannedFacts: dedupeFacts(plannedFacts, 'input'),
-      omittedCount: Number.isFinite(node.inputs_omitted_count) && node.inputs_omitted_count > 0
-        ? Math.floor(node.inputs_omitted_count)
-        : 0
+      omittedCount: readOmittedCount(node.omitted_inputs_count, node.inputs_omitted_count)
     };
   }
   if (node.io_fact_source === 'actual') {
@@ -212,9 +251,16 @@ function resolveNodeInputFactBundle(node) {
       facts: [],
       isL2Cache,
       plannedFacts: dedupeFacts(plannedFacts, 'input'),
-      omittedCount: Number.isFinite(node.inputs_omitted_count) && node.inputs_omitted_count > 0
-        ? Math.floor(node.inputs_omitted_count)
-        : 0
+      omittedCount: readOmittedCount(node.omitted_inputs_count, node.inputs_omitted_count)
+    };
+  }
+  if (node.io_fact_source === 'unknown') {
+    return {
+      factSource: 'unknown',
+      facts: [],
+      isL2Cache: node.cache_source === 'deterministic_cache' && !!node.cache_hit,
+      plannedFacts: [],
+      omittedCount: 0
     };
   }
   if (Array.isArray(node.claimed_inputs)) {
@@ -224,7 +270,7 @@ function resolveNodeInputFactBundle(node) {
       facts: dedupeFacts(facts, 'input'),
       isL2Cache: false,
       plannedFacts: [],
-      omittedCount: 0
+      omittedCount: readOmittedCount(node.omitted_inputs_count, node.inputs_omitted_count)
     };
   }
   if (Array.isArray(node.bound_assets) && node.bound_assets.length > 0) {
@@ -302,9 +348,7 @@ function resolveNodeOutputFactBundle(node, nodeId, liveGeneratedAssets, activeRu
   return {
     factSource,
     facts: disambiguateEdgeFacts(deduped),
-    omittedCount: Number.isFinite(node.outputs_omitted_count) && node.outputs_omitted_count > 0
-      ? Math.floor(node.outputs_omitted_count)
-      : 0
+    omittedCount: readOmittedCount(node.omitted_outputs_count, node.outputs_omitted_count)
   };
 }
 
@@ -585,6 +629,7 @@ export function buildDagEdgeModel(nodes, options = {}) {
   for (const edge of allRawEdges) {
     for (const f of edge.facts || []) collectGlobalName(f);
     for (const f of edge.plannedFacts || []) collectGlobalName(f);
+    for (const f of edge.originContextFacts || []) collectGlobalName(f);
   }
   for (const edge of allRawEdges) {
     if (edge.facts?.length) {
@@ -592,6 +637,9 @@ export function buildDagEdgeModel(nodes, options = {}) {
     }
     if (edge.plannedFacts?.length) {
       edge.plannedFacts = disambiguateEdgeFacts(edge.plannedFacts, globalAssetIdsByName);
+    }
+    if (edge.originContextFacts?.length) {
+      edge.originContextFacts = disambiguateEdgeFacts(edge.originContextFacts, globalAssetIdsByName);
     }
   }
 
@@ -657,39 +705,33 @@ export function projectDagEdgesToVisible(rawEdges, resolveVisibleEndpoint) {
     }
   }
 
+  const visibleGlobalAssetIdsByName = new Map();
+  const collectVisibleName = (fact) => {
+    if (!fact?.filename || !fact?.asset_id) return;
+    if (!visibleGlobalAssetIdsByName.has(fact.filename)) {
+      visibleGlobalAssetIdsByName.set(fact.filename, new Set());
+    }
+    visibleGlobalAssetIdsByName.get(fact.filename).add(fact.asset_id);
+  };
+  for (const rawEdge of rawEdges) {
+    for (const f of rawEdge.facts || []) collectVisibleName(f);
+    for (const f of rawEdge.plannedFacts || []) collectVisibleName(f);
+    for (const f of rawEdge.originContextFacts || []) collectVisibleName(f);
+  }
+
   const results = [];
   for (const edge of visibleMap.values()) {
     const dir = edge.edgeKind === 'delivery' || edge.edgeKind === 'media_delivery' ? 'output' : 'input';
-    const rawDisplayByAssetId = new Map();
-    for (const sub of edge.constituentEdges) {
-      for (const f of sub.facts || []) {
-        if (f.asset_id && f.displayName && f.displayName !== f.filename) {
-          rawDisplayByAssetId.set(f.asset_id, f.displayName);
-        }
-      }
-    }
-    edge.facts = disambiguateEdgeFacts(dedupeFacts(edge.facts, dir)).map((f) =>
-      f.asset_id && rawDisplayByAssetId.has(f.asset_id) && f.displayName === f.filename
-        ? { ...f, displayName: rawDisplayByAssetId.get(f.asset_id) }
-        : f
-    );
-    // Propagate disambiguated displayNames back to constituent sub-edges so collapsed breakdowns also disambiguate duplicate names
-    const disambByAssetId = new Map();
-    for (const f of edge.facts) {
-      if (f.asset_id && f.displayName) disambByAssetId.set(f.asset_id, f.displayName);
-    }
-    if (disambByAssetId.size > 0 && edge.constituentEdges.length > 1) {
+    edge.facts = disambiguateEdgeFacts(dedupeFacts(edge.facts, dir), visibleGlobalAssetIdsByName);
+    if (edge.constituentEdges.length > 0) {
       edge.constituentEdges = edge.constituentEdges.map((sub) => ({
         ...sub,
-        facts: (sub.facts || []).map((f) =>
-          f.asset_id && disambByAssetId.has(f.asset_id)
-            ? { ...f, displayName: disambByAssetId.get(f.asset_id) }
-            : f
-        )
+        facts: disambiguateEdgeFacts(sub.facts || [], visibleGlobalAssetIdsByName),
+        plannedFacts: disambiguateEdgeFacts(sub.plannedFacts || [], visibleGlobalAssetIdsByName)
       }));
     }
-    edge.plannedFacts = disambiguateEdgeFacts(dedupeFacts(edge.plannedFacts, 'input'));
-    edge.originContextFacts = dedupeFacts(edge.originContextFacts, 'input');
+    edge.plannedFacts = disambiguateEdgeFacts(dedupeFacts(edge.plannedFacts, 'input'), visibleGlobalAssetIdsByName);
+    edge.originContextFacts = disambiguateEdgeFacts(dedupeFacts(edge.originContextFacts, 'input'), visibleGlobalAssetIdsByName);
     edge.mediaStatus = summarizeMediaStatus(edge.facts);
     edge.isAggregated = edge.constituentEdges.length > 1;
     results.push(edge);
@@ -699,21 +741,29 @@ export function projectDagEdgesToVisible(rawEdges, resolveVisibleEndpoint) {
 
 function truncatePillFilename(name, maxLen = 14) {
   if (!name || typeof name !== 'string') return '';
-  if (name.length <= maxLen) return name;
-  // Preserve disambiguation suffix " #abcdef" if present
+  const chars = Array.from(name);
+  if (chars.length <= maxLen) return name;
+  // Always preserve disambiguation suffix " #<prefix>" intact regardless of prefix length
   const hashIdx = name.lastIndexOf(' #');
-  if (hashIdx > 0 && name.length - hashIdx <= 9) {
+  if (hashIdx > 0) {
     const suffix = name.slice(hashIdx);
-    const stemBudget = Math.max(4, maxLen - suffix.length - 1);
-    return `${name.slice(0, stemBudget)}…${suffix}`;
+    const stemChars = Array.from(name.slice(0, hashIdx));
+    const suffixChars = Array.from(suffix);
+    const stemBudget = Math.max(3, maxLen - suffixChars.length - 1);
+    if (stemChars.length <= stemBudget) {
+      return `${stemChars.join('')}${suffix}`;
+    }
+    return `${stemChars.slice(0, stemBudget).join('')}…${suffix}`;
   }
   const dotIdx = name.lastIndexOf('.');
   if (dotIdx > 0 && dotIdx < name.length - 1 && name.length - dotIdx <= 5) {
     const ext = name.slice(dotIdx);
-    const stemBudget = Math.max(4, maxLen - ext.length - 1);
-    return `${name.slice(0, stemBudget)}…${ext}`;
+    const stemChars = Array.from(name.slice(0, dotIdx));
+    const extChars = Array.from(ext);
+    const stemBudget = Math.max(4, maxLen - extChars.length - 1);
+    return `${stemChars.slice(0, stemBudget).join('')}…${ext}`;
   }
-  return `${name.slice(0, Math.max(4, maxLen - 1))}…`;
+  return `${chars.slice(0, Math.max(4, maxLen - 1)).join('')}…`;
 }
 
 function getFactIcon(fact) {
@@ -894,7 +944,7 @@ export function formatEdgeLabelSummary(edge, options = {}) {
   if (compact || parts.length > 2) {
     if (isDelivery && edge.mediaStatus && (counts.image > 0 || counts.audio > 0)) {
       const icon = counts.image > 0 ? '🖼️' : '🎙️';
-      text = `${icon}×${counts.image + counts.audio} · ${mediaStatusShortText(edge.mediaStatus, isEn)}`;
+      text = `${icon}×${counts.image + counts.audio} · ${mediaStatusShortText(edge.mediaStatus, isEn)}${omittedSuffix}`;
     } else if (parts.length === 1) {
       text = `${parts[0]}${omittedSuffix}`;
     } else {

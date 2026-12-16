@@ -8326,8 +8326,219 @@ async function verifyBatch3RuntimeClosureRegressions(
     "Cloud standby takeover after browser candidate_failed must preserve was_failover=true"
   );
 
+  // -------------------------------------------------------------------------
+  // 4. Authoritative round_index persistence across failures, revisions & legacy gaps
+  // -------------------------------------------------------------------------
+  const sessRound = "sess_b6_round_seq";
+  const commitWithRound = async (opts: {
+    sessionId: string;
+    runId: string;
+    roundIndex: number;
+    isReRun?: boolean;
+    baseCommitId?: string;
+    expectedBaseRevision?: number | null;
+    docAssetId?: string;
+  }) => {
+    const dag = makeSimpleDag();
+    const sEnv: UnifiedProtocolEnvelope = {
+      ...buildB3Env(opts.sessionId, `Prompt ${opts.runId}`),
+      round_index: opts.roundIndex,
+      assets_manifest: opts.docAssetId
+        ? [
+            {
+              asset_id: opts.docAssetId,
+              modality: "text_doc",
+              in_memory_text: `Doc content for ${opts.docAssetId}`,
+              mime_type: "text/plain",
+              filename: `${opts.docAssetId}.txt`,
+              file_size: 28,
+              consumed: false,
+              source_digest: `sha256_${opts.docAssetId}`,
+              is_new: true
+            }
+          ]
+        : []
+    };
+    const acq = await acquireSessionExecutionLock(env, {
+      userId: b3User,
+      sessionId: opts.sessionId,
+      runId: opts.runId,
+      clientOpId: `op_${opts.runId}`
+    });
+    assert.equal(acq.ok, true);
+    await registerAndFreezeDagRunPlan(env, {
+      runId: opts.runId,
+      userId: b3User,
+      sessionId: opts.sessionId,
+      clientOpId: `op_${opts.runId}`,
+      requestDigest: `dig_${opts.runId}`,
+      planHash: await computePlanHash(dag, sEnv),
+      dag,
+      originalEnvelope: sEnv,
+      resolvedEnvelope: sEnv,
+      isReRun: !!opts.isReRun,
+      baseCommitId: opts.baseCommitId,
+      expectedParentCommitId: opts.isReRun ? null : (opts.baseCommitId ?? null),
+      expectedBaseRevision: opts.expectedBaseRevision ?? null
+    });
+    const res = await commitAuthoritativeSessionTurn(env, {
+      userId: b3User,
+      sessionId: opts.sessionId,
+      runId: opts.runId,
+      envelope: sEnv,
+      dag,
+      finalOutput: `Output ${opts.runId}`,
+      generatedMedia: [],
+      perceptualCacheUpdates: [],
+      authMode: "cloud",
+      isReRun: !!opts.isReRun,
+      baseCommitId: opts.baseCommitId,
+      expectedParentCommitId: opts.isReRun ? null : (opts.baseCommitId ?? null),
+      expectedBaseRevision: opts.expectedBaseRevision ?? null
+    });
+    assert.equal(res.ok, true, `Commit must succeed for ${opts.runId}: ${res.ok ? "" : res.code}`);
+    return res;
+  };
+
+  await commitWithRound({
+    sessionId: sessRound,
+    runId: "run_b6_r1",
+    roundIndex: 1,
+    docAssetId: "doc_b6_r1"
+  });
+
+  // Failed run acquires lock & freezes plan, then aborts without committing
+  const failRunId = "run_b6_r2_fail";
+  const failDag = makeSimpleDag();
+  const failEnv = { ...buildB3Env(sessRound, "Failed R2"), round_index: 2 };
+  const acqFail = await acquireSessionExecutionLock(env, {
+    userId: b3User,
+    sessionId: sessRound,
+    runId: failRunId,
+    clientOpId: "op_b6_fail"
+  });
+  assert.equal(acqFail.ok, true);
+  await registerAndFreezeDagRunPlan(env, {
+    runId: failRunId,
+    userId: b3User,
+    sessionId: sessRound,
+    clientOpId: "op_b6_fail",
+    requestDigest: "dig_b6_fail",
+    planHash: await computePlanHash(failDag, failEnv),
+    dag: failDag,
+    originalEnvelope: failEnv,
+    resolvedEnvelope: failEnv,
+    isReRun: false,
+    expectedParentCommitId: "run_b6_r1",
+    expectedBaseRevision: null
+  });
+  await finishRunWithoutCommit(env, {
+    userId: b3User,
+    sessionId: sessRound,
+    runId: failRunId,
+    outcome: "ABORTED",
+    failureCode: "dag_error"
+  });
+
+  // Follow-up after failure commits as round_index = 2 (no jump to 3)
+  await commitWithRound({
+    sessionId: sessRound,
+    runId: "run_b6_r2_ok",
+    roundIndex: 2,
+    baseCommitId: "run_b6_r1",
+    docAssetId: "doc_b6_r2"
+  });
+
+  // Canvas revision on run_b6_r2_ok keeps round_index = 2 and bumps revision = 2
+  await commitWithRound({
+    sessionId: sessRound,
+    runId: "run_b6_r2_rev2",
+    roundIndex: 2,
+    isReRun: true,
+    baseCommitId: "run_b6_r2_ok",
+    expectedBaseRevision: 1
+  });
+
+  // Next follow-up commits as round_index = 3
+  await commitWithRound({
+    sessionId: sessRound,
+    runId: "run_b6_r3_ok",
+    roundIndex: 3,
+    baseCommitId: "run_b6_r2_ok"
+  });
+
+  const roundRows = db
+    .prepare(
+      "SELECT commit_id, round_index, revision FROM session_commits WHERE user_id = ? AND session_id = ? ORDER BY round_index ASC"
+    )
+    .all(b3User, sessRound) as Array<{
+    commit_id: string;
+    round_index: number;
+    revision: number;
+  }>;
+  assert.deepEqual(
+    roundRows.map((r) => ({ id: r.commit_id, round: r.round_index, rev: r.revision })),
+    [
+      { id: "run_b6_r1", round: 1, rev: 1 },
+      { id: "run_b6_r2_ok", round: 2, rev: 2 },
+      { id: "run_b6_r3_ok", round: 3, rev: 1 }
+    ],
+    "Failed run must not increment SQLite round_index; revisions must keep original round_index"
+  );
+  const introducedRounds = db
+    .prepare(
+      "SELECT asset_id, introduced_round FROM session_assets WHERE user_id = ? AND session_id = ? AND asset_id IN ('doc_b6_r1', 'doc_b6_r2') ORDER BY asset_id ASC"
+    )
+    .all(b3User, sessRound) as Array<{ asset_id: string; introduced_round: number }>;
+  assert.deepEqual(
+    introducedRounds.map((r) => ({ asset_id: r.asset_id, introduced_round: r.introduced_round })),
+    [
+      { asset_id: "doc_b6_r1", introduced_round: 1 },
+      { asset_id: "doc_b6_r2", introduced_round: 2 }
+    ]
+  );
+
+  // Legacy gap session (existing rounds 1, 3, 5) + missing/0 round_index -> maxExistingRound + 1 = 6
+  const sessGap = "sess_b6_legacy_gap";
+  await commitWithRound({ sessionId: sessGap, runId: "run_gap_1", roundIndex: 1 });
+  await commitWithRound({
+    sessionId: sessGap,
+    runId: "run_gap_3",
+    roundIndex: 3,
+    baseCommitId: "run_gap_1"
+  });
+  await commitWithRound({
+    sessionId: sessGap,
+    runId: "run_gap_5",
+    roundIndex: 5,
+    baseCommitId: "run_gap_3"
+  });
+  await commitWithRound({
+    sessionId: sessGap,
+    runId: "run_gap_next",
+    roundIndex: 0,
+    baseCommitId: "run_gap_5",
+    docAssetId: "doc_gap_next"
+  });
+  const gapNextRow = db
+    .prepare(
+      "SELECT round_index FROM session_commits WHERE user_id = ? AND session_id = ? AND commit_id = ?"
+    )
+    .get(b3User, sessGap, "run_gap_next") as { round_index: number };
+  assert.equal(
+    gapNextRow.round_index,
+    6,
+    "Missing/invalid round_index on legacy gapped session (1,3,5) must fall back to maxExistingRound + 1 = 6"
+  );
+  const gapAssetRow = db
+    .prepare(
+      "SELECT introduced_round FROM session_assets WHERE user_id = ? AND session_id = ? AND asset_id = ?"
+    )
+    .get(b3User, sessGap, "doc_gap_next") as { introduced_round: number };
+  assert.equal(gapAssetRow.introduced_round, 6);
+
   console.log(
-    "  ✓ Batch 3 SQLite Closure Regressions (Per-Run Revision Media Isolation, /commit & /commit-retry Run-Scoped Media IDs, Server-Verified Browser Standby Failover Receipt & Frozen Plan Immutability, Cloud Takeover was_failover): PASSED"
+    "  ✓ Batch 3 & Round-Index SQLite Closure Regressions (Per-Run Revision Media Isolation, /commit & /commit-retry Run-Scoped Media IDs, Server-Verified Browser Standby Failover Receipt & Frozen Plan Immutability, Cloud Takeover was_failover, Authoritative Round Index Continuity & Legacy Gap Fallback): PASSED"
   );
 }
 

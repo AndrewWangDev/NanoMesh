@@ -14082,8 +14082,724 @@ async function runIntegrationTests() {
     "  ✓ Scenario 29 (Batch 3 Per-Node Actual IO, Cache/Reducer, Overlong Doc Truncation & Cross-Node Lineage): PASSED"
   );
 
+  // =========================================================================
+  // Scenario 30: Browser Trimmed Prompt Actual Inputs & 9-Combination Matrix
+  // =========================================================================
+  const makeRole = (
+    roleId: string,
+    inMods: string[],
+    outMods: string[],
+    inDeg = 0,
+    outDeg = 0
+  ) => ({
+    role_id: roleId,
+    name_zh: roleId,
+    name_en: roleId,
+    in_modalities: inMods,
+    out_modalities: outMods,
+    in_degree: inDeg,
+    out_degree: outDeg,
+    requisition_tags: ["#general"]
+  });
+
+  const browserText8k = {
+    ...s29MakeModel("m_s30_browser_8k", "onnx-community/Qwen2.5-0.5B-Instruct", ["text"], ["text"]),
+    inference_target: "browser" as const,
+    context_window: 8192,
+    cost_credits: 0
+  };
+  const browserVision = {
+    ...s29MakeModel("m_s30_browser_vis", "onnx-community/Florence-2-base", ["image"], ["text"]),
+    inference_target: "browser" as const,
+    context_window: 4096,
+    cost_credits: 0
+  };
+  const browserAsr = {
+    ...s29MakeModel("m_s30_browser_asr", "onnx-community/whisper-tiny", ["audio"], ["text"]),
+    inference_target: "browser" as const,
+    context_window: 4096,
+    cost_credits: 0
+  };
+
+  // 30a. Two short docs -> both retained with coverage: "full"
+  const shortDoc1 = {
+    asset_id: "s30_doc_short_1",
+    modality: "text_doc" as const,
+    in_memory_text: "Short doc one content.",
+    mime_type: "text/plain",
+    filename: "short_one.txt",
+    file_size: 22,
+    consumed: false,
+    source_digest: "dig_s30_short_1",
+    is_new: true
+  };
+  const shortDoc2 = {
+    asset_id: "s30_doc_short_2",
+    modality: "text_doc" as const,
+    in_memory_text: "Short doc two content.",
+    mime_type: "text/plain",
+    filename: "short_two.txt",
+    file_size: 22,
+    consumed: false,
+    source_digest: "dig_s30_short_2",
+    is_new: true
+  };
+  const s30ShortDag = s29MakeDag("tpl_s30_short", "双短文档浏览器", [
+    {
+      node_id: "b_text_short",
+      stage_group: "synthesis_output",
+      depends_on: ["__ORIGIN__"],
+      role: makeRole("role_writer", ["text"], ["text"]),
+      selected_model: browserText8k,
+      standby_models: [],
+      score_details: {
+        model: browserText8k,
+        score: 1,
+        sim: 1,
+        concurrency_penalty: 0,
+        specialist_score: 0
+      },
+      downgraded: false,
+      claimed_assets: []
+    }
+  ]);
+  const s30ShortEvents = parseS29Sse(
+    await new Response(
+      await executeDAGStream(
+        s29Env,
+        s30ShortDag,
+        {
+          ...longDocEnv,
+          envelope_id: "env_s30_short",
+          session_id: "sess_s30_short",
+          instruction_payload: "Summarize both short docs",
+          assets_manifest: [shortDoc1, shortDoc2]
+        },
+        {
+          userId: s29User,
+          sessionId: "sess_s30_short",
+          runId: "run_s30_short",
+          clientCapabilities: { webgpu_handover_v3: true }
+        }
+      )
+    ).text()
+  );
+  const s30ShortReq = s30ShortEvents.find((e) => e.event === "client_exec_request")?.data;
+  assert.ok(s30ShortReq, "30a must emit client_exec_request");
+  assert.equal(
+    s30ShortReq.prompt_actual_inputs?.find((f: any) => f.asset_id === "s30_doc_short_1")?.coverage,
+    "full"
+  );
+  assert.equal(
+    s30ShortReq.prompt_actual_inputs?.find((f: any) => f.asset_id === "s30_doc_short_2")?.coverage,
+    "full"
+  );
+  assert.ok(
+    !s30ShortReq.prompt_actual_inputs?.some((f: any) => f.kind === "upstream_text"),
+    "Standalone browser node without upstream must not include upstream_text"
+  );
+
+  // 30b. 8192-ctx browser text model: 20k doc1 (partial) + doc2 (completely trimmed)
+  const s30LongEvents = parseS29Sse(
+    await new Response(
+      await executeDAGStream(
+        s29Env,
+        s29MakeDag(
+          "tpl_s30_long",
+          "超长文档浏览器裁剪",
+          [
+            {
+              node_id: "b_text_long",
+              stage_group: "synthesis_output",
+              depends_on: ["__ORIGIN__"],
+              role: makeRole("role_writer", ["text"], ["text"]),
+              selected_model: browserText8k,
+              standby_models: [],
+              score_details: {
+                model: browserText8k,
+                score: 1,
+                sim: 1,
+                concurrency_penalty: 0,
+                specialist_score: 0
+              },
+              downgraded: false,
+              claimed_assets: []
+            }
+          ],
+          {
+            is_multi_round: true,
+            inherited_context_slices: [
+              { branch_id: "main", topic: "T", summary: "Kept history slice", relation: "active" }
+            ]
+          }
+        ),
+        {
+          ...longDocEnv,
+          envelope_id: "env_s30_long",
+          session_id: "sess_s30_long",
+          assets_manifest: [docLong1, docDropped2]
+        },
+        {
+          userId: s29User,
+          sessionId: "sess_s30_long",
+          runId: "run_s30_long",
+          clientCapabilities: { webgpu_handover_v3: true }
+        }
+      )
+    ).text()
+  );
+  const s30LongReq = s30LongEvents.find((e) => e.event === "client_exec_request")?.data;
+  assert.ok(s30LongReq, "30b must emit client_exec_request");
+  assert.equal(
+    s30LongReq.claimed_inputs?.filter((f: any) => f.kind === "document_text").length,
+    2,
+    "claimed_inputs must still preserve both claimed documents"
+  );
+  assert.equal(
+    s30LongReq.prompt_actual_inputs?.find((f: any) => f.asset_id === "doc_long_1")?.coverage,
+    "partial",
+    "Browser prompt_actual_inputs must mark truncated first doc as partial"
+  );
+  assert.equal(
+    s30LongReq.prompt_actual_inputs?.find((f: any) => f.asset_id === "doc_dropped_2"),
+    undefined,
+    "Browser prompt_actual_inputs must exclude completely trimmed second doc"
+  );
+  assert.ok(
+    !String(s30LongReq.user_prompt || "").includes("SECOND_DOC_UNIQUE_TOKEN_SHOULD_BE_DROPPED"),
+    "Browser handover user_prompt must not contain completely trimmed second doc"
+  );
+  assert.ok(
+    s30LongReq.prompt_actual_inputs?.some((f: any) => f.kind === "history_context"),
+    "Kept history summary must be recorded in prompt_actual_inputs"
+  );
+
+  // 30c. History summary trimmed when pushed completely out of browser context window
+  const browserTinyCtx = { ...browserText8k, model_id: "m_s30_browser_tiny", context_window: 1024 };
+  const s30TailDoc = {
+    asset_id: "s30_tail_doc",
+    modality: "text_doc" as const,
+    in_memory_text: "TAIL_DOC_KEPT_" + "D".repeat(1900),
+    mime_type: "text/plain",
+    filename: "tail_doc.txt",
+    file_size: 1914,
+    consumed: false,
+    source_digest: "dig_s30_tail_doc",
+    is_new: true
+  };
+  const s30TrimHistEvents = parseS29Sse(
+    await new Response(
+      await executeDAGStream(
+        s29Env,
+        s29MakeDag(
+          "tpl_s30_trimhist",
+          "历史裁剪验证",
+          [
+            {
+              node_id: "b_text_trimhist",
+              stage_group: "synthesis_output",
+              depends_on: ["__ORIGIN__"],
+              role: makeRole("role_writer", ["text"], ["text"]),
+              selected_model: browserTinyCtx,
+              standby_models: [],
+              score_details: {
+                model: browserTinyCtx,
+                score: 1,
+                sim: 1,
+                concurrency_penalty: 0,
+                specialist_score: 0
+              },
+              downgraded: false,
+              claimed_assets: []
+            }
+          ],
+          {
+            is_multi_round: true,
+            inherited_context_slices: [
+              {
+                branch_id: "main",
+                topic: "Old",
+                summary: "TRIMMED_HIST_MARKER",
+                relation: "active"
+              }
+            ]
+          }
+        ),
+        {
+          ...longDocEnv,
+          envelope_id: "env_s30_trimhist",
+          session_id: "sess_s30_trimhist",
+          instruction_payload: "Summarize tail doc",
+          assets_manifest: [s30TailDoc]
+        },
+        {
+          userId: s29User,
+          sessionId: "sess_s30_trimhist",
+          runId: "run_s30_trimhist",
+          clientCapabilities: { webgpu_handover_v3: true }
+        }
+      )
+    ).text()
+  );
+  const s30TrimHistReq = s30TrimHistEvents.find((e) => e.event === "client_exec_request")?.data;
+  assert.ok(s30TrimHistReq, "30c must emit client_exec_request");
+  assert.ok(
+    !String(s30TrimHistReq.user_prompt || "").includes("TRIMMED_HIST_MARKER"),
+    "30c test setup must actually trim history out of user_prompt"
+  );
+  assert.ok(
+    !s30TrimHistReq.prompt_actual_inputs?.some((f: any) => f.kind === "history_context"),
+    "Completely trimmed history_context must be omitted from prompt_actual_inputs"
+  );
+
+  // 30d. Browser sensory head nodes (vision & ASR) -> prompt_actual_inputs must be []
+  const s30VisEvents = parseS29Sse(
+    await new Response(
+      await executeDAGStream(
+        s29Env,
+        s29MakeDag("tpl_s30_vis", "浏览器识图", [
+          {
+            node_id: "b_vis",
+            stage_group: "evidence_prep",
+            depends_on: ["__ORIGIN__"],
+            role: makeRole("role_vision", ["image"], ["text"], 0, 1),
+            selected_model: browserVision,
+            standby_models: [],
+            score_details: {
+              model: browserVision,
+              score: 1,
+              sim: 1,
+              concurrency_penalty: 0,
+              specialist_score: 0
+            },
+            downgraded: false,
+            claimed_assets: [s29Img0]
+          },
+          {
+            node_id: "b_vis_tail",
+            stage_group: "synthesis_output",
+            depends_on: ["b_vis"],
+            role: makeRole("role_writer", ["text"], ["text"], 1, 0),
+            selected_model: textModel,
+            standby_models: [],
+            score_details: {
+              model: textModel,
+              score: 1,
+              sim: 1,
+              concurrency_penalty: 0,
+              specialist_score: 0
+            },
+            downgraded: false,
+            claimed_assets: []
+          }
+        ]),
+        {
+          ...longDocEnv,
+          envelope_id: "env_s30_vis",
+          session_id: "sess_s30_vis",
+          assets_manifest: [s29Img0]
+        },
+        {
+          userId: s29User,
+          sessionId: "sess_s30_vis",
+          runId: "run_s30_vis",
+          clientCapabilities: { webgpu_handover_v3: true }
+        }
+      )
+    ).text()
+  );
+  const s30VisReq = s30VisEvents.find((e) => e.event === "dag_handover")?.data;
+  assert.deepEqual(
+    s30VisReq?.prompt_actual_inputs,
+    [],
+    "Browser vision sensory head handover must emit empty prompt_actual_inputs"
+  );
+
+  const s30AsrEvents = parseS29Sse(
+    await new Response(
+      await executeDAGStream(
+        s29Env,
+        s29MakeDag("tpl_s30_asr", "浏览器转录", [
+          {
+            node_id: "b_asr",
+            stage_group: "evidence_prep",
+            depends_on: ["__ORIGIN__"],
+            role: makeRole("role_asr", ["audio"], ["text"], 0, 1),
+            selected_model: browserAsr,
+            standby_models: [],
+            score_details: {
+              model: browserAsr,
+              score: 1,
+              sim: 1,
+              concurrency_penalty: 0,
+              specialist_score: 0
+            },
+            downgraded: false,
+            claimed_assets: [s29Asr0]
+          },
+          {
+            node_id: "b_asr_tail",
+            stage_group: "synthesis_output",
+            depends_on: ["b_asr"],
+            role: makeRole("role_writer", ["text"], ["text"], 1, 0),
+            selected_model: textModel,
+            standby_models: [],
+            score_details: {
+              model: textModel,
+              score: 1,
+              sim: 1,
+              concurrency_penalty: 0,
+              specialist_score: 0
+            },
+            downgraded: false,
+            claimed_assets: []
+          }
+        ]),
+        {
+          ...longDocEnv,
+          envelope_id: "env_s30_asr",
+          session_id: "sess_s30_asr",
+          assets_manifest: [s29Asr0]
+        },
+        {
+          userId: s29User,
+          sessionId: "sess_s30_asr",
+          runId: "run_s30_asr",
+          clientCapabilities: { webgpu_handover_v3: true }
+        }
+      )
+    ).text()
+  );
+  const s30AsrReq = s30AsrEvents.find((e) => e.event === "dag_handover")?.data;
+  assert.deepEqual(
+    s30AsrReq?.prompt_actual_inputs,
+    [],
+    "Browser ASR sensory head handover must emit empty prompt_actual_inputs"
+  );
+
+  // 30e. Cloud primary (32k ctx) fails -> Browser standby (4k ctx) takes over with trimmed prompt_actual_inputs
+  const s30FailCloudEnv: Env = {
+    ...s29Env,
+    AI: {
+      run: async (endpoint: string) => {
+        if (endpoint.includes("fail-primary")) throw new Error("Simulated primary cloud outage");
+        return { response: `Upstream edge output (${endpoint})` };
+      }
+    } as any
+  };
+  const cloudFail32k = {
+    ...s29MakeModel("m_s30_cloud_fail", "@cf/meta/fail-primary", ["text"], ["text"]),
+    context_window: 32768
+  };
+  const browserStandby4k = {
+    ...browserText8k,
+    model_id: "m_s30_browser_standby_4k",
+    context_window: 4096
+  };
+  const docStandbyDropped = {
+    asset_id: "doc_standby_dropped",
+    modality: "text_doc" as const,
+    in_memory_text: "STANDBY_HEAD_DROPPED_" + "X".repeat(15000),
+    mime_type: "text/plain",
+    filename: "standby_head.txt",
+    file_size: 15021,
+    consumed: false,
+    source_digest: "dig_standby_dropped",
+    is_new: true
+  };
+  const docStandbyKept = {
+    asset_id: "doc_standby_kept",
+    modality: "text_doc" as const,
+    in_memory_text: "STANDBY_TAIL_KEPT_CONTENT_" + "Y".repeat(13000),
+    mime_type: "text/plain",
+    filename: "standby_tail.txt",
+    file_size: 13026,
+    consumed: false,
+    source_digest: "dig_standby_kept",
+    is_new: true
+  };
+  const s30StandbyEvents = parseS29Sse(
+    await new Response(
+      await executeDAGStream(
+        s30FailCloudEnv,
+        s29MakeDag("tpl_s30_standby", "云失败切浏览器备用", [
+          {
+            node_id: "n_standby_doc",
+            stage_group: "synthesis_output",
+            depends_on: ["__ORIGIN__"],
+            role: makeRole("role_writer", ["text"], ["text"]),
+            selected_model: cloudFail32k,
+            standby_models: [browserStandby4k],
+            score_details: {
+              model: cloudFail32k,
+              score: 1,
+              sim: 1,
+              concurrency_penalty: 0,
+              specialist_score: 0
+            },
+            downgraded: false,
+            claimed_assets: []
+          }
+        ]),
+        {
+          ...longDocEnv,
+          envelope_id: "env_s30_standby",
+          session_id: "sess_s30_standby",
+          assets_manifest: [docStandbyDropped, docStandbyKept]
+        },
+        {
+          userId: s29User,
+          sessionId: "sess_s30_standby",
+          runId: "run_s30_standby",
+          clientCapabilities: { webgpu_handover_v3: true }
+        }
+      )
+    ).text()
+  );
+  const s30StandbyReq = s30StandbyEvents.find((e) => e.event === "client_exec_request")?.data;
+  assert.equal(s30StandbyReq?.model_id, "m_s30_browser_standby_4k");
+  assert.ok(
+    !String(s30StandbyReq?.user_prompt || "").includes("STANDBY_HEAD_DROPPED_"),
+    "Browser standby user_prompt must trim head doc outside 4k window"
+  );
+  assert.equal(
+    s30StandbyReq?.prompt_actual_inputs?.find((f: any) => f.asset_id === "doc_standby_dropped"),
+    undefined,
+    "Browser standby must exclude doc completely trimmed by standby 4k window"
+  );
+  assert.equal(
+    s30StandbyReq?.prompt_actual_inputs?.find((f: any) => f.asset_id === "doc_standby_kept")
+      ?.coverage,
+    "partial",
+    "Browser standby must mark partially retained tail doc as partial"
+  );
+
+  // 30f. All 9 Scheduling Combinations (Browser / Edge / VPS × Browser / Edge / VPS)
+  const vpsModel1 = {
+    ...s29MakeModel(
+      "m_s30_vps_1",
+      "https://vps.example.com/v1/chat/completions",
+      ["text"],
+      ["text"]
+    ),
+    inference_target: "heavy" as const,
+    api_format: "openai_compat" as const,
+    api_key_encrypted: "sk-test-vps-1",
+    remote_model_name: "vps-model-v1",
+    context_window: 16384
+  };
+  const vpsModel2 = {
+    ...s29MakeModel(
+      "m_s30_vps_2",
+      "https://vps.example.com/v1/chat/completions",
+      ["text"],
+      ["text"]
+    ),
+    inference_target: "heavy" as const,
+    api_format: "openai_compat" as const,
+    api_key_encrypted: "sk-test-vps-2",
+    remote_model_name: "vps-model-v2",
+    context_window: 16384
+  };
+  const edgeModel1 = s29MakeModel("m_s30_edge_1", "@cf/meta/edge-step-1", ["text"], ["text"]);
+  const edgeModel2 = s29MakeModel("m_s30_edge_2", "@cf/meta/edge-step-2", ["text"], ["text"]);
+  const browserStep1 = { ...browserText8k, model_id: "m_s30_browser_step1" };
+  const browserStep2 = { ...browserText8k, model_id: "m_s30_browser_step2" };
+
+  const tierModels = {
+    Browser: [browserStep1, browserStep2],
+    Edge: [edgeModel1, edgeModel2],
+    VPS: [vpsModel1, vpsModel2]
+  } as const;
+  type ExecTier = keyof typeof tierModels;
+  const tiers: ExecTier[] = ["Browser", "Edge", "VPS"];
+
+  const origFetchS30 = globalThis.fetch;
+  globalThis.fetch = (async (input: any, init?: any) => {
+    const url = typeof input === "string" ? input : input?.url || "";
+    if (url.startsWith("https://vps.example.com/")) {
+      const reqBody = init?.body ? JSON.parse(String(init.body)) : {};
+      const modelName = reqBody.model || "vps-model";
+      if (reqBody.stream) {
+        const sse =
+          `data: ${JSON.stringify({ choices: [{ delta: { content: `VPS(${modelName}) ok` } }] })}\n\n` +
+          `data: [DONE]\n\n`;
+        return new Response(sse, {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream" }
+        });
+      }
+      return new Response(
+        JSON.stringify({
+          choices: [{ message: { content: `VPS(${modelName}) ok` } }]
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }
+    return origFetchS30(input, init);
+  }) as typeof fetch;
+
+  const verifiedCombos: string[] = [];
+  try {
+    for (const firstTier of tiers) {
+      for (const secondTier of tiers) {
+        const m1 = tierModels[firstTier][0];
+        const m2 = tierModels[secondTier][1];
+        const comboId = `${firstTier}->${secondTier}`;
+        const comboDag = s29MakeDag(`tpl_s30_${firstTier}_${secondTier}`, comboId, [
+          {
+            node_id: "step_1",
+            stage_group: "evidence_prep",
+            depends_on: ["__ORIGIN__"],
+            role: makeRole("role_step_1", ["text"], ["text"], 0, 1),
+            selected_model: m1,
+            standby_models: [],
+            score_details: {
+              model: m1,
+              score: 1,
+              sim: 1,
+              concurrency_penalty: 0,
+              specialist_score: 0
+            },
+            downgraded: false,
+            claimed_assets: []
+          },
+          {
+            node_id: "step_2",
+            stage_group: "synthesis_output",
+            depends_on: ["step_1"],
+            role: makeRole("role_step_2", ["text"], ["text"], 1, 0),
+            selected_model: m2,
+            standby_models: [],
+            score_details: {
+              model: m2,
+              score: 1,
+              sim: 1,
+              concurrency_penalty: 0,
+              specialist_score: 0
+            },
+            downgraded: false,
+            claimed_assets: []
+          }
+        ]);
+        const comboEnv: UnifiedProtocolEnvelope = {
+          ...longDocEnv,
+          envelope_id: `env_s30_${comboId}`,
+          session_id: `sess_s30_${comboId}`,
+          instruction_payload: `Execute combo ${comboId}`,
+          assets_manifest: [shortDoc1]
+        };
+
+        const p1Events = parseS29Sse(
+          await new Response(
+            await executeDAGStream(s29Env, comboDag, comboEnv, {
+              userId: s29User,
+              sessionId: comboEnv.session_id,
+              runId: `run_s30_${comboId}`,
+              clientCapabilities: { webgpu_handover_v3: true }
+            })
+          ).text()
+        );
+
+        if (firstTier === "Browser") {
+          const handover = p1Events.find((e) => e.event === "dag_handover")?.data;
+          assert.ok(handover, `${comboId}: Phase 1 must emit dag_handover for Browser step_1`);
+          assert.equal(handover.model_id, m1.model_id);
+          assert.ok(
+            handover.prompt_actual_inputs?.some((f: any) => f.asset_id === "s30_doc_short_1"),
+            `${comboId}: Browser step_1 must record shortDoc1 in prompt_actual_inputs`
+          );
+
+          // Phase 2 continuation from step_2 with step_1 browser output
+          const p2Events = parseS29Sse(
+            await new Response(
+              await executeDAGStream(s29Env, comboDag, comboEnv, {
+                userId: s29User,
+                sessionId: comboEnv.session_id,
+                runId: `run_s30_${comboId}`,
+                startStepIndex: 1,
+                injectedUpstreamText: "Browser step 1 out",
+                clientCapabilities: { webgpu_handover_v3: true }
+              })
+            ).text()
+          );
+          if (secondTier === "Browser") {
+            const tailReq = p2Events.find((e) => e.event === "client_exec_request")?.data;
+            assert.ok(
+              tailReq,
+              `${comboId}: Phase 2 must emit client_exec_request for Browser step_2`
+            );
+            assert.ok(
+              tailReq.prompt_actual_inputs?.some(
+                (f: any) => f.kind === "upstream_text" && f.source_node_id === "step_1"
+              ),
+              `${comboId}: Browser step_2 must record upstream_text from step_1`
+            );
+          } else {
+            const comp2 = p2Events.find(
+              (e) => e.event === "node_complete" && e.data?.node_id === "step_2"
+            )?.data;
+            assert.ok(comp2, `${comboId}: Phase 2 must complete step_2 on ${secondTier}`);
+            assert.equal(comp2.model_id, m2.model_id);
+            assert.ok(
+              comp2.actual_inputs?.some(
+                (f: any) => f.kind === "upstream_text" && f.source_node_id === "step_1"
+              ),
+              `${comboId}: ${secondTier} step_2 must record upstream_text from step_1`
+            );
+          }
+        } else if (secondTier === "Browser") {
+          const comp1 = p1Events.find(
+            (e) => e.event === "node_complete" && e.data?.node_id === "step_1"
+          )?.data;
+          const tailReq = p1Events.find((e) => e.event === "client_exec_request")?.data;
+          assert.ok(comp1, `${comboId}: step_1 must complete on ${firstTier}`);
+          assert.equal(comp1.model_id, m1.model_id);
+          assert.ok(
+            tailReq,
+            `${comboId}: step_2 must hand over to Browser via client_exec_request`
+          );
+          assert.equal(tailReq.model_id, m2.model_id);
+          assert.ok(
+            tailReq.prompt_actual_inputs?.some(
+              (f: any) => f.kind === "upstream_text" && f.source_node_id === "step_1"
+            ),
+            `${comboId}: Cloud->Browser step_2 must include upstream_text in prompt_actual_inputs`
+          );
+        } else {
+          const comp1 = p1Events.find(
+            (e) => e.event === "node_complete" && e.data?.node_id === "step_1"
+          )?.data;
+          const comp2 = p1Events.find(
+            (e) => e.event === "node_complete" && e.data?.node_id === "step_2"
+          )?.data;
+          const doneEvt = p1Events.find((e) => e.event === "dag_complete")?.data;
+          assert.ok(
+            comp1 && comp2 && doneEvt,
+            `${comboId}: both steps and dag_complete must succeed`
+          );
+          assert.equal(comp1.model_id, m1.model_id);
+          assert.equal(comp2.model_id, m2.model_id);
+          assert.ok(
+            comp2.actual_inputs?.some(
+              (f: any) => f.kind === "upstream_text" && f.source_node_id === "step_1"
+            ),
+            `${comboId}: step_2 must record upstream_text from step_1`
+          );
+        }
+        verifiedCombos.push(comboId);
+      }
+    }
+  } finally {
+    globalThis.fetch = origFetchS30;
+  }
+  assert.equal(verifiedCombos.length, 9, "All 9 scheduling combinations must be verified");
+  console.log(
+    `  ✓ Scenario 30 (Browser Trimmed Prompt Actual Inputs & 9/9 Scheduling Matrix [${verifiedCombos.join(", ")}]): PASSED`
+  );
+
   console.log("\n==================================================");
-  console.log("   🎉 ALL 29 INTEGRATION SCENARIOS PASSED (100%)! ");
+  console.log("   🎉 ALL 30 INTEGRATION SCENARIOS PASSED (100%)! ");
   console.log("==================================================");
 }
 

@@ -2818,7 +2818,17 @@ export async function commitAuthoritativeSessionTurn(
       { inlineText: string | null; textR2Key: string | null; sourceDigest: string }
     >();
     const DOC_INLINE_MAX_BYTES = 16 * 1024;
-    const effRoundIndex = Math.max(1, Number(envelope.round_index || 1));
+    const maxExistingRound = Object.values(snapshot.commits || {}).reduce((max, c) => {
+      const ri = Number(c?.round_index);
+      return Number.isFinite(ri) && ri > max ? Math.floor(ri) : max;
+    }, snapshot.commit_order.length);
+    const rawEnvelopeRound = Number(envelope.round_index);
+    const effRoundIndex =
+      Number.isFinite(rawEnvelopeRound) && rawEnvelopeRound >= 1
+        ? Math.floor(rawEnvelopeRound)
+        : effIsReRun && snapshot.commits[effBaseCommitId]?.round_index
+          ? Math.max(1, Math.floor(Number(snapshot.commits[effBaseCommitId].round_index)))
+          : maxExistingRound + 1;
     for (const a of introducedAssets) {
       if (a.in_memory_text && a.asset_id !== "virtual-text-asset") {
         const digest = await sha256Hex(a.in_memory_text);
@@ -3089,7 +3099,7 @@ export async function commitAuthoritativeSessionTurn(
           gm.file_size,
           gm.r2_key,
           gm.source_digest,
-          Number(envelope.round_index || 1),
+          effRoundIndex,
           `AI生成 ${gm.modality}`,
           userId,
           sessionId,
@@ -3231,7 +3241,7 @@ export async function commitAuthoritativeSessionTurn(
             Math.max(0, Math.floor(a.file_size || 0)),
             a.r2_key || "",
             effDigest,
-            Number(envelope.round_index || 1),
+            effRoundIndex,
             a.summary_snippet || a.filename || "",
             docStorage?.inlineText ?? null,
             docStorage?.textR2Key ?? null,
@@ -3257,7 +3267,7 @@ export async function commitAuthoritativeSessionTurn(
           targetBranchId,
           parentCommitId,
           JSON.stringify(sourceRefs),
-          Number(envelope.round_index || snapshot.commit_order.length + 1),
+          effRoundIndex,
           intentOp,
           envelope.instruction_payload || "",
           JSON.stringify(mountedAssets),

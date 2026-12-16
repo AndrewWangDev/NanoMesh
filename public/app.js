@@ -13,6 +13,7 @@ import {
   computeEdgeLabelPlacement
 } from './dag-edges.js?v=20261215-views';
 import {
+  isHistoryRoundFailed,
   createSessionHistoryCache,
   mergeRoundsIntoHistoryCache,
   resolveCommitHistoryRuns,
@@ -667,8 +668,90 @@ document.addEventListener('DOMContentLoaded', async () => {
     return _sessionHistoryCache;
   }
 
+  let _locateMessageRequestSeq = 0;
+  let _historyStreamState = null;
+
+  function ensureHistoryStreamContainer(accountId, sessionId) {
+    if (
+      _historyStreamState &&
+      _historyStreamState.accountId === accountId &&
+      _historyStreamState.sessionId === sessionId &&
+      _historyStreamState.container?.isConnected
+    ) {
+      return _historyStreamState;
+    }
+    const messagesFlow = document.getElementById('messages-flow');
+    if (!messagesFlow) return null;
+    let container = messagesFlow.querySelector('.history-messages-container');
+    if (!container) {
+      container = document.createElement('div');
+      container.className = 'history-messages-container';
+      container.style.display = 'contents';
+      messagesFlow.prepend(container);
+    }
+    _historyStreamState = {
+      accountId,
+      sessionId,
+      container,
+      snapshot:
+        _historyStreamState &&
+        _historyStreamState.accountId === accountId &&
+        _historyStreamState.sessionId === sessionId
+          ? _historyStreamState.snapshot
+          : null,
+      recordMeta: { sessionId }
+    };
+    return _historyStreamState;
+  }
+
+  function syncHistoryStreamFromCache({ accountId = window.historyAccountId, sessionId = window.chatSessionId, preserveScroll = true } = {}) {
+    if (!accountId || !sessionId || accountId !== window.historyAccountId || sessionId !== window.chatSessionId) {
+      return false;
+    }
+    const cache = getOrCreateSessionHistoryCache(accountId, sessionId);
+    if (!cache) return false;
+    const streamState = ensureHistoryStreamContainer(accountId, sessionId);
+    if (!streamState?.container) return false;
+
+    const messagesFlow = document.getElementById('messages-flow');
+    const liveRunIds = new Set();
+    if (messagesFlow) {
+      messagesFlow.querySelectorAll('.chat-msg-row.assistant[data-run-id]').forEach(el => {
+        if (!streamState.container.contains(el) && el.dataset.runId) {
+          liveRunIds.add(el.dataset.runId);
+        }
+      });
+    }
+
+    const roundsToRender = (Array.isArray(cache.rounds) ? cache.rounds : []).filter(r => {
+      if (!r || typeof r !== 'object') return false;
+      if (r.runId && liveRunIds.has(r.runId)) return false;
+      return true;
+    });
+
+    const scroll = preserveScroll ? document.getElementById('chat-messages') : null;
+    const previousHeight = scroll?.scrollHeight || 0;
+
+    streamState.container.replaceChildren();
+    if (roundsToRender.length > 0) {
+      const displayRounds = historyDisplayRounds({ rounds: roundsToRender });
+      const { historyMediaEntries } = renderHistoryRounds(streamState.container, displayRounds);
+      const snap = streamState.snapshot;
+      const ledger = snap?.session_asset_ledger || Object.values(window.gitState?.assetVault || {});
+      const commits = snap?.commits || window.gitState?.commits || {};
+      const genByRun = snap?.history_generated_asset_ids_by_run || {};
+      renderHistoryMedia(historyMediaEntries, ledger, commits, genByRun);
+    }
+    setHistoryPageButton(streamState.container, { sessionId, rounds: roundsToRender }, streamState.snapshot, cache.nextBefore);
+    if (scroll) {
+      scroll.scrollTop += scroll.scrollHeight - previousHeight;
+    }
+    return true;
+  }
+
   function resetHistoryDagPreviewAndCache({ clearCache = false } = {}) {
     _historyDagRequestSeq++;
+    _locateMessageRequestSeq++;
     closeDagEdgePopoverForSurface(historyDagSurface, false);
     if (historyDagSurface.connectorRefreshRaf !== null && typeof cancelAnimationFrame === 'function') {
       cancelAnimationFrame(historyDagSurface.connectorRefreshRaf);
@@ -713,6 +796,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     if (clearCache) {
       _sessionHistoryCache = null;
+      _historyStreamState = null;
     }
   }
 
@@ -732,7 +816,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         void openCommitHistoryDag(commitRow);
       },
       onLocateCommitMessage: (commitRow) => {
-        locateCommitMessageInStream(commitRow);
+        void locateCommitMessageInStream(commitRow, null, { explicitSelection: false });
       },
       onExitHistoryDag: () => {
         _historyDagRequestSeq++;
@@ -2045,13 +2129,20 @@ document.addEventListener('DOMContentLoaded', async () => {
     gs.branches[targetBranchId] = targetBranch;
 
     // 5. Append CommitNode & advance active HEAD pointer
+    const committedRoundIndex = Math.max(
+      Number(tx.roundIndex) ||
+        Number(window._activeRequestRoundIndex) ||
+        Number(window._lastChatEnvelope?.round_index) ||
+        (computeConfirmedSessionRoundIndex(gs) + 1),
+      1
+    );
     gs.commits[commitId] = {
       commit_id: commitId,
       parents,
       branch_id: targetBranchId,
       evidence_source_branches: Array.isArray(trace.source_branch_ids) ? [...trace.source_branch_ids] : [],
       source_refs: sourceRefs,
-      round_index: window.chatRoundIndex || 1,
+      round_index: committedRoundIndex,
       revision: tx.revision || 1,
       intent_op: intent,
       user_prompt: tx.userPrompt || '',
@@ -2066,6 +2157,13 @@ document.addEventListener('DOMContentLoaded', async () => {
       gs.commitOrder.push(commitId);
     }
     gs.activeBranchId = targetBranchId;
+    window.chatRoundIndex = Math.max(
+      Number(window.chatRoundIndex) || 0,
+      committedRoundIndex,
+      computeConfirmedSessionRoundIndex(gs)
+    );
+    window._currentPreFlightSnapshot = null;
+    window._activeRequestRoundIndex = null;
 
     if (summaryText) {
       window.lastRoundSummary = summaryText;
@@ -2076,6 +2174,20 @@ document.addEventListener('DOMContentLoaded', async () => {
     if (typeof clearBrowserLocalNodeExecCache === 'function') clearBrowserLocalNodeExecCache();
     window._pendingRoundTrace = null;
     syncLegacyGlobalsFromGitState();
+  }
+
+  function computeConfirmedSessionRoundIndex(gs) {
+    if (!gs || typeof gs !== 'object') return 0;
+    let maxRound = Array.isArray(gs.commitOrder) ? gs.commitOrder.length : 0;
+    if (gs.commits && typeof gs.commits === 'object') {
+      for (const commit of Object.values(gs.commits)) {
+        const ri = Number(commit?.round_index);
+        if (Number.isFinite(ri) && ri > maxRound) {
+          maxRound = Math.floor(ri);
+        }
+      }
+    }
+    return maxRound;
   }
 
   // Canvas micro-tuning revision update ("continue from this version"):
@@ -2106,6 +2218,12 @@ document.addEventListener('DOMContentLoaded', async () => {
         }
       });
     }
+    const confirmedRound = computeConfirmedSessionRoundIndex(gs);
+    if (confirmedRound > 0) {
+      window.chatRoundIndex = Math.max(Number(window.chatRoundIndex) || 0, confirmedRound);
+    }
+    window._currentPreFlightSnapshot = null;
+    window._activeRequestRoundIndex = null;
     if (summaryText) {
       window.lastRoundSummary = summaryText;
       window.currentDagBaseSummary = summaryText;
@@ -2184,14 +2302,21 @@ document.addEventListener('DOMContentLoaded', async () => {
       window.lastRoundSummary = hydratedSummary;
       window.currentDagBaseSummary = hydratedSummary;
     }
-    if (gs.commitOrder.length > 0) {
-      window.chatRoundIndex = Math.max(window.chatRoundIndex || 0, gs.commitOrder.length);
+    const confirmedServerRound = computeConfirmedSessionRoundIndex(gs);
+    if (confirmedServerRound > 0) {
+      window.chatRoundIndex = confirmedServerRound;
+    } else if (serverSnap.occupancy_phase !== 'AWAITING_COMMIT' && serverSnap.occupancy_phase !== 'EXECUTING') {
+      window.chatRoundIndex = 0;
     }
     if (window._currentRoundFrozenInput && activeHeadCommit) {
       window._currentRoundFrozenInput.baseRunId = activeHeadId;
       window._currentRoundFrozenInput.committedRevision = Number(activeHeadCommit.revision || 1);
       window._currentRoundFrozenInput.revision = window._currentRoundFrozenInput.committedRevision;
       window._currentRoundFrozenInput.candidateRevision = null;
+      const headRound = Number(activeHeadCommit.round_index);
+      if (Number.isFinite(headRound) && headRound > 0) {
+        window._currentRoundFrozenInput.roundIndex = Math.floor(headRound);
+      }
     }
     if (serverSnap.occupancy_phase === 'AWAITING_COMMIT' && serverSnap.awaiting_commit) {
       setAwaitingCommitResolutionState(true, serverSnap.awaiting_commit);
@@ -2411,6 +2536,8 @@ document.addEventListener('DOMContentLoaded', async () => {
     if (res.status === 409 && body.error === 'already_committed' && body.authoritative_git_state) {
       setAwaitingCommitResolutionState(false);
       window._isCurrentTurnRolledBack = false;
+      window._currentPreFlightSnapshot = null;
+      window._activeRequestRoundIndex = null;
       hydrateGitStateFromServer(body.authoritative_git_state);
       localToast(isEn ? 'Result was already committed to server.' : '该结果此前已成功保存到服务端。', 'info');
       return { ok: true, alreadyCommitted: true };
@@ -2550,6 +2677,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     // 10. Reset runtime session states for a fresh round
     window.chatSessionId = crypto.randomUUID();
     window.chatRoundIndex = 0;
+    window._activeRequestRoundIndex = null;
     window.lastRoundSummary = '';
     window.currentDagBaseSummary = '';
     window.lastHadMedia = false;
@@ -2871,12 +2999,27 @@ document.addEventListener('DOMContentLoaded', async () => {
       const requestId = historyOpenRequest;
       button.disabled = true;
       try {
-        const page = await fetchHistoryPage(accountId, sessionId, before || null);
+        const liveCache =
+          _sessionHistoryCache &&
+          _sessionHistoryCache.accountId === accountId &&
+          _sessionHistoryCache.sessionId === sessionId
+            ? _sessionHistoryCache
+            : null;
+        if (liveCache && liveCache.nextBefore === null) {
+          if (_historyStreamState?.container === container) {
+            syncHistoryStreamFromCache({ accountId, sessionId, preserveScroll: true });
+          } else {
+            button.remove();
+          }
+          return;
+        }
+        const effectiveCursor =
+          liveCache && liveCache.nextBefore !== undefined
+            ? (liveCache.nextBefore === false ? null : liveCache.nextBefore)
+            : (before || null);
+        const page = await fetchHistoryPage(accountId, sessionId, effectiveCursor);
         if (requestId !== historyOpenRequest || !container.isConnected || sessionId !== window.chatSessionId ||
             accountId !== window.historyAccountId || window.isWorkflowExecuting) return;
-        const scroll = document.getElementById('chat-messages');
-        const previousHeight = scroll?.scrollHeight || 0;
-        const nextRecord = { ...record, rounds: mergeHistoryRounds(page.rounds, record.rounds) };
         const activeCache = getOrCreateSessionHistoryCache(accountId, sessionId);
         if (activeCache) {
           _sessionHistoryCache = mergeRoundsIntoHistoryCache(activeCache, {
@@ -2886,12 +3029,19 @@ document.addEventListener('DOMContentLoaded', async () => {
             markPageLoaded: true
           });
         }
-        container.replaceChildren();
-        const { historyMediaEntries } = renderHistoryRounds(container, historyDisplayRounds(nextRecord));
-        renderHistoryMedia(historyMediaEntries, snapshot?.session_asset_ledger || [],
-          snapshot?.commits || {}, snapshot?.history_generated_asset_ids_by_run);
-        setHistoryPageButton(container, nextRecord, snapshot, page.nextBefore);
-        if (scroll) scroll.scrollTop += scroll.scrollHeight - previousHeight;
+        if (_historyStreamState?.container === container) {
+          syncHistoryStreamFromCache({ accountId, sessionId, preserveScroll: true });
+        } else {
+          const scroll = document.getElementById('chat-messages');
+          const previousHeight = scroll?.scrollHeight || 0;
+          const nextRecord = { ...record, rounds: mergeHistoryRounds(page.rounds, record.rounds) };
+          container.replaceChildren();
+          const { historyMediaEntries } = renderHistoryRounds(container, historyDisplayRounds(nextRecord));
+          renderHistoryMedia(historyMediaEntries, snapshot?.session_asset_ledger || [],
+            snapshot?.commits || {}, snapshot?.history_generated_asset_ids_by_run);
+          setHistoryPageButton(container, nextRecord, snapshot, page.nextBefore);
+          if (scroll) scroll.scrollTop += scroll.scrollHeight - previousHeight;
+        }
       } catch {
         localToast(getLocale() === 'en' ? 'Could not load history.' : '加载历史失败。', 'warning');
       } finally {
@@ -3511,8 +3661,33 @@ document.addEventListener('DOMContentLoaded', async () => {
     delete copy.io_fact_source;
     delete copy.omitted_inputs_count;
     delete copy.omitted_outputs_count;
+    delete copy.inputs_omitted_count;
+    delete copy.outputs_omitted_count;
+    delete copy._claimed_omitted_inputs_count;
     delete copy.details_incomplete;
     return copy;
+  }
+
+  function setNodeOmittedInputsCount(node, count) {
+    if (!node || typeof node !== 'object') return;
+    const n = Number.isFinite(Number(count)) && Number(count) > 0 ? Math.floor(Number(count)) : 0;
+    if (n > 0) {
+      node.omitted_inputs_count = n;
+    } else {
+      delete node.omitted_inputs_count;
+    }
+    delete node.inputs_omitted_count;
+  }
+
+  function setNodeOmittedOutputsCount(node, count) {
+    if (!node || typeof node !== 'object') return;
+    const n = Number.isFinite(Number(count)) && Number(count) > 0 ? Math.floor(Number(count)) : 0;
+    if (n > 0) {
+      node.omitted_outputs_count = n;
+    } else {
+      delete node.omitted_outputs_count;
+    }
+    delete node.outputs_omitted_count;
   }
 
   function sanitizeNodeForHistory(rawNode, options = {}) {
@@ -3544,10 +3719,26 @@ document.addEventListener('DOMContentLoaded', async () => {
     if (actualIn.items !== undefined) base.actual_inputs = actualIn.items;
     if (actualOut.items !== undefined) base.actual_outputs = actualOut.items;
 
-    const totalOmittedIn =
-      (Number(rawNode.omitted_inputs_count) || 0) +
-      Math.max(claimed.omittedCount, actualIn.omittedCount);
-    const totalOmittedOut = (Number(rawNode.omitted_outputs_count) || 0) + actualOut.omittedCount;
+    const priorOmittedIn = Math.max(
+      0,
+      Math.floor(
+        Number.isFinite(Number(rawNode.omitted_inputs_count))
+          ? Number(rawNode.omitted_inputs_count)
+          : (Number(rawNode.inputs_omitted_count) || 0)
+      )
+    );
+    const priorOmittedOut = Math.max(
+      0,
+      Math.floor(
+        Number.isFinite(Number(rawNode.omitted_outputs_count))
+          ? Number(rawNode.omitted_outputs_count)
+          : (Number(rawNode.outputs_omitted_count) || 0)
+      )
+    );
+    const hasActualInputs = Array.isArray(rawNode.actual_inputs) || rawNode.io_fact_source === 'actual';
+    const additionalOmittedIn = hasActualInputs ? actualIn.omittedCount : claimed.omittedCount;
+    const totalOmittedIn = priorOmittedIn + additionalOmittedIn;
+    const totalOmittedOut = priorOmittedOut + actualOut.omittedCount;
     if (totalOmittedIn > 0) base.omitted_inputs_count = totalOmittedIn;
     if (totalOmittedOut > 0) base.omitted_outputs_count = totalOmittedOut;
 
@@ -3639,12 +3830,15 @@ document.addEventListener('DOMContentLoaded', async () => {
     return legacyRound;
   }
 
-  function buildBrowserActualInputs(handoverData, actualInputChannels) {
+  function buildBrowserActualInputsResult(handoverData, actualInputChannels) {
     if (!actualInputChannels || typeof actualInputChannels !== 'object') {
-      return undefined;
+      return null;
     }
     const claimedInputs = Array.isArray(handoverData?.claimed_inputs)
       ? handoverData.claimed_inputs
+      : null;
+    const promptActualInputs = Array.isArray(handoverData?.prompt_actual_inputs)
+      ? handoverData.prompt_actual_inputs
       : null;
     const usedMediaModality = actualInputChannels.used_media_modality || null;
     const usedPrompt = Boolean(actualInputChannels.used_prompt);
@@ -3677,29 +3871,39 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
 
     if (usedPrompt) {
-      if (claimedInputs) {
-        for (const item of claimedInputs) {
-          if (
-            item.kind === 'user_prompt' ||
+      if (!promptActualInputs) {
+        // Legacy handover event lacks server-confirmed trimmed prompt inputs:
+        // treat as unknown rather than promoting full claimed_inputs as actual inputs.
+        return null;
+      }
+      for (const item of promptActualInputs) {
+        if (
+          item &&
+          (item.kind === 'user_prompt' ||
             item.kind === 'upstream_text' ||
             item.kind === 'history_context' ||
             item.kind === 'document_text' ||
-            item.kind === 'cached_text'
-          ) {
-            collected.push(item);
-          }
-        }
-      } else {
-        if (handoverData?.raw_upstream_output) {
-          collected.push({ source_node_id: '__UPSTREAM__', kind: 'upstream_text' });
-        }
-        if (handoverData?.user_prompt) {
-          collected.push({ source_node_id: '__ORIGIN__', kind: 'user_prompt' });
+            item.kind === 'cached_text')
+        ) {
+          collected.push(item);
         }
       }
     }
 
-    return sanitizeNodeInputFacts(collected).items || [];
+    if (!usedPrompt && usedMediaModality !== 'image' && usedMediaModality !== 'audio') {
+      return { items: [], omittedCount: 0 };
+    }
+
+    const sanitized = sanitizeNodeInputFacts(collected);
+    return {
+      items: sanitized.items || [],
+      omittedCount: sanitized.omittedCount || 0
+    };
+  }
+
+  function buildBrowserActualInputs(handoverData, actualInputChannels) {
+    const res = buildBrowserActualInputsResult(handoverData, actualInputChannels);
+    return res ? res.items : undefined;
   }
 
   function confirmCommittedMediaForRun(nodes, { accountId, sessionId, runId, confirmedAssetIds } = {}) {
@@ -4054,6 +4258,10 @@ document.addEventListener('DOMContentLoaded', async () => {
         assistantRow.id = assistantId;
         assistantRow.dataset.runId = rnd.runId || '';
         assistantRow.dataset.baseRunId = rnd.baseRunId || baseRound.runId || '';
+        assistantRow.dataset.revision = String(Number(rnd.revision) || 1);
+        if (isHistoryRoundFailed(rnd)) {
+          assistantRow.dataset.failed = '1';
+        }
 
       let stepsHtml = '';
       const sanitizeStepHtml = (rawHtml) => {
@@ -4206,18 +4414,33 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     const rawRounds = historyDisplayRounds(record);
     const historyMessages = document.createElement('div');
+    historyMessages.className = 'history-messages-container';
     historyMessages.style.display = 'contents';
     messagesFlow.appendChild(historyMessages);
+    _historyStreamState = {
+      accountId: window.historyAccountId,
+      sessionId: record.sessionId || record.id,
+      container: historyMessages,
+      snapshot: snapshot || null,
+      recordMeta: { id: record.id, sessionId: record.sessionId || record.id }
+    };
     const { historyMediaEntries, roundGroups } = renderHistoryRounds(historyMessages, rawRounds);
 
     // 9. Restore DAG canvas from the last SUCCESSFUL run (avoid restoring fast-failed/blocked revisions)
     const isRoundFailed = (r) => !!(
       r?.isFastFailed ||
+      r?.failed === true ||
+      r?.status === 'failed' ||
+      r?.status === 'error' ||
+      r?.status === 'aborted' ||
+      (Boolean(r?.error) && !String(r?.assistantOutput || '').trim()) ||
       (Array.isArray(r?.nodes) && r.nodes.some(n =>
         n.role_id === 'role_edge_firewall' ||
         n.role_id === 'role_unreachable' ||
         n.status === 'blocked' ||
-        n.status === 'unreachable'
+        n.status === 'unreachable' ||
+        n.status === 'failed' ||
+        n.status === 'error'
       ))
     );
     const allGroups = Array.from(roundGroups.values());
@@ -4324,7 +4547,13 @@ document.addEventListener('DOMContentLoaded', async () => {
         });
       }
     }
-    window.chatRoundIndex = Number(lastRound.roundIndex) || successfulGroupsCount || roundGroups.size;
+    const maxSuccessfulRoundIndex = rawRounds.reduce((max, r) => {
+      if (isRoundFailed(r)) return max;
+      const ri = Number(r?.roundIndex);
+      return Number.isFinite(ri) && ri > max ? Math.floor(ri) : max;
+    }, 0);
+    window.chatRoundIndex = maxSuccessfulRoundIndex || successfulGroupsCount || 0;
+    window._activeRequestRoundIndex = null;
     window.lastRoundSummary = lastRound.assistantOutput ? lastRound.assistantOutput.slice(0, 4000) : '';
     window.currentDagBaseSummary = window.lastRoundSummary;
     window.lastUserPrompt = lastRound.userPrompt || record.title || '';
@@ -4338,6 +4567,10 @@ document.addEventListener('DOMContentLoaded', async () => {
     const restoredGitSnapshot = record.gitStateSnapshot || lastRound.gitStateSnapshot;
     if (restoredGitSnapshot && restoredGitSnapshot.branches && restoredGitSnapshot.assetVault) {
       window.gitState = JSON.parse(JSON.stringify(restoredGitSnapshot));
+      const snapConfirmedRound = computeConfirmedSessionRoundIndex(window.gitState);
+      if (snapConfirmedRound > 0) {
+        window.chatRoundIndex = Math.max(window.chatRoundIndex || 0, snapConfirmedRound);
+      }
     } else {
       window.gitState = createEmptyGitState();
       window.gitState.branches.main.lastValidSummary = window.lastRoundSummary;
@@ -6080,63 +6313,186 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
   }
 
-  function locateCommitMessageInStream(commitRow, selectedRound = null) {
+  async function locateCommitMessageInStream(commitRow, selectedRound = null, options = {}) {
     const commitId = commitRow?.commitId || commitRow?.commit_id || '';
-    const runId = selectedRound?.runId || '';
+    const explicitSelection = !!options?.explicitSelection;
+    const explicitRunId = explicitSelection && selectedRound?.runId ? selectedRound.runId : '';
     const messagesFlow = document.getElementById('messages-flow');
-    if (!messagesFlow || (!commitId && !runId)) return false;
+    if (!messagesFlow || (!commitId && !explicitRunId)) return false;
+
+    const reqSeq = ++_locateMessageRequestSeq;
+    const accountId = window.historyAccountId;
+    const sessionId = window.chatSessionId;
+    const isStillValid = () =>
+      reqSeq === _locateMessageRequestSeq &&
+      accountId === window.historyAccountId &&
+      sessionId === window.chatSessionId;
 
     const esc = (val) => (typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
       ? CSS.escape(val)
       : String(val).replace(/"/g, '\\"'));
 
-    let targetEl = null;
-    if (runId) {
-      targetEl = messagesFlow.querySelector(`.chat-msg-row.assistant[data-run-id="${esc(runId)}"]`);
-    }
-    if (!targetEl && commitId) {
-      targetEl = messagesFlow.querySelector(`.chat-msg-row.assistant[data-run-id="${esc(commitId)}"]`);
-    }
-    if (!targetEl && commitId) {
-      const groupAssistants = messagesFlow.querySelectorAll(`.chat-msg-row.assistant[data-base-run-id="${esc(commitId)}"]`);
-      if (groupAssistants.length > 0) targetEl = groupAssistants[groupAssistants.length - 1];
-    }
-    if (!targetEl && commitId) {
-      targetEl =
-        messagesFlow.querySelector(`.chat-msg-row.user[data-base-run-id="${esc(commitId)}"]`) ||
-        document.getElementById('user-row-' + commitId);
-    }
+    const findAssistantRowByRunId = (rid) => {
+      if (!rid) return null;
+      return messagesFlow.querySelector(`.chat-msg-row.assistant[data-run-id="${esc(rid)}"]`);
+    };
 
-    if (!targetEl) {
-      localToast(t('workspace.history_dag.message_not_loaded'), 'info');
-      return false;
-    }
+    const highlightTarget = (targetEl) => {
+      if (!targetEl) return false;
+      if (typeof window !== 'undefined' && window.innerWidth <= 1024) {
+        const tabStream = document.getElementById('tab-btn-stream');
+        if (tabStream && !tabStream.classList.contains('active')) {
+          tabStream.click();
+        }
+      }
+      if (typeof targetEl.scrollIntoView === 'function') {
+        try {
+          targetEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        } catch {
+          targetEl.scrollIntoView();
+        }
+      }
+      messagesFlow.querySelectorAll('.chat-msg-row.is-located-flash').forEach(el => {
+        el.classList.remove('is-located-flash');
+      });
+      targetEl.classList.add('is-located-flash');
+      if (_locatedFlashTimer) clearTimeout(_locatedFlashTimer);
+      _locatedFlashTimer = setTimeout(() => {
+        targetEl.classList.remove('is-located-flash');
+        _locatedFlashTimer = null;
+      }, 1800);
+      return true;
+    };
 
-    if (typeof window !== 'undefined' && window.innerWidth < 1024) {
-      const tabStream = document.getElementById('tab-btn-stream');
-      if (tabStream && !tabStream.classList.contains('active')) {
-        tabStream.click();
+    let cache = (accountId && sessionId) ? getOrCreateSessionHistoryCache(accountId, sessionId) : null;
+    if (cache && accountId && sessionId) {
+      const pending = readPendingHistoryRuns(accountId, sessionId);
+      if (pending.length > 0) {
+        _sessionHistoryCache = mergeRoundsIntoHistoryCache(cache, { pendingEntries: pending });
+        cache = _sessionHistoryCache;
       }
     }
 
-    if (typeof targetEl.scrollIntoView === 'function') {
+    const rawTargetRev = Number(commitRow?.revision);
+    const targetRevision = Number.isFinite(rawTargetRev) && rawTargetRev > 0 ? Math.floor(rawTargetRev) : 1;
+
+    let targetRunId = explicitRunId;
+    let needsExactRevisionLoad = false;
+
+    if (!targetRunId && commitId) {
+      const resolution = cache ? resolveCommitHistoryRuns(commitRow, cache) : null;
+      if (resolution?.defaultRun?.runId) {
+        targetRunId = resolution.defaultRun.runId;
+      } else if (selectedRound?.runId && !explicitSelection) {
+        const selRev = Number(selectedRound.revision) || 1;
+        if (!isHistoryRoundFailed(selectedRound) && selRev === targetRevision) {
+          targetRunId = selectedRound.runId;
+        }
+      }
+
+      if (!targetRunId) {
+        const domMatches = Array.from(
+          messagesFlow.querySelectorAll(`.chat-msg-row.assistant[data-base-run-id="${esc(commitId)}"]`)
+        ).filter(el => {
+          if (el.dataset.failed === '1') return false;
+          const elRev = Number(el.dataset.revision);
+          if (Number.isFinite(elRev) && elRev > 0) return Math.floor(elRev) === targetRevision;
+          return targetRevision === 1 && el.dataset.runId === commitId;
+        });
+        const exactDom = domMatches.find(el => Number(el.dataset.revision) === targetRevision) || (domMatches.length === 1 ? domMatches[0] : null);
+        if (exactDom?.dataset.runId) {
+          targetRunId = exactDom.dataset.runId;
+        }
+      }
+
+      if (!targetRunId) {
+        needsExactRevisionLoad = true;
+      }
+    }
+
+    if (targetRunId) {
+      const existingEl = findAssistantRowByRunId(targetRunId);
+      if (existingEl) return highlightTarget(existingEl);
+    }
+
+    if (targetRunId && cache && Array.isArray(cache.rounds) && cache.rounds.some(r => r?.runId === targetRunId)) {
+      syncHistoryStreamFromCache({ accountId, sessionId, preserveScroll: false });
+      const syncedEl = findAssistantRowByRunId(targetRunId);
+      if (syncedEl) return highlightTarget(syncedEl);
+    }
+
+    if (
+      (needsExactRevisionLoad || (targetRunId && !findAssistantRowByRunId(targetRunId))) &&
+      accountId &&
+      sessionId &&
+      cache &&
+      cache.nextBefore !== null
+    ) {
+      if (window.isWorkflowExecuting) {
+        localToast(t('workspace.history_dag.pagination_paused'), 'info');
+        return false;
+      }
+      let pagesFetched = 0;
+      const maxPages = 8;
       try {
-        targetEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        while (pagesFetched < maxPages && isStillValid() && !window.isWorkflowExecuting) {
+          const currentCache = getOrCreateSessionHistoryCache(accountId, sessionId);
+          if (!currentCache || currentCache.nextBefore === null) break;
+          const cursor = currentCache.nextBefore === false ? null : currentCache.nextBefore;
+          const page = await fetchHistoryPage(accountId, sessionId, cursor);
+          if (!isStillValid() || window.isWorkflowExecuting) return false;
+          const nextBefore = page && 'nextBefore' in page ? page.nextBefore : null;
+          _sessionHistoryCache = mergeRoundsIntoHistoryCache(currentCache, {
+            rounds: Array.isArray(page?.rounds) ? page.rounds : [],
+            nextBefore,
+            replaceCursor: true,
+            markPageLoaded: true
+          });
+          cache = _sessionHistoryCache;
+          pagesFetched++;
+
+          if (!targetRunId && commitId) {
+            const updatedRes = resolveCommitHistoryRuns(commitRow, cache);
+            if (updatedRes.defaultRun?.runId) {
+              targetRunId = updatedRes.defaultRun.runId;
+            }
+          }
+          if (targetRunId && cache.rounds.some(r => r?.runId === targetRunId)) {
+            break;
+          }
+          if (cache.nextBefore === null) break;
+        }
       } catch {
-        targetEl.scrollIntoView();
+        if (!isStillValid()) return false;
+      }
+      if (!isStillValid()) return false;
+      if (pagesFetched > 0) {
+        syncHistoryStreamFromCache({ accountId, sessionId, preserveScroll: false });
+      }
+      if (targetRunId) {
+        const afterLoadEl = findAssistantRowByRunId(targetRunId);
+        if (afterLoadEl) return highlightTarget(afterLoadEl);
       }
     }
 
-    messagesFlow.querySelectorAll('.chat-msg-row.is-located-flash').forEach(el => {
-      el.classList.remove('is-located-flash');
-    });
-    targetEl.classList.add('is-located-flash');
-    if (_locatedFlashTimer) clearTimeout(_locatedFlashTimer);
-    _locatedFlashTimer = setTimeout(() => {
-      targetEl.classList.remove('is-located-flash');
-      _locatedFlashTimer = null;
-    }, 1800);
-    return true;
+    if (!isStillValid()) return false;
+
+    if (!targetRunId && !explicitSelection && commitId && targetRevision === 1) {
+      const legacyExact = messagesFlow.querySelector(`.chat-msg-row.assistant[data-run-id="${esc(commitId)}"]`);
+      if (legacyExact && legacyExact.dataset.failed !== '1') {
+        return highlightTarget(legacyExact);
+      }
+      const anyAssistantForCommit = messagesFlow.querySelectorAll(`.chat-msg-row.assistant[data-base-run-id="${esc(commitId)}"]`);
+      if (anyAssistantForCommit.length === 0) {
+        const legacyUser =
+          messagesFlow.querySelector(`.chat-msg-row.user[data-base-run-id="${esc(commitId)}"]`) ||
+          document.getElementById('user-row-' + commitId);
+        if (legacyUser) return highlightTarget(legacyUser);
+      }
+    }
+
+    localToast(t('workspace.history_dag.message_not_loaded'), 'info');
+    return false;
   }
 
   function buildHistoryGeneratedAssetsForCandidate(commitRow, candidate) {
@@ -6466,6 +6822,9 @@ document.addEventListener('DOMContentLoaded', async () => {
         }
         const finalRes = resolveCommitHistoryRuns(commitRow, _sessionHistoryCache);
         historyDagPreviewState.lastResolution = finalRes;
+        if (pagesFetched > 0 && !window.isWorkflowExecuting && _historyStreamState?.container?.isConnected) {
+          syncHistoryStreamFromCache({ accountId, sessionId, preserveScroll: true });
+        }
         renderHistoryDagView(commitRow, finalRes);
       }
     }
@@ -6528,7 +6887,9 @@ document.addEventListener('DOMContentLoaded', async () => {
       candidates.find(c => c.key === historyDagPreviewState.selectedCandidateKey) ||
       historyDagPreviewState.lastResolution?.defaultRun ||
       null;
-    locateCommitMessageInStream(row, activeCand?.round || null);
+    void locateCommitMessageInStream(row, activeCand?.round || null, {
+      explicitSelection: Boolean(activeCand?.round?.runId)
+    });
   });
 
   const historyCanvasContainerEl = document.getElementById(historyDagSurface.canvasId);
@@ -7125,20 +7486,55 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
   }
 
-  function rollbackTurnToPreFlight() {
-    window._isCurrentTurnRolledBack = true;
-    if (window._currentPreFlightSnapshot) {
-      if (window._currentPreFlightSnapshot.gitStateSnapshot) {
-        window.gitState = window._currentPreFlightSnapshot.gitStateSnapshot;
+  function rollbackTurnToPreFlight(opts = {}) {
+    const expectedAssistantId = opts?.assistantId || null;
+    const expectedRunId = opts?.runId || null;
+    const snap = window._currentPreFlightSnapshot;
+    if (!snap) {
+      if (expectedRunId && window._activeDagRunId && expectedRunId !== window._activeDagRunId && expectedRunId !== window._activeServerRunId) {
+        return false;
       }
-      window.sessionAssets = window._currentPreFlightSnapshot.sessionAssets;
-      window.currentRoundAssets = window._currentPreFlightSnapshot.currentRoundAssets;
-      window.lastRoundSummary = window._currentPreFlightSnapshot.lastRoundSummary;
-      window.currentDagBaseSummary = window._currentPreFlightSnapshot.currentDagBaseSummary;
-      window.activeBranchId = window._currentPreFlightSnapshot.activeBranchId;
-      window.sessionBranches = window._currentPreFlightSnapshot.sessionBranches;
+      if (!isWorkflowExecuting || !expectedAssistantId || !currentActiveAssistantId || expectedAssistantId === currentActiveAssistantId) {
+        window._activeRequestRoundIndex = null;
+        window._currentStagedNewFiles = [];
+        window._currentRoundGeneratedAssets = [];
+        resetRunTrackingCaches();
+        window._pendingRoundTrace = null;
+        window._pendingClientTailCommit = null;
+        rollbackStagedCanvasDraft();
+      }
+      return false;
     }
-    if (window._currentRoundFrozenInput) {
+    if (expectedAssistantId && snap.assistantId && expectedAssistantId !== snap.assistantId) {
+      return false;
+    }
+    if (expectedAssistantId && currentActiveAssistantId && expectedAssistantId !== currentActiveAssistantId) {
+      return false;
+    }
+    if (expectedRunId && snap.runId && expectedRunId !== snap.runId && expectedRunId !== window._activeServerRunId) {
+      return false;
+    }
+    if (snap.sessionId && window.chatSessionId && snap.sessionId !== window.chatSessionId) {
+      return false;
+    }
+    window._isCurrentTurnRolledBack = true;
+    window.chatRoundIndex = Number.isFinite(Number(snap.chatRoundIndex)) ? Number(snap.chatRoundIndex) : 0;
+    window._activeRequestRoundIndex = null;
+    if (snap.gitStateSnapshot) {
+      window.gitState = JSON.parse(JSON.stringify(snap.gitStateSnapshot));
+    }
+    window.sessionAssets = JSON.parse(JSON.stringify(snap.sessionAssets || []));
+    window.currentRoundAssets = JSON.parse(JSON.stringify(snap.currentRoundAssets || []));
+    window.lastRoundSummary = snap.lastRoundSummary;
+    window.currentDagBaseSummary = snap.currentDagBaseSummary;
+    window.activeBranchId = snap.activeBranchId;
+    window.sessionBranches = JSON.parse(JSON.stringify(snap.sessionBranches || { 'main': { branchId: 'main', isMediaBranch: false, lastValidSummary: '' } }));
+    if (opts?.restoreFrozenInput && snap.frozenInputSnapshot !== undefined) {
+      window._currentRoundFrozenInput = snap.frozenInputSnapshot
+        ? JSON.parse(JSON.stringify(snap.frozenInputSnapshot))
+        : null;
+      window.lastUserPrompt = snap.lastUserPrompt || '';
+    } else if (window._currentRoundFrozenInput) {
       window._currentRoundFrozenInput.candidateRevision = null;
       const baseId = window._currentRoundFrozenInput.baseRunId;
       if (baseId && !window.gitState?.commits?.[baseId]) {
@@ -7146,6 +7542,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         window._currentRoundFrozenInput.frozenResolvedPlan = null;
       }
     }
+    window._currentPreFlightSnapshot = null;
     window._currentStagedNewFiles = [];
     window._currentRoundGeneratedAssets = [];
     resetRunTrackingCaches();
@@ -7153,6 +7550,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     window._pendingClientTailCommit = null;
     rollbackStagedCanvasDraft();
     syncLegacyGlobalsFromGitState();
+    return true;
   }
 
   // Stage 1 & 2: Chat Sending & Panic Transition
@@ -7216,7 +7614,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       baseRunId: data.baseRunId || data.runId,
       revision: data.revision || 1,
       isReRun: data.revision > 1,
-      roundIndex: data.roundIndex || window._lastChatEnvelope?.round_index || window.chatRoundIndex || 1,
+      roundIndex: data.roundIndex || window._activeRequestRoundIndex || window._lastChatEnvelope?.round_index || window.chatRoundIndex || 1,
       userPrompt: data.userPrompt,
       assistantOutput: data.finalOutput,
       assets: window.currentRoundAssets || [],
@@ -7350,6 +7748,8 @@ document.addEventListener('DOMContentLoaded', async () => {
         saveTraceToHistory({ sessionId, title: round.userPrompt.slice(0, 30), round });
         activeRunLookup = null;
         isAwaitingRunResult = false;
+        window._currentPreFlightSnapshot = null;
+        window._activeRequestRoundIndex = null;
         hydrateGitStateFromServer(result.state);
         setWorkflowExecutionLocked(false);
         document.getElementById('dag-sink-anchor')?.classList.add('completed');
@@ -7483,6 +7883,22 @@ document.addEventListener('DOMContentLoaded', async () => {
           ? activeBranchHeadAtPreflight
           : undefined;
     const effectiveSwitchIsReRun = !!(reRouteOptions.isSwitch && resolvedSwitchBaseCommitId);
+    const previousFrozenInput = window._currentRoundFrozenInput
+      ? JSON.parse(JSON.stringify(window._currentRoundFrozenInput))
+      : null;
+    const previousLastUserPrompt = window.lastUserPrompt || '';
+    const confirmedRoundAtPreflight = Math.max(
+      Number(window.chatRoundIndex) || 0,
+      computeConfirmedSessionRoundIndex(gsAtPreflight)
+    );
+    const requestRoundIdx = effectiveSwitchIsReRun
+      ? (
+          Number(gsAtPreflight.commits?.[resolvedSwitchBaseCommitId]?.round_index) ||
+          Number(window._currentRoundFrozenInput?.roundIndex) ||
+          confirmedRoundAtPreflight ||
+          1
+        )
+      : (confirmedRoundAtPreflight + 1);
 
     if (!reRouteOptions.isSwitch) {
       window._stagedCanvasDraft = null;
@@ -7503,7 +7919,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         targetLanguage: currentTargetLang,
         outputStyle: currentOutputStyle,
         baseSummary: window.currentDagBaseSummary,
-        roundIndex: (window.chatRoundIndex || 0) + 1,
+        roundIndex: requestRoundIdx,
         baseRunId: null, // populated authoritatively by server dag_plan.run_id
         committedRevision: 1,
         revision: 1
@@ -7513,11 +7929,13 @@ document.addEventListener('DOMContentLoaded', async () => {
         // In-flight candidate revision (NOT committed yet until execution completes successfully)
         const nextRev = (window._currentRoundFrozenInput.committedRevision || window._currentRoundFrozenInput.revision || 1) + 1;
         window._currentRoundFrozenInput.candidateRevision = nextRev;
+        window._currentRoundFrozenInput.roundIndex = requestRoundIdx;
       } else {
         window._currentRoundFrozenInput.baseRunId = null;
         window._currentRoundFrozenInput.candidateRevision = null;
         window._currentRoundFrozenInput.committedRevision = 1;
         window._currentRoundFrozenInput.revision = 1;
+        window._currentRoundFrozenInput.roundIndex = requestRoundIdx;
       }
     }
 
@@ -7639,6 +8057,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     assistantRow.dataset.baseRunId = reRouteOptions.isSwitch
       ? (window._currentRoundFrozenInput?.baseRunId || runId)
       : runId;
+    assistantRow.dataset.revision = String(candidateRev);
     currentActiveAssistantId = assistantId;
 
     assistantRow.innerHTML = `
@@ -7696,22 +8115,32 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     // 1. Pre-flight Snapshot for Atomic Rollback on Fast-Failed / Error / Clarification
     window._currentPreFlightSnapshot = {
-      chatRoundIndex: window.chatRoundIndex,
-      gitStateSnapshot: JSON.parse(JSON.stringify(window.gitState || createEmptyGitState())),
+      runId,
+      assistantId,
+      sessionId: window.chatSessionId,
+      accountId: window.historyAccountId,
+      isSwitch: !!reRouteOptions.isSwitch,
+      effectiveSwitchIsReRun,
+      chatRoundIndex: confirmedRoundAtPreflight,
+      requestRoundIndex: requestRoundIdx,
+      gitStateSnapshot: JSON.parse(JSON.stringify(gsAtPreflight)),
       sessionAssets: JSON.parse(JSON.stringify(window.sessionAssets || [])),
       currentRoundAssets: JSON.parse(JSON.stringify(window.currentRoundAssets || [])),
       lastRoundSummary: window.lastRoundSummary,
       currentDagBaseSummary: window.currentDagBaseSummary,
       activeBranchId: window.activeBranchId || 'main',
-      sessionBranches: JSON.parse(JSON.stringify(window.sessionBranches || { 'main': { branchId: 'main', isMediaBranch: false, lastValidSummary: '' } }))
+      sessionBranches: JSON.parse(JSON.stringify(window.sessionBranches || { 'main': { branchId: 'main', isMediaBranch: false, lastValidSummary: '' } })),
+      lastUserPrompt: previousLastUserPrompt,
+      frozenInputSnapshot: previousFrozenInput
     };
+    window._activeRequestRoundIndex = requestRoundIdx;
 
     // 2. Stage new files WITHOUT prematurely assigning branchId (wait for JEV & atomic commit)
     window._currentStagedNewFiles = newlySelectedFiles.map(f => ({
       ...f,
       isNew: true,
       modality: resolveModality(f),
-      introducedRound: window.chatRoundIndex + 1
+      introducedRound: requestRoundIdx
     }));
     window._currentRoundGeneratedAssets = [];
     resetRunTrackingCaches();
@@ -7832,9 +8261,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     const effectiveOutputStyle = (reRouteOptions.isSwitch && window._currentRoundFrozenInput?.outputStyle)
       ? window._currentRoundFrozenInput.outputStyle
       : (localStorage.getItem('nanomesh_style') || 'concise');
-    const currentRoundIdx = reRouteOptions.isSwitch
-      ? (window.chatRoundIndex || 1)
-      : (++window.chatRoundIndex);
+    const currentRoundIdx = requestRoundIdx;
 
     // Build Unified Protocol Envelope
     const envelope = {
@@ -7957,7 +8384,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
       responseReceived = true;
       if (res.status === 403) {
-        rollbackStagedCanvasDraft();
+        rollbackTurnToPreFlight({ assistantId, restoreFrozenInput: true });
         window.showZeroBalanceModal();
         assistantRow.remove();
         sendBtn.disabled = false;
@@ -7965,7 +8392,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       }
 
       if (res.status === 429) {
-        rollbackStagedCanvasDraft();
+        rollbackTurnToPreFlight({ assistantId, restoreFrozenInput: true });
         const rateLimitData = await res.json().catch(() => ({}));
         const retryAfter = rateLimitData.retry_after || 5;
         if (typeof window.showRateLimitModal === 'function') {
@@ -7985,7 +8412,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       }
 
       if (res.status === 410) {
-        rollbackStagedCanvasDraft();
+        rollbackTurnToPreFlight({ assistantId, restoreFrozenInput: true });
         assistantRow.remove();
         sendBtn.disabled = false;
         localToast(isEn ? 'This conversation has been deleted.' : '该会话已被删除，无法继续提交。', 'warning');
@@ -8069,7 +8496,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         await resolveInterruptedRun(runRecoveryContext);
         return;
       }
-      rollbackTurnToPreFlight();
+      rollbackTurnToPreFlight({ assistantId, restoreFrozenInput: err.name === 'AbortError' });
       if (err.name !== 'AbortError' && window._currentRoundFrozenInput && assistantId === currentActiveAssistantId && window.currentRunningTemplateId) {
         window._currentRoundFrozenInput.failedAssistantId = assistantId;
       }
@@ -8228,7 +8655,9 @@ document.addEventListener('DOMContentLoaded', async () => {
             completedNode.was_failover = true;
           }
           if (Array.isArray(cb.outputs)) {
-            completedNode.actual_outputs = sanitizeNodeOutputFacts(cb.outputs).items || [];
+            const sanitizedOut = sanitizeNodeOutputFacts(cb.outputs);
+            completedNode.actual_outputs = sanitizedOut.items || [];
+            setNodeOmittedOutputsCount(completedNode, sanitizedOut.omittedCount);
           }
           const localExec = lookupBrowserLocalNodeExec({
             accountId: window.historyAccountId,
@@ -8239,11 +8668,23 @@ document.addEventListener('DOMContentLoaded', async () => {
           });
           if (localExec) {
             if (Array.isArray(localExec.actual_inputs)) {
-              completedNode.actual_inputs = localExec.actual_inputs;
+              const sanitizedIn = sanitizeNodeInputFacts(localExec.actual_inputs);
+              completedNode.actual_inputs = sanitizedIn.items || [];
+              setNodeOmittedInputsCount(
+                completedNode,
+                (Number(localExec.omitted_inputs_count) || 0) + sanitizedIn.omittedCount
+              );
+              completedNode.io_fact_source = 'actual';
+            } else if (!Array.isArray(completedNode.actual_inputs)) {
+              delete completedNode.actual_inputs;
+              setNodeOmittedInputsCount(completedNode, 0);
+              completedNode.io_fact_source = 'unknown';
             }
             if (typeof localExec.duration_ms === 'number' && Number.isFinite(localExec.duration_ms)) {
               completedNode.duration_ms = Math.round(localExec.duration_ms);
             }
+          } else if (!Array.isArray(completedNode.actual_inputs)) {
+            completedNode.io_fact_source = 'unknown';
           }
           const card = document.getElementById('dag-node-' + resolvedNodeId);
           if (card) {
@@ -8462,17 +8903,16 @@ document.addEventListener('DOMContentLoaded', async () => {
     } else if (event === 'clarification_required') {
       const isEn = getLocale() === 'en';
       window._isCurrentTurnClarification = true;
+      const stagedRawFiles = Array.isArray(window._currentStagedNewFiles) ? [...window._currentStagedNewFiles] : [];
       if (window._currentPreFlightSnapshot) {
         // Clarification ends this request without committing a conversation round.
-        window.chatRoundIndex = window._currentPreFlightSnapshot.chatRoundIndex;
-        if (window._currentPreFlightSnapshot.gitStateSnapshot) {
-          window.gitState = window._currentPreFlightSnapshot.gitStateSnapshot;
-        }
-        syncLegacyGlobalsFromGitState();
+        rollbackTurnToPreFlight({ assistantId, restoreFrozenInput: true });
+      } else {
+        window._activeRequestRoundIndex = null;
+        window._currentStagedNewFiles = [];
+        window._currentRoundGeneratedAssets = [];
       }
-      const stagedRawFiles = Array.isArray(window._currentStagedNewFiles) ? [...window._currentStagedNewFiles] : [];
-      window._currentStagedNewFiles = [];
-      window._currentRoundGeneratedAssets = [];
+      window._isCurrentTurnRolledBack = false;
       window._pendingClarificationContext = {
         originalPrompt: userPrompt,
         stagedFiles: stagedRawFiles
@@ -8560,7 +9000,12 @@ document.addEventListener('DOMContentLoaded', async () => {
       const targetNodeId = matchedNode ? (matchedNode.node_id || matchedNode.role_id) : (data.node_id || data.role_id);
       if (matchedNode) {
         if (Array.isArray(data.claimed_inputs)) {
-          matchedNode.claimed_inputs = sanitizeNodeInputFacts(data.claimed_inputs).items || [];
+          const sanitizedClaimed = sanitizeNodeInputFacts(data.claimed_inputs);
+          matchedNode.claimed_inputs = sanitizedClaimed.items || [];
+          matchedNode._claimed_omitted_inputs_count = sanitizedClaimed.omittedCount || 0;
+          if (!Array.isArray(matchedNode.actual_inputs)) {
+            setNodeOmittedInputsCount(matchedNode, sanitizedClaimed.omittedCount);
+          }
         }
         if (!matchedNode.io_fact_source) {
           matchedNode.io_fact_source = 'planned';
@@ -8642,7 +9087,12 @@ document.addEventListener('DOMContentLoaded', async () => {
         ? (matchedHandoverNode.node_id || matchedHandoverNode.role_id)
         : (data.node_id || roleId);
       if (matchedHandoverNode && Array.isArray(data.claimed_inputs)) {
-        matchedHandoverNode.claimed_inputs = sanitizeNodeInputFacts(data.claimed_inputs).items || [];
+        const sanitizedClaimed = sanitizeNodeInputFacts(data.claimed_inputs);
+        matchedHandoverNode.claimed_inputs = sanitizedClaimed.items || [];
+        matchedHandoverNode._claimed_omitted_inputs_count = sanitizedClaimed.omittedCount || 0;
+        if (!Array.isArray(matchedHandoverNode.actual_inputs)) {
+          setNodeOmittedInputsCount(matchedHandoverNode, sanitizedClaimed.omittedCount);
+        }
         if (!matchedHandoverNode.io_fact_source) {
           matchedHandoverNode.io_fact_source = 'planned';
         }
@@ -9076,7 +9526,9 @@ document.addEventListener('DOMContentLoaded', async () => {
                   }, assistantId, userPrompt);
                 } catch (err) { worker.onerror(err); return; }
               }
-              const browserActualInputs = buildBrowserActualInputs(data, msg.actual_input_channels);
+              const browserActualResult = buildBrowserActualInputsResult(data, msg.actual_input_channels);
+              const browserActualInputs = browserActualResult ? browserActualResult.items : undefined;
+              const browserOmittedInputs = browserActualResult ? browserActualResult.omittedCount : 0;
               recordBrowserLocalNodeExec({
                 accountId: window.historyAccountId,
                 sessionId: window.chatSessionId,
@@ -9084,6 +9536,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                 nodeId: targetNodeId,
                 handshakeId: data.handshake_id || '',
                 actual_inputs: browserActualInputs,
+                omitted_inputs_count: browserOmittedInputs,
                 duration_ms: msg.duration_ms,
                 model_id: data.model_id,
                 model_name: data.model_name,
@@ -9092,7 +9545,6 @@ document.addEventListener('DOMContentLoaded', async () => {
               if (isTailNode && matchedHandoverNode) {
                 matchedHandoverNode.exec_mode = 'browser';
                 matchedHandoverNode.duration_ms = typeof msg.duration_ms === 'number' ? Math.round(msg.duration_ms) : matchedHandoverNode.duration_ms;
-                matchedHandoverNode.io_fact_source = 'actual';
                 if (data.was_failover) matchedHandoverNode.was_failover = true;
                 if (data.model_id) {
                   matchedHandoverNode.selected_model = {
@@ -9104,23 +9556,34 @@ document.addEventListener('DOMContentLoaded', async () => {
                 }
                 if (browserActualInputs !== undefined) {
                   matchedHandoverNode.actual_inputs = browserActualInputs;
+                  setNodeOmittedInputsCount(matchedHandoverNode, browserOmittedInputs);
+                  matchedHandoverNode.io_fact_source = 'actual';
+                } else {
+                  delete matchedHandoverNode.actual_inputs;
+                  setNodeOmittedInputsCount(matchedHandoverNode, 0);
+                  matchedHandoverNode.io_fact_source = 'unknown';
                 }
                 if (outputAssetId && msg.outputModality) {
-                  matchedHandoverNode.actual_outputs = sanitizeNodeOutputFacts([{
+                  const sanitizedOut = sanitizeNodeOutputFacts([{
                     producer_node_id: targetNodeId,
                     kind: msg.outputModality,
                     asset_id: outputAssetId,
                     filename: outputFilename,
                     modality: msg.outputModality,
                     status: 'local_uploaded'
-                  }]).items || [];
+                  }]);
+                  matchedHandoverNode.actual_outputs = sanitizedOut.items || [];
+                  setNodeOmittedOutputsCount(matchedHandoverNode, sanitizedOut.omittedCount);
                 } else if (String(msg.output || '').trim()) {
-                  matchedHandoverNode.actual_outputs = sanitizeNodeOutputFacts([{
+                  const sanitizedOut = sanitizeNodeOutputFacts([{
                     producer_node_id: targetNodeId,
                     kind: 'text'
-                  }]).items || [];
+                  }]);
+                  matchedHandoverNode.actual_outputs = sanitizedOut.items || [];
+                  setNodeOmittedOutputsCount(matchedHandoverNode, sanitizedOut.omittedCount);
                 } else {
                   matchedHandoverNode.actual_outputs = [];
+                  setNodeOmittedOutputsCount(matchedHandoverNode, 0);
                 }
               }
               // Complete execution
@@ -9260,6 +9723,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                   }
                   window._currentStagedNewFiles = [];
                   commitStagedCanvasDraft(activeDagNodes);
+                  window._currentPreFlightSnapshot = null;
                   const hydrated = serverSnap ? hydrateGitStateFromServer(serverSnap) : false;
                   if (!hydrated) {
                     if (isReRun) {
@@ -9268,6 +9732,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                       commitTurnTransaction({ runId: serverRunId, revision: committedRev, userPrompt: promptText, finalOutput: fullText, trace: window._pendingRoundTrace });
                     }
                   }
+                  window._activeRequestRoundIndex = null;
                   const actionsEl = document.getElementById('actions-' + assistantId);
                   if (actionsEl) {
                     actionsEl.style.display = 'flex';
@@ -9588,7 +10053,7 @@ document.addEventListener('DOMContentLoaded', async () => {
           r2_key: r2Key,
           sourceDigest: `${assetId}-${data.file_size || 0}`,
           origin: 'generated',
-          introducedRound: window.chatRoundIndex || 1,
+          introducedRound: window._activeRequestRoundIndex || window._lastChatEnvelope?.round_index || ((window.chatRoundIndex || 0) + 1),
           isNew: false
         });
       }
@@ -9723,10 +10188,20 @@ document.addEventListener('DOMContentLoaded', async () => {
           };
         }
         if (Array.isArray(data.actual_inputs)) {
-          completedNode.actual_inputs = sanitizeNodeInputFacts(data.actual_inputs).items || [];
+          const sanitizedIn = sanitizeNodeInputFacts(data.actual_inputs);
+          completedNode.actual_inputs = sanitizedIn.items || [];
+          const incomingOmittedIn = Number.isFinite(Number(data.omitted_inputs_count)) && Number(data.omitted_inputs_count) > 0
+            ? Math.floor(Number(data.omitted_inputs_count))
+            : 0;
+          setNodeOmittedInputsCount(completedNode, incomingOmittedIn + sanitizedIn.omittedCount);
         }
         if (Array.isArray(data.actual_outputs)) {
-          completedNode.actual_outputs = sanitizeNodeOutputFacts(data.actual_outputs).items || [];
+          const sanitizedOut = sanitizeNodeOutputFacts(data.actual_outputs);
+          completedNode.actual_outputs = sanitizedOut.items || [];
+          const incomingOmittedOut = Number.isFinite(Number(data.omitted_outputs_count)) && Number(data.omitted_outputs_count) > 0
+            ? Math.floor(Number(data.omitted_outputs_count))
+            : 0;
+          setNodeOmittedOutputsCount(completedNode, incomingOmittedOut + sanitizedOut.omittedCount);
         }
         completedNode.io_fact_source =
           Array.isArray(data.actual_inputs) || Array.isArray(data.actual_outputs)
@@ -9775,6 +10250,8 @@ document.addEventListener('DOMContentLoaded', async () => {
         // Clear tentative facts from the failed candidate without touching completed upstream nodes.
         delete targetNode.actual_inputs;
         delete targetNode.actual_outputs;
+        setNodeOmittedOutputsCount(targetNode, 0);
+        setNodeOmittedInputsCount(targetNode, targetNode._claimed_omitted_inputs_count || 0);
         targetNode.io_fact_source = targetNode.claimed_inputs ? 'planned' : undefined;
         if (data.fallback_model_id) {
           targetNode.selected_model = {
@@ -10010,6 +10487,8 @@ document.addEventListener('DOMContentLoaded', async () => {
       streamingTextBuffers.delete(assistantId);
 
       if (isFastFailed) {
+        const failedAssistantEl = document.getElementById(assistantId);
+        if (failedAssistantEl) failedAssistantEl.dataset.failed = '1';
         rollbackTurnToPreFlight();
         window.lastHadMedia = (window.sessionAssets || []).some(a => {
           const m = a.modality || (a.type && a.type.startsWith('image/') ? 'image' : (a.type && a.type.startsWith('audio/') ? 'audio' : ''));
@@ -10099,6 +10578,8 @@ document.addEventListener('DOMContentLoaded', async () => {
                   window._currentRoundFrozenInput.candidateRevision = null;
                 }
                 if (snap) hydrateGitStateFromServer(snap);
+                window._currentPreFlightSnapshot = null;
+                window._activeRequestRoundIndex = null;
                 if (retryCanvas) {
                   window.currentRunningTemplateObj = retryCanvas.template;
                   window.currentRunningTemplateId = retryCanvas.template?.template_id || null;
@@ -10213,6 +10694,8 @@ document.addEventListener('DOMContentLoaded', async () => {
         window._currentStagedNewFiles = [];
         if (data.authoritative_git_state) {
           hydrateGitStateFromServer(data.authoritative_git_state);
+          window._currentPreFlightSnapshot = null;
+          window._activeRequestRoundIndex = null;
         } else if (isReRun) {
           recordCanvasRevisionUpdate({
             baseRunId,
@@ -10249,8 +10732,10 @@ document.addEventListener('DOMContentLoaded', async () => {
       });
     } else if (event === 'dag_error') {
       if (!isMatchingActiveRunEvent(data, assistantId)) return;
+      const failedAssistantEl = document.getElementById(assistantId);
+      if (failedAssistantEl) failedAssistantEl.dataset.failed = '1';
       clearBrowserLocalNodeExecCache();
-      rollbackTurnToPreFlight();
+      rollbackTurnToPreFlight({ assistantId });
       if (window._currentRoundFrozenInput && assistantId === currentActiveAssistantId) {
         window._currentRoundFrozenInput.failedAssistantId = assistantId;
       }
