@@ -321,14 +321,11 @@ export function resolveCommitHistoryRuns(commit, cache) {
     return a.timestamp - b.timestamp;
   });
 
-  // Exact match: non-failed run with targetRevision (prefer normal/cloud copy over conflict_local).
-  const exactNormalOrCloud = candidates.find(
-    (c) => !c.failed && c.revision === targetRevision && !c.isConflictLocal
-  );
-  const exactLocalConflict = candidates.find(
-    (c) => !c.failed && c.revision === targetRevision && c.isConflictLocal
-  );
-  const exactMatch = exactNormalOrCloud || exactLocalConflict || null;
+  // A legacy row position identifies a message for display, not a run.
+  const matches = candidates.filter((c) => !c.failed && c.revision === targetRevision);
+  const identified = matches.filter((c) => c.runId);
+  const exactMatch = identified.find((c) => !c.isConflictLocal) || identified[0] ||
+    (matches.length === 1 && cache.nextBefore == null ? matches[0] : null);
 
   const successfulCandidates = candidates.filter((c) => !c.failed);
   const latestSuccessfulRun =

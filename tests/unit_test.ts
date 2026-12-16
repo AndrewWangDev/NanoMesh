@@ -3425,6 +3425,9 @@ async function runUnitTests() {
     "CommitNode parents must NEVER contain a self-loop"
   );
   // CROSS_FUSION on main using branch_b asset MUST NOT merge cmt_b1 into parents[]
+  mockWin._activeRequestRoundIndex = 3;
+  mockWin._currentStagedNewFiles = [{ assetId: "fresh_upload" }];
+  mockWin._currentRoundGeneratedAssets = [{ assetId: "fresh_image" }];
   gitCtx.commitTurnTransaction({
     runId: "cmt_a2_fusion",
     userPrompt: "结合方案B更新海报A",
@@ -3441,6 +3444,9 @@ async function runUnitTests() {
     ["cmt_a1"],
     "CROSS_FUSION commit must keep single target-branch parent and NEVER merge source branch head into parents[]"
   );
+  assert.equal(mockWin.gitState.commits.cmt_a2_fusion.round_index, 3);
+  assert.equal(mockWin.gitState.assetVault.fresh_image.introducedRound, 3);
+  assert.equal(mockWin.gitState.assetVault.fresh_upload.introducedRound, 3);
   assert.equal(
     mockWin.gitState.commits.cmt_a2_fusion.source_refs?.[0]?.branch_id,
     "branch_b",
@@ -3882,6 +3888,8 @@ async function runUnitTests() {
       sanitizeNodeForHistory,
       computeConfirmedSessionRoundIndex,
       locateCommitMessageInStream,
+      fetchHistoryPage,
+      findMessageAssetCard,
       syncHistoryStreamFromCache,
       confirmCommittedMediaForRun,
       recordBrowserLocalNodeExec,
@@ -10167,6 +10175,24 @@ async function runUnitTests() {
 
     // Target revision = 2: picks exact v2 cloud as defaultRun, keeps local conflict + failed v3
     const resV2 = resolveCommitHistoryRuns({ commitId: "commit-r1", revision: 2 }, cache);
+    const oldCommit = { commitId: "old", revision: 2 };
+    const oldRow = { baseRunId: "old", revision: 2, historyLegacyKey: "-1" };
+    const oldCache = { rounds: [oldRow], nextBefore: null };
+    assert.equal(resolveCommitHistoryRuns(oldCommit, oldCache).defaultRun?.round, oldRow);
+    assert.equal(
+      resolveCommitHistoryRuns(oldCommit, { ...oldCache, nextBefore: "older" }).defaultRun,
+      null
+    );
+    const ambiguous = [oldRow, { ...oldRow, historyLegacyKey: "-2", assistantOutput: "other" }];
+    const legacyResult = resolveCommitHistoryRuns(oldCommit, { rounds: ambiguous });
+    assert.equal(legacyResult.defaultRun, null);
+    assert.equal(legacyResult.candidates.length, 2);
+    assert.equal(
+      resolveCommitHistoryRuns(oldCommit, {
+        rounds: [...ambiguous, { ...oldRow, runId: "actual" }]
+      }).defaultRun?.runId,
+      "actual"
+    );
     assert.equal(resV2.missingExactRevision, false);
     assert.equal(resV2.defaultRun?.runId, "run-r1-v2");
     assert.equal(resV2.defaultRun?.isConflictCloud, true);
@@ -11095,6 +11121,19 @@ async function runUnitTests() {
       `Full disambiguating suffix must be preserved: ${trunc1}`
     );
     assert.notEqual(trunc0, trunc1);
+    const longIds = ["d", "e"].map((end) => ({
+      ...same6Facts[0],
+      asset_id: "310dec57-17c0-43c7-a057-75cb62587d1" + end
+    }));
+    const labels = dagEdgesModB6.disambiguateEdgeFacts(longIds).map((fact: any) => {
+      const edge = { facts: [fact], state: "completed" };
+      const pill = dagEdgesModB6.formatEdgeLabelSummary(edge, { compact: true });
+      assert.ok(pill.tag.length <= 7);
+      assert.ok(dagEdgesModB6.formatEdgeTooltipSummary(edge).includes(fact.asset_id));
+      return pill.tag;
+    });
+    assert.equal(new Set(labels).size, 2);
+    assert.equal(new Set(dis12.map((fact: any) => fact.pillId)).size, 3);
 
     // 36.4 Issues 2 & 3: Git tree locates latest successful rev, History DAG cache reused with 0 duplicate fetches
     const prevFetchB6 = customFetchHandler;
@@ -11258,6 +11297,18 @@ async function runUnitTests() {
         false,
         "When authoritative commit is rev 2 and only rev 1 exists, locate must NOT highlight rev 1"
       );
+      const page = () => testApi.fetchHistoryPage("u_vm", sessLoc, "cursor");
+      await Promise.all([page(), page(), testApi.fetchHistoryPage("other", sessLoc, "cursor")]);
+      assert.equal(locateFetchCount, 2);
+      await page();
+      assert.equal(locateFetchCount, 3, "Settled requests must leave the in-flight map");
+      const oldCard = { dataset: { assetId: "old-upload" } };
+      const uploader = { dataset: { runId: "r1" }, querySelectorAll: () => [oldCard] };
+      const flow = { querySelectorAll: () => [uploader] };
+      const target = { dataset: { runId: "r3", baseRunId: "r2" }, querySelectorAll: () => [] };
+      assert.equal(testApi.findMessageAssetCard(flow, target, "old-upload", true), null);
+      target.dataset.baseRunId = "r1";
+      assert.equal(testApi.findMessageAssetCard(flow, target, "old-upload", true), oldCard);
     } finally {
       flowElB6.querySelector = origFlowQs;
       flowElB6.querySelectorAll = origFlowQsa;
@@ -11653,6 +11704,7 @@ async function runUnitTests() {
         },
         img_c2_v1: {
           assetId: "img_c2_v1",
+          introducedCommitId: "c2",
           filename: "render_v1.png",
           modality: "image",
           origin: "generated",
@@ -11660,6 +11712,7 @@ async function runUnitTests() {
         },
         img_c2_v2: {
           assetId: "img_c2_v2",
+          introducedCommitId: "c2",
           filename: "render_v2.png",
           modality: "image",
           origin: "generated",
@@ -11791,6 +11844,16 @@ async function runUnitTests() {
     // Multi-revision v1 vs v2 separation
     const recV1 = catalog37.byId.get("img_c2_v1");
     const recV2 = catalog37.byId.get("img_c2_v2");
+    assert.equal(recV1.originCommit.revision, 1);
+    assert.equal(recV1.originCommit.runId, "run_c2_v1");
+    assert.equal(recV2.originCommit.revision, 2);
+    assert.equal(recV2.originCommit.runId, "run_c2_v2");
+    const noRuns = buildSessionAssetCatalog(gs37, null);
+    assert.equal(noRuns.byId.get("img_c2_v1").originCommit.revision, null);
+    const noMedia = buildSessionAssetCatalog(gs37, histCache37, {
+      mediaByRun: { run_c2_v1: [] }
+    });
+    assert.equal(noMedia.byId.get("img_c2_v1").originCommit.revision, null);
     assert.equal(recV1.usages.length, 1);
     assert.equal(recV1.usages[0].runId, "run_c2_v1");
     assert.equal(recV1.usages[0].revision, 1);

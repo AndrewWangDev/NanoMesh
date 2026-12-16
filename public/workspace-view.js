@@ -717,6 +717,7 @@ export function createWorkspaceView(t, redrawWorkflow, closeInspector, callbacks
     if (targetMode === 'history_dag' && !historyPanel) return;
 
     const prevMode = viewMode;
+    if (targetMode !== prevMode) callbacks?.onNavigationChange?.();
     if (targetMode !== 'workflow') closeInspector();
     if (prevMode === 'history_dag' && targetMode !== 'history_dag') {
       if (typeof callbacks?.onExitHistoryDag === 'function') {
@@ -837,6 +838,7 @@ export function createWorkspaceView(t, redrawWorkflow, closeInspector, callbacks
   function selectCommit(commitId, options = {}) {
     if (!commitId || !lastModel.rowById.has(commitId)) return;
     const prevCommitId = selectedCommitId;
+    if (commitId !== prevCommitId) callbacks?.onNavigationChange?.();
     selectedCommitId = commitId;
     if (options.followCurrent === true) {
       followCurrent = true;
@@ -1676,6 +1678,7 @@ export function createWorkspaceView(t, redrawWorkflow, closeInspector, callbacks
       (model.rows.length > 0 ? model.rows[model.rows.length - 1].commitId : null);
     const hasSelected = Boolean(selectedCommitId && model.rowById.has(selectedCommitId));
     if (followCurrent || !hasSelected) {
+      if (selectedCommitId !== defaultCommitId) callbacks?.onNavigationChange?.();
       selectedCommitId = defaultCommitId;
       followCurrent = true;
     }

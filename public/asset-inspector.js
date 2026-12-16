@@ -481,6 +481,21 @@ export function buildSessionAssetCatalog(gs, historyCache, liveContext = {}) {
     }
   }
 
+  function generatedIdsForRun(candidate) {
+    const round = candidate?.round;
+    if (!round || candidate.failed) return new Set();
+    const ids = liveContext.mediaByRun?.[candidate.runId];
+    // An empty server entry explicitly confirms that this run produced no media.
+    if (Array.isArray(ids)) return new Set(ids);
+    const result = new Set([...safeArray(round.generatedAssetIds), ...safeArray(round.generatedImageIds)]);
+    for (const node of safeArray(round.nodes)) {
+      for (const fact of safeArray(node?.actual_outputs)) {
+        if (fact?.asset_id && (!fact.status || fact.status === 'committed')) result.add(fact.asset_id);
+      }
+    }
+    return result;
+  }
+
   // 5. Walk authoritative commits to build cross-commit timeline
   for (const cid of orderedCommitIds) {
     const commit = commits[cid];
@@ -575,16 +590,7 @@ export function buildSessionAssetCatalog(gs, historyCache, liveContext = {}) {
       }
     }
 
-    // Also include assets only recorded in the matched run's nodes (e.g. revision-scoped outputs)
-    if (matchedRound && Array.isArray(matchedRound.nodes)) {
-      for (const node of matchedRound.nodes) {
-        for (const f of safeArray(node?.actual_outputs)) {
-          if (f?.asset_id && !rolesByAsset.has(f.asset_id)) {
-            addRole(f.asset_id, 'generated');
-          }
-        }
-      }
-    }
+    for (const aid of generatedIdsForRun(resolution?.defaultRun)) addRole(aid, 'generated');
 
     for (const [aid, roleSet] of rolesByAsset.entries()) {
       const rec = records.get(aid);
@@ -618,20 +624,7 @@ export function buildSessionAssetCatalog(gs, historyCache, liveContext = {}) {
         if (!revRunId || revRunId === defaultRunId || seenRevRuns.has(revRunId)) continue;
         seenRevRuns.add(revRunId);
 
-        const revAssetIds = new Set();
-        for (const aid of safeArray(cand.round.generatedAssetIds)) {
-          if (typeof aid === 'string' && aid.trim()) revAssetIds.add(aid.trim());
-        }
-        for (const aid of safeArray(cand.round.generatedImageIds)) {
-          if (typeof aid === 'string' && aid.trim()) revAssetIds.add(aid.trim());
-        }
-        for (const node of safeArray(cand.round.nodes)) {
-          for (const f of safeArray(node?.actual_outputs)) {
-            if (f?.asset_id && typeof f.asset_id === 'string') revAssetIds.add(f.asset_id.trim());
-          }
-        }
-
-        for (const aid of revAssetIds) {
+        for (const aid of generatedIdsForRun(cand)) {
           const rec = ensureRecord(aid);
           if (!rec) continue;
           if (rec.origin === 'unknown') rec.origin = 'generated';
@@ -670,6 +663,24 @@ export function buildSessionAssetCatalog(gs, historyCache, liveContext = {}) {
         }
       }
     }
+  }
+
+  // The vault identifies the commit shared by all revisions. Its current
+  // revision alone cannot establish which run created a particular image.
+  for (const rec of records.values()) {
+    if (!rec.originCommit || rec.origin !== 'generated') continue;
+    const origin = rec.originCommit;
+    const producers = rec.usages.filter(u =>
+      u.commitId === origin.commitId && u.runId && u.roles.includes('generated'));
+    const producer = producers.length === 1 ? producers[0] : null;
+    const commit = commits[origin.commitId];
+    const confirmedLatest = !producers.length && safeArray(commit?.generated_asset_ids).includes(rec.assetId);
+    rec.originCommit = {
+      ...origin,
+      revision: producer?.revision ?? (confirmedLatest ? Number(commit.revision) || 1 : null),
+      runId: producer?.runId || null,
+      candidateKey: producer?.candidateKey || null
+    };
   }
 
   // 6. Populate liveUsages for active DAG nodes

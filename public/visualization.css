@@ -826,6 +826,16 @@
   transition: border-color 0.16s ease, background-color 0.16s ease, box-shadow 0.16s ease, transform 0.16s ease;
 }
 
+.dag-edge-caption {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.dag-edge-asset-id {
+  flex: none;
+}
+
 .dag-edge-pill:hover,
 .dag-edge-pill.is-active {
   border-color: #818cf8;
@@ -1613,7 +1623,7 @@
 }
 
 /* =========================================================================
-   Batch 6: Asset Detail Drawer & Four-Surface Bidirectional Linkage
+   Asset Detail Drawer & Cross-View Navigation
    ========================================================================= */
 
 .asset-detail-drawer {
@@ -2126,7 +2136,7 @@
   color: var(--text-secondary, #64748b);
 }
 
-/* Light theme overrides for Batch 6 */
+/* Light theme overrides for the asset drawer */
 [data-theme='light'] .asset-detail-drawer {
   background: rgba(255, 255, 255, 0.97);
   color: #0f172a;

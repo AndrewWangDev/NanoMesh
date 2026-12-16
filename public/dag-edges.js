@@ -184,6 +184,23 @@ function computeUniqueAssetPrefixes(idSet, minLen = 6) {
   return prefixById;
 }
 
+// Keep the differing part visible even on a compact arrow. If several IDs
+// share both ends, use their stable order within this filename group.
+function compactAssetIds(prefixes) {
+  const labels = new Map();
+  const seen = new Set();
+  for (const [id, prefix] of prefixes) {
+    const chars = Array.from(prefix);
+    const label = chars.length <= 6 ? prefix : chars.slice(0, 3).join('') + '…' + chars.slice(-2).join('');
+    if (seen.has(label)) {
+      return new Map([...prefixes.keys()].sort().map((key, i) => [key, String(i + 1)]));
+    }
+    seen.add(label);
+    labels.set(id, label);
+  }
+  return labels;
+}
+
 export function disambiguateEdgeFacts(facts, sharedAssetIdsByName = null) {
   if (!Array.isArray(facts) || facts.length === 0) return [];
   const assetIdsByName = sharedAssetIdsByName instanceof Map ? sharedAssetIdsByName : new Map();
@@ -199,21 +216,24 @@ export function disambiguateEdgeFacts(facts, sharedAssetIdsByName = null) {
   const prefixMapsByName = new Map();
   for (const [name, idSet] of assetIdsByName.entries()) {
     if (idSet && idSet.size > 1) {
-      prefixMapsByName.set(name, computeUniqueAssetPrefixes(idSet, 6));
+      const prefixes = computeUniqueAssetPrefixes(idSet, 6);
+      prefixMapsByName.set(name, { prefixes, compact: compactAssetIds(prefixes) });
     }
   }
   return facts.map((fact) => {
     if (!fact?.filename) return { ...fact };
     const prefixMap = prefixMapsByName.get(fact.filename);
     if (prefixMap && fact.asset_id) {
-      const suffix = prefixMap.get(fact.asset_id) || fact.asset_id.slice(0, 6);
+      const suffix = prefixMap.prefixes.get(fact.asset_id) || fact.asset_id.slice(0, 6);
       return {
         ...fact,
+        pillId: prefixMap.compact.get(fact.asset_id),
         displayName: `${fact.filename} #${suffix}`
       };
     }
     return {
       ...fact,
+      pillId: undefined,
       displayName: fact.filename
     };
   });
@@ -838,6 +858,14 @@ export function formatEdgeLabelSummary(edge, options = {}) {
     const rawName = f.displayName || f.filename || '';
     const shortName = truncatePillFilename(rawName, compact ? 9 : 14);
     const historyPrefix = f.isHistory && !compact ? '🕒 ' : '';
+    if (f.pillId) {
+      const name = truncatePillFilename(f.filename, 9);
+      const status = isDelivery && f.status ? mediaStatusShortText(f.status, isEn) : '';
+      const caption = compact ? icon : `${historyPrefix}${icon} ${status || name}`;
+      const tag = `#${f.pillId}${omittedSuffix}`;
+      const text = `${caption} ${tag}`;
+      return { text, tone, caption, tag, ariaLabel: text };
+    }
 
     if (isDelivery && (f.kind === 'image' || f.kind === 'audio')) {
       const statusText = mediaStatusShortText(f.status, isEn);
