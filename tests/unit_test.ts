@@ -3827,6 +3827,7 @@ async function runUnitTests() {
   const workspaceJs = fs.readFileSync(path.resolve("public/workspace-view.js"), "utf8");
   const dagEdgesJsForVm = fs.readFileSync(path.resolve("public/dag-edges.js"), "utf8");
   const historyDagJsForVm = fs.readFileSync(path.resolve("public/history-dag.js"), "utf8");
+  const assetInspectorJsForVm = fs.readFileSync(path.resolve("public/asset-inspector.js"), "utf8");
   const rechargeSplitIdx = appJsRaw.indexOf("// --- Recharge & Redeem Modal Logic ---");
   assert.ok(rechargeSplitIdx > 0);
   const appJsMain = appJsRaw
@@ -3837,6 +3838,7 @@ async function runUnitTests() {
       /import \{ createWorkspaceView \} from [^;]+;/,
       workspaceJs
         .replace(/import\s*\{[\s\S]*?\}\s*from\s*['"]\.\/history-dag\.js[^'"]*['"];?/, "")
+        .replace(/import\s*\{[\s\S]*?\}\s*from\s*['"]\.\/asset-inspector\.js[^'"]*['"];?/, "")
         .replace(/^export /gm, "")
     )
     .replace(
@@ -3846,6 +3848,12 @@ async function runUnitTests() {
     .replace(
       /import\s*\{[\s\S]*?\}\s*from\s*['"]\.\/history-dag\.js[^'"]*['"];?/,
       historyDagJsForVm.replace(/^export /gm, "")
+    )
+    .replace(
+      /import\s*\{[\s\S]*?\}\s*from\s*['"]\.\/asset-inspector\.js[^'"]*['"];?/,
+      assetInspectorJsForVm
+        .replace(/import\s*\{[\s\S]*?\}\s*from\s*['"]\.\/history-dag\.js[^'"]*['"];?/, "")
+        .replace(/^export /gm, "")
     )
     .replace(
       "document.addEventListener('DOMContentLoaded', async () => {",
@@ -3914,7 +3922,34 @@ async function runUnitTests() {
       getFirstSavedRoundCacheSize: () => _firstSavedRoundCache.size,
       getBrowserLocalNodeExecCacheSize: () => _browserLocalNodeExecCache.size,
       getActiveDagNodes: () => activeDagNodes,
-      setActiveDagNodes: (nodes) => { activeDagNodes = nodes; }
+      setActiveDagNodes: (nodes) => { activeDagNodes = nodes; },
+      openAssetDetailDrawer,
+      openHistoryNodeAssetDrawer,
+      closeAssetDetailDrawer,
+      clearAllAssetHighlights,
+      getCurrentAssetCatalog,
+      getAssetInspectorState: () => ({ ...assetInspectorState }),
+      locateAssetInMessageStream,
+      getFullBusinessInvariantSnapshot: () => ({
+        activeBranchId: window.gitState?.activeBranchId ?? null,
+        commitOrder: JSON.parse(JSON.stringify(window.gitState?.commitOrder || [])),
+        chatRoundIndex: window.chatRoundIndex ?? 0,
+        lastRoundSummary: window.lastRoundSummary ?? null,
+        currentDagBaseSummary: window.currentDagBaseSummary ?? null,
+        frozen: JSON.parse(JSON.stringify(window._currentRoundFrozenInput ?? null)),
+        isWorkflowExecuting: Boolean(isWorkflowExecuting),
+        activeChosenRoleModels: JSON.parse(JSON.stringify(window.activeChosenRoleModels || {})),
+        activeCustomRolePrompts: JSON.parse(JSON.stringify(window.activeCustomRolePrompts || {})),
+        pendingModifiedRoleIds: JSON.parse(JSON.stringify(window.pendingModifiedRoleIds ? Array.from(window.pendingModifiedRoleIds) : [])),
+        stagedDraft: JSON.parse(JSON.stringify(window._stagedCanvasDraft ?? null)),
+        activeDagRunId: window._activeDagRunId ?? null,
+        chatSessionId: window.chatSessionId ?? null
+      }),
+      setHistoryDagSurfaceForTest: (nodes, commitId, activeRunId) => {
+        historyDagSurface.nodes = nodes || [];
+        historyDagSurface.commitId = commitId || null;
+        historyDagSurface.activeRunId = activeRunId || null;
+      }
     };
     user = { user_id: 'u_vm', username: 'VMUser', credits: 100 };
     // Passkey Add Button`
@@ -6530,7 +6565,10 @@ async function runUnitTests() {
       freshAppJs.includes(`./workspace-view.js?v=${appAssetVersion}`) &&
       freshAppJs.includes(`./dag-edges.js?v=${appAssetVersion}`) &&
       freshAppJs.includes(`./history-dag.js?v=${appAssetVersion}`) &&
+      freshAppJs.includes(`./asset-inspector.js?v=${appAssetVersion}`) &&
       workspaceJs.includes(`./history-dag.js?v=${appAssetVersion}`) &&
+      workspaceJs.includes(`./asset-inspector.js?v=${appAssetVersion}`) &&
+      assetInspectorJsForVm.includes(`./history-dag.js?v=${appAssetVersion}`) &&
       indexHtmlSrc.includes(`/i18n-init.js?v=${appAssetVersion}`) &&
       loginHtmlSrc.includes(`/auth.js?v=${appAssetVersion}`) &&
       loginHtmlSrc.includes(`/i18n-init.js?v=${appAssetVersion}`) &&
@@ -8763,8 +8801,11 @@ async function runUnitTests() {
       createElementNS: (_ns: string, tag: string) => createRichNode(tag)
     };
     const treeModule = vm.runInNewContext(
-      `${historyDagJsForVm.replace(/^export /gm, "")}\n${wsSource
+      `${historyDagJsForVm.replace(/^export /gm, "")}\n${assetInspectorJsForVm
         .replace(/import\s*\{[\s\S]*?\}\s*from\s*['"]\.\/history-dag\.js[^'"]*['"];?/, "")
+        .replace(/^export /gm, "")}\n${wsSource
+        .replace(/import\s*\{[\s\S]*?\}\s*from\s*['"]\.\/history-dag\.js[^'"]*['"];?/, "")
+        .replace(/import\s*\{[\s\S]*?\}\s*from\s*['"]\.\/asset-inspector\.js[^'"]*['"];?/, "")
         .replace(/^export /gm, "")}\n({ buildSessionTreeModel, createWorkspaceView });`,
       {
         document: treeDoc,
@@ -11459,8 +11500,539 @@ async function runUnitTests() {
     "  ✓ Suite 36 (Workbench Visualization & Multi-Round 6-Fix Regressions: Browser Actual IO, Locate Latest Rev & Cache Reuse, Omitted Counts, Adaptive Asset Prefix & Round Index Continuity): PASSED"
   );
 
+  // =========================================================================
+  // Suite 37: Asset Details, Disambiguation & Cross-View Bidirectional Linkage
+  // =========================================================================
+  console.log(
+    "\n[Suite 37] Testing Asset Inspector Catalog, Authorized URL Guard, Surface Hits & Bidirectional Linkage..."
+  );
+  {
+    // 37.1 Static hygiene: zero innerHTML in public/asset-inspector.js & symmetric workspace.asset.* i18n keys
+    assert.equal(
+      assetInspectorJsForVm.includes("innerHTML"),
+      false,
+      "public/asset-inspector.js must never use innerHTML"
+    );
+    const assetI18nZh = [...seenI18n.zh].filter((k) => k.startsWith("workspace.asset."));
+    const assetI18nEn = [...seenI18n.en].filter((k) => k.startsWith("workspace.asset."));
+    assert.ok(
+      assetI18nZh.length >= 40,
+      `Expected >= 40 workspace.asset.* zh keys, got ${assetI18nZh.length}`
+    );
+    assert.deepEqual(
+      assetI18nZh.sort(),
+      assetI18nEn.sort(),
+      "workspace.asset.* keys must match 1:1 between zh and en"
+    );
+
+    const assetInspectorMod = vm.runInNewContext(
+      `${historyDagJsForVm.replace(/^export /gm, "")}\n${assetInspectorJsForVm
+        .replace(/import\s*\{[\s\S]*?\}\s*from\s*['"]\.\/history-dag\.js[^'"]*['"];?/, "")
+        .replace(
+          /^export /gm,
+          ""
+        )}\n({ computeSessionAssetPrefixes, isSafeLocalPreviewUrl, resolveAuthorizedAssetUrl, buildSessionAssetCatalog, computeSurfaceAssetHits, collectNodeAssetSummary });`,
+      {}
+    );
+    const {
+      computeSessionAssetPrefixes,
+      isSafeLocalPreviewUrl,
+      resolveAuthorizedAssetUrl,
+      buildSessionAssetCatalog,
+      computeSurfaceAssetHits,
+      collectNodeAssetSummary
+    } = assetInspectorMod;
+
+    // 37.2 computeSessionAssetPrefixes: minimal unique prefix when 6-char prefix collides
+    const prefixes = computeSessionAssetPrefixes(
+      [
+        { assetId: "abcdef1100", filename: "photo.png" },
+        { assetId: "abcdef2200", filename: "photo.png" },
+        { assetId: "unique9999", filename: "report.pdf" }
+      ],
+      6
+    );
+    assert.equal(prefixes.get("abcdef1100"), "abcdef1", "Colliding 6-char prefix must expand to 7");
+    assert.equal(prefixes.get("abcdef2200"), "abcdef2", "Colliding 6-char prefix must expand to 7");
+    assert.equal(prefixes.has("unique9999"), false, "Non-colliding filename gets no prefix");
+
+    // 37.3 isSafeLocalPreviewUrl & resolveAuthorizedAssetUrl (cross-account & XSS URL isolation)
+    assert.equal(isSafeLocalPreviewUrl("blob:http://127.0.0.1/abc-123"), true);
+    assert.equal(isSafeLocalPreviewUrl("data:image/png;base64,iVBORw0KGgo="), true);
+    assert.equal(isSafeLocalPreviewUrl("data:audio/wav;base64,UklGRg=="), true);
+    assert.equal(
+      isSafeLocalPreviewUrl("data:image/svg+xml;base64,PHN2Zy8+"),
+      false,
+      "SVG data URLs must be rejected"
+    );
+    assert.equal(isSafeLocalPreviewUrl("javascript:alert(1)"), false);
+    assert.equal(isSafeLocalPreviewUrl("https://evil.example/img.png"), false);
+
+    assert.equal(
+      resolveAuthorizedAssetUrl({ r2Key: "tmp/u_alice/s1/a.png" }, "u_alice"),
+      "/api/asset?key=tmp%2Fu_alice%2Fs1%2Fa.png",
+      "Same-account R2 key must resolve to /api/asset?key=..."
+    );
+    assert.equal(
+      resolveAuthorizedAssetUrl({ r2Key: "tmp/u_bob/s1/a.png" }, "u_alice"),
+      "",
+      "Cross-account R2 key must be blocked"
+    );
+    assert.equal(
+      resolveAuthorizedAssetUrl({ r2Key: "tmp/u_alice/../u_bob/secret.png" }, "u_alice"),
+      "",
+      "Path traversal in R2 key must be blocked"
+    );
+    assert.equal(
+      resolveAuthorizedAssetUrl({ previewUrl: "https://evil.example/x.png" }, "u_alice"),
+      "",
+      "External preview URL must never pass authorized resolver"
+    );
+    assert.equal(
+      resolveAuthorizedAssetUrl({ previewUrl: "blob:http://127.0.0.1/local-1" }, "u_alice"),
+      "blob:http://127.0.0.1/local-1"
+    );
+
+    // 37.4 buildSessionAssetCatalog: multi-commit timeline, v1/v2 revision separation, unknown origin safety
+    const gs37 = {
+      activeBranchId: "b_main",
+      commitOrder: ["c1", "c2"],
+      branches: {
+        b_main: { branchId: "b_main", topic: "主分支", headCommitId: "c2" }
+      },
+      commits: {
+        c1: {
+          commit_id: "c1",
+          parents: [],
+          branch_id: "b_main",
+          round_index: 1,
+          revision: 1,
+          introduced_asset_ids: ["abcdef1100"],
+          mounted_assets: [{ asset_id: "abcdef1100", bind_mode: "RAW_MEDIA" }],
+          generated_asset_ids: [],
+          source_refs: []
+        },
+        c2: {
+          commit_id: "c2",
+          parents: ["c1"],
+          branch_id: "b_main",
+          round_index: 2,
+          revision: 2,
+          introduced_asset_ids: ["abcdef2200"],
+          mounted_assets: [
+            { asset_id: "abcdef1100", bind_mode: "CACHED_TEXT" },
+            { asset_id: "abcdef2200", bind_mode: "RAW_MEDIA" }
+          ],
+          generated_asset_ids: ["img_c2_v2"],
+          source_refs: [
+            {
+              asset_id: "abcdef1100",
+              branch_id: "b_main",
+              commit_id: "c1",
+              bind_mode: "CACHED_TEXT"
+            }
+          ]
+        }
+      },
+      assetVault: {
+        abcdef1100: {
+          assetId: "abcdef1100",
+          filename: "photo.png",
+          modality: "image",
+          mimeType: "image/png",
+          origin: "upload",
+          r2Key: "tmp/u_vm/s37/p1.png"
+        },
+        abcdef2200: {
+          assetId: "abcdef2200",
+          filename: "photo.png",
+          modality: "image",
+          mimeType: "image/png",
+          origin: "upload",
+          r2Key: "tmp/u_vm/s37/p2.png"
+        },
+        img_c2_v1: {
+          assetId: "img_c2_v1",
+          filename: "render_v1.png",
+          modality: "image",
+          origin: "generated",
+          r2Key: "tmp/u_vm/s37/v1.png"
+        },
+        img_c2_v2: {
+          assetId: "img_c2_v2",
+          filename: "render_v2.png",
+          modality: "image",
+          origin: "generated",
+          r2Key: "tmp/u_vm/s37/v2.png"
+        },
+        orphan_no_origin: {
+          assetId: "orphan_no_origin",
+          filename: "mystery.pdf",
+          modality: "text_doc",
+          origin: "upload",
+          summarySnippet: "Extracted excerpt"
+        }
+      },
+      perceptualCacheIndex: {
+        abcdef1100: { text: "Cached vision description of photo #1" }
+      }
+    };
+    const histCache37 = {
+      rounds: [
+        {
+          runId: "c1",
+          baseRunId: "c1",
+          roundIndex: 1,
+          revision: 1,
+          timestamp: 1000,
+          nodes: [
+            {
+              node_id: "vision-1",
+              role_id: "role_vision",
+              actual_inputs: [{ kind: "raw_media", asset_id: "abcdef1100", filename: "photo.png" }]
+            }
+          ]
+        },
+        {
+          runId: "run_c2_v1",
+          baseRunId: "c2",
+          roundIndex: 2,
+          revision: 1,
+          timestamp: 2000,
+          generatedAssetIds: ["img_c2_v1"],
+          nodes: [
+            {
+              node_id: "painter-1",
+              role_id: "role_painter",
+              actual_outputs: [
+                {
+                  kind: "image",
+                  asset_id: "img_c2_v1",
+                  filename: "render_v1.png",
+                  status: "committed"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          runId: "run_c2_v2",
+          baseRunId: "c2",
+          roundIndex: 2,
+          revision: 2,
+          timestamp: 2100,
+          generatedAssetIds: ["img_c2_v2"],
+          nodes: [
+            {
+              node_id: "painter-1",
+              role_id: "role_painter",
+              actual_inputs: [
+                { kind: "cached_text", asset_id: "abcdef1100", filename: "photo.png" },
+                { kind: "raw_media", asset_id: "abcdef2200", filename: "photo.png" }
+              ],
+              actual_outputs: [
+                {
+                  kind: "image",
+                  asset_id: "img_c2_v2",
+                  filename: "render_v2.png",
+                  status: "committed"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    };
+    const gs37Before = JSON.stringify(gs37);
+    const catalog37 = buildSessionAssetCatalog(gs37, histCache37, {
+      activeRunId: "live_run_3",
+      generatedAssets: [
+        {
+          assetId: "live_gen_staging",
+          filename: "<img src=x onerror=alert(1)>.png",
+          modality: "image",
+          status: "staging",
+          producerNodeId: "painter-live"
+        }
+      ],
+      activeNodes: [
+        {
+          node_id: "painter-live",
+          role_id: "role_painter",
+          actual_outputs: [
+            {
+              kind: "image",
+              asset_id: "live_gen_staging",
+              filename: "<img src=x onerror=alert(1)>.png",
+              status: "staging"
+            }
+          ]
+        }
+      ]
+    });
+    assert.equal(JSON.stringify(gs37), gs37Before, "buildSessionAssetCatalog must not mutate gs");
+    const recP1 = catalog37.byId.get("abcdef1100");
+    const recP2 = catalog37.byId.get("abcdef2200");
+    assert.equal(recP1.displayName, "photo.png #abcdef1");
+    assert.equal(recP2.displayName, "photo.png #abcdef2");
+    assert.equal(recP1.originCommit?.commitId, "c1");
+    assert.equal(recP1.cachedPerceptualText, "Cached vision description of photo #1");
+    assert.equal(recP1.usages.length, 2, "abcdef1100 used in c1 and referenced in c2");
+    assert.equal(
+      catalog37.byId.get("orphan_no_origin").originCommit,
+      null,
+      "Unrecorded origin commit must stay null (never guess from filename or branch head)"
+    );
+    assert.equal(
+      catalog37.byId.get("orphan_no_origin").summarySnippet,
+      "Extracted excerpt",
+      "Existing summarySnippet must be preserved"
+    );
+    // Multi-revision v1 vs v2 separation
+    const recV1 = catalog37.byId.get("img_c2_v1");
+    const recV2 = catalog37.byId.get("img_c2_v2");
+    assert.equal(recV1.usages.length, 1);
+    assert.equal(recV1.usages[0].runId, "run_c2_v1");
+    assert.equal(recV1.usages[0].revision, 1);
+    assert.equal(recV2.usages.length, 1);
+    assert.equal(recV2.usages[0].runId, "run_c2_v2");
+    assert.equal(recV2.usages[0].revision, 2);
+    assert.equal(catalog37.byId.get("live_gen_staging").status, "staging");
+
+    // 37.5 computeSurfaceAssetHits: direct, planned, collapsed group constituentEdges, zero cross-match
+    const surface37 = {
+      idPrefix: "dag",
+      nodes: [
+        {
+          node_id: "prep-img-0",
+          role_id: "role_vision",
+          actual_inputs: [{ kind: "raw_media", asset_id: "abcdef1100" }]
+        },
+        {
+          node_id: "prep-img-1",
+          role_id: "role_vision",
+          actual_inputs: [{ kind: "raw_media", asset_id: "abcdef2200" }]
+        },
+        {
+          node_id: "writer-1",
+          role_id: "role_writer",
+          claimed_inputs: [{ kind: "raw_media", asset_id: "planned_only_doc" }]
+        }
+      ],
+      edgeMap: new Map([
+        [
+          "dag-origin-anchor->dag-group-evidence-prep",
+          {
+            sourceKey: "dag-origin-anchor",
+            targetKey: "dag-group-evidence-prep",
+            facts: [],
+            plannedFacts: [],
+            constituentEdges: [
+              {
+                sourceNodeId: "__ORIGIN__",
+                targetNodeId: "prep-img-0",
+                facts: [{ asset_id: "abcdef1100", kind: "raw_media" }]
+              },
+              {
+                sourceNodeId: "__ORIGIN__",
+                targetNodeId: "prep-img-1",
+                facts: [{ asset_id: "abcdef2200", kind: "raw_media" }]
+              }
+            ]
+          }
+        ],
+        [
+          "dag-origin-anchor->dag-node-writer-1",
+          {
+            sourceKey: "dag-origin-anchor",
+            targetKey: "dag-node-writer-1",
+            facts: [],
+            plannedFacts: [{ asset_id: "planned_only_doc", kind: "document_text" }],
+            constituentEdges: []
+          }
+        ]
+      ])
+    };
+    const hitP1 = computeSurfaceAssetHits("abcdef1100", surface37);
+    assert.equal(hitP1.actualEdgeKeys.has("dag-origin-anchor->dag-group-evidence-prep"), true);
+    assert.equal(hitP1.collapsedHitCount, 1, "Only prep-img-0 inside collapsed group matches P1");
+    assert.equal(hitP1.consumerNodeIds.has("prep-img-0"), true);
+    assert.equal(hitP1.consumerNodeIds.has("prep-img-1"), false, "Must NOT cross-match P2");
+    const hitPlanned = computeSurfaceAssetHits("planned_only_doc", surface37);
+    assert.equal(hitPlanned.plannedEdgeKeys.has("dag-origin-anchor->dag-node-writer-1"), true);
+    assert.equal(hitPlanned.actualEdgeKeys.size, 0);
+    const hitMiss = computeSurfaceAssetHits("nonexistent", surface37);
+    assert.equal(hitMiss.totalHitEdges, 0);
+    assert.equal(hitMiss.totalHitNodes, 0);
+
+    // 37.6 collectNodeAssetSummary: actual vs planned vs unknown & omitted counts
+    const sumActual = collectNodeAssetSummary({
+      node_id: "n_a",
+      role_id: "role_writer",
+      actual_inputs: [{ asset_id: "a1", kind: "document_text" }],
+      actual_outputs: [{ asset_id: "o1", kind: "image" }],
+      omitted_inputs_count: 3,
+      omitted_outputs_count: 1
+    });
+    assert.equal(sumActual.inputSource, "actual");
+    assert.equal(sumActual.omittedInputsCount, 3);
+    assert.equal(sumActual.omittedOutputsCount, 1);
+
+    const sumPlanned = collectNodeAssetSummary({
+      node_id: "n_p",
+      role_id: "role_writer",
+      claimed_inputs: [{ asset_id: "a2", kind: "raw_media" }],
+      inputs_omitted_count: 2
+    });
+    assert.equal(sumPlanned.inputSource, "planned");
+    assert.equal(sumPlanned.omittedInputsCount, 2, "Legacy inputs_omitted_count fallback works");
+
+    const sumUnknown = collectNodeAssetSummary({
+      node_id: "n_u",
+      role_id: "role_writer",
+      io_fact_source: "unknown",
+      claimed_inputs: [{ asset_id: "a3" }]
+    });
+    assert.equal(sumUnknown.inputSource, "unknown");
+    assert.equal(sumUnknown.inputs.length, 0);
+
+    // 37.7 Frontend VM bidirectional linkage: 13 business invariants untouched, history node read-only,
+    //      staging->committed drawer refresh, focus restoration, XSS textContent, reset clears all state.
+    const testApi = vmSandbox.window._testApi;
+    vmSandbox.window.historyAccountId = "u_vm";
+    testApi.resetToRootInterface();
+    vmSandbox.window.chatSessionId = "sess_part6_vm";
+    vmSandbox.window.gitState = JSON.parse(JSON.stringify(gs37));
+    testApi.seedSessionHistoryCache("u_vm", "sess_part6_vm", histCache37);
+    vmSandbox.window._currentRoundGeneratedAssets = [
+      {
+        assetId: "live_gen_staging",
+        runId: "live_run_3",
+        filename: "<img src=x onerror=alert(1)>.png",
+        modality: "image",
+        assetStatus: "staging",
+        producerNodeId: "painter-live"
+      }
+    ];
+    testApi.setActiveDagNodes([
+      {
+        node_id: "painter-live",
+        role_id: "role_painter",
+        actual_outputs: [
+          {
+            kind: "image",
+            asset_id: "live_gen_staging",
+            filename: "<img src=x onerror=alert(1)>.png",
+            status: "staging"
+          }
+        ]
+      }
+    ]);
+    testApi.workspaceView.sync(vmSandbox.window.gitState);
+
+    let assetFetchCount37 = 0;
+    const prevFetch37 = customFetchHandler;
+    customFetchHandler = async (url: string) => {
+      if (String(url).includes("/api/asset")) assetFetchCount37 += 1;
+      return { ok: true, status: 200, json: async () => ({}) };
+    };
+    try {
+      const invBefore = JSON.stringify(testApi.getFullBusinessInvariantSnapshot());
+
+      // Open asset drawer for colliding XSS staging asset
+      let triggerFocused = false;
+      const fakeTrigger = {
+        isConnected: true,
+        focus: () => {
+          triggerFocused = true;
+        }
+      };
+      testApi.openAssetDetailDrawer("live_gen_staging", {
+        source: "dag_edge",
+        triggerEl: fakeTrigger
+      });
+      assert.equal(
+        assetFetchCount37,
+        0,
+        "Opening asset detail drawer must NEVER eagerly fetch /api/asset"
+      );
+      const drawerEl = mockElements.get("asset-detail-drawer");
+      assert.equal(drawerEl.hidden, false, "Drawer must be visible after openAssetDetailDrawer");
+      assert.equal(testApi.getAssetInspectorState().mode, "asset");
+      assert.equal(testApi.getAssetInspectorState().assetId, "live_gen_staging");
+      assert.equal(testApi.getAssetInspectorState().highlightActive, true);
+
+      // Verify XSS filename is rendered strictly via textContent, never innerHTML
+      const collectAllText = (el: any): string => {
+        if (!el) return "";
+        return (el.textContent || "") + (el.children || []).map(collectAllText).join(" ");
+      };
+      assert.ok(
+        collectAllText(drawerEl).includes("<img src=x onerror=alert(1)>.png"),
+        "XSS filename must be preserved literally in textContent"
+      );
+      assert.equal(drawerEl.innerHTML, "", "Drawer must never write raw innerHTML");
+
+      // Confirm committed media refreshes open drawer from staging -> committed
+      testApi.confirmCommittedMediaForRun(testApi.getActiveDagNodes(), {
+        accountId: "u_vm",
+        sessionId: "sess_part6_vm",
+        runId: "live_run_3",
+        confirmedAssetIds: ["live_gen_staging"]
+      });
+      const catAfterCommit = testApi.getCurrentAssetCatalog();
+      assert.equal(
+        catAfterCommit.byId.get("live_gen_staging")?.status,
+        "committed",
+        "confirmCommittedMediaForRun must upgrade staging -> committed in catalog & open drawer"
+      );
+
+      // History DAG read-only node click opens history_node drawer and NEVER opens #node-inspector-popover
+      const nodeInspPop =
+        mockElements.get("node-inspector-popover") || makeEl("node-inspector-popover");
+      nodeInspPop.hidden = true;
+      testApi.workspaceView.showHistoryDag(true);
+      testApi.setHistoryDagSurfaceForTest(histCache37.rounds[2].nodes, "c2", "run_c2_v2");
+      testApi.openHistoryNodeAssetDrawer(histCache37.rounds[2].nodes[0], fakeTrigger);
+      assert.equal(testApi.getAssetInspectorState().mode, "history_node");
+      assert.equal(testApi.getAssetInspectorState().focusedHistoryNodeId, "painter-1");
+      assert.equal(
+        nodeInspPop.hidden,
+        true,
+        "Clicking read-only history DAG node must NEVER open #node-inspector-popover"
+      );
+
+      // Close drawer restores focus to trigger element
+      testApi.closeAssetDetailDrawer(true);
+      assert.equal(drawerEl.hidden, true);
+      assert.equal(testApi.getAssetInspectorState().mode, null);
+      assert.equal(triggerFocused, true, "Closing drawer must restore focus to trigger element");
+
+      // Verify all 13 business invariants remained 100% untouched
+      const invAfter = JSON.stringify(testApi.getFullBusinessInvariantSnapshot());
+      assert.equal(
+        invAfter,
+        invBefore,
+        "Asset drawer inspection & bidirectional highlighting must NOT mutate any of the 13 business invariants"
+      );
+
+      // Re-open then resetToRootInterface: drawer must close and all highlight state must clear
+      testApi.openAssetDetailDrawer("abcdef1100", { source: "tree" });
+      assert.equal(drawerEl.hidden, false);
+      testApi.resetToRootInterface();
+      assert.equal(drawerEl.hidden, true, "resetToRootInterface must close asset detail drawer");
+      assert.equal(testApi.getAssetInspectorState().assetId, null);
+      assert.equal(testApi.getAssetInspectorState().highlightActive, false);
+    } finally {
+      customFetchHandler = prevFetch37;
+    }
+  }
+  console.log(
+    "  ✓ Suite 37 (Asset Inspector Catalog, Authorized URL Guard, Surface Hits & Bidirectional Linkage): PASSED"
+  );
+
   console.log("\n==================================================");
-  console.log("   🎉 ALL 36 UNIT TEST SUITES PASSED (100%)!      ");
+  console.log("   🎉 ALL 37 UNIT TEST SUITES PASSED (100%)!      ");
   console.log("==================================================");
 }
 

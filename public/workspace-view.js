@@ -1,5 +1,6 @@
 // Presentation only. Keep the live DAG mounted while its stream or local worker runs.
 import { resolveAssetOriginCommit } from './history-dag.js?v=20261215-views';
+import { computeSessionAssetPrefixes } from './asset-inspector.js?v=20261215-views';
 
 const LANE_PALETTE_SIZE = 6;
 const GRAPH_PAD_X = 18;
@@ -543,6 +544,14 @@ export function buildSessionTreeModel(gs) {
   const graphWidth = GRAPH_PAD_X + (laneCount - 1) * GRAPH_LANE_STEP + GRAPH_RIGHT_MARGIN;
   const graphHeight = rows.length * GRAPH_ROW_HEIGHT;
 
+  const allTreeAssets = [];
+  for (const row of rows) {
+    allTreeAssets.push(...row.mountedAssets, ...row.introducedAssets, ...row.generatedAssets);
+    for (const edge of row.incomingRefs) allTreeAssets.push(...edge.assets);
+    for (const bRef of row.branchOnlyRefs) allTreeAssets.push(...bRef.assets);
+  }
+  const assetDisambiguators = computeSessionAssetPrefixes(allTreeAssets, 6);
+
   return {
     rows,
     rowById,
@@ -566,6 +575,7 @@ export function buildSessionTreeModel(gs) {
         .filter(([, count]) => count > 1)
         .map(([name]) => name)
     ),
+    assetDisambiguators,
     graphWidth,
     graphHeight,
     rowHeight: GRAPH_ROW_HEIGHT,
@@ -626,6 +636,7 @@ export function createWorkspaceView(t, redrawWorkflow, closeInspector, callbacks
   let viewMode = 'workflow'; // 'workflow' | 'tree' | 'history_dag'
   let selectedCommitId = null;
   let followCurrent = true;
+  let highlightedAssetId = null;
   let lastGs = null;
   let lastModel = buildSessionTreeModel(null);
   let lastLegacyConfirmedTurns = 0;
@@ -757,10 +768,51 @@ export function createWorkspaceView(t, redrawWorkflow, closeInspector, callbacks
     return intentOp;
   }
 
+  function rowTouchesAsset(row, assetId) {
+    if (!row || !assetId) return false;
+    if (row.mountedAssets.some((a) => a.assetId === assetId)) return true;
+    if (row.introducedAssets.some((a) => a.assetId === assetId)) return true;
+    if (row.generatedAssets.some((a) => a.assetId === assetId)) return true;
+    if (row.incomingRefs.some((e) => e.assets.some((a) => a.assetId === assetId))) return true;
+    if (row.branchOnlyRefs.some((b) => b.assets.some((a) => a.assetId === assetId))) return true;
+    return false;
+  }
+
+  function applyAssetHighlights() {
+    let matchedCommits = 0;
+    for (const entry of renderedDom.rowEntries.values()) {
+      const matched = Boolean(highlightedAssetId && rowTouchesAsset(entry.row, highlightedAssetId));
+      if (matched) matchedCommits += 1;
+      entry.btn.classList.toggle('is-asset-linked', matched);
+    }
+    for (const refItem of renderedDom.refPaths) {
+      const matched = Boolean(
+        highlightedAssetId &&
+          Array.isArray(refItem.assetIds) &&
+          refItem.assetIds.includes(highlightedAssetId)
+      );
+      refItem.path.setAttribute(
+        'class',
+        matched ? 'tree-edge-ref is-asset-linked' : 'tree-edge-ref'
+      );
+    }
+    if (detailEl && typeof detailEl.querySelectorAll === 'function') {
+      detailEl.querySelectorAll('.tree-detail-asset-list li[data-asset-id]').forEach((li) => {
+        li.classList.toggle(
+          'is-asset-linked',
+          Boolean(highlightedAssetId && li.dataset.assetId === highlightedAssetId)
+        );
+      });
+    }
+    return matchedCommits;
+  }
+
   function formatAssetLabel(asset, model) {
     const name = asset.filename || asset.assetId;
-    const isDuplicate = model.duplicateFilenames?.has(name);
-    const disambiguator = isDuplicate && asset.assetId !== name ? ` (#${shortId(asset.assetId)})` : '';
+    const prefix = model.assetDisambiguators?.get(asset.assetId) || '';
+    const isDuplicate = Boolean(prefix) || model.duplicateFilenames?.has(name);
+    const disambiguator =
+      isDuplicate && asset.assetId !== name ? ` (#${prefix || shortId(asset.assetId)})` : '';
     const modeLabel =
       asset.bindMode === 'RAW_MEDIA'
         ? t('workspace.tree.mode_raw')
@@ -1012,7 +1064,12 @@ export function createWorkspaceView(t, redrawWorkflow, closeInspector, callbacks
         : t('workspace.tree.ref_edge_branch');
       path.appendChild(titleEl);
       refGroup.appendChild(path);
-      renderedDom.refPaths.push({ path, fromId: edge.fromId, toId: edge.toId });
+      renderedDom.refPaths.push({
+        path,
+        fromId: edge.fromId,
+        toId: edge.toId,
+        assetIds: edge.assets.map((a) => a.assetId)
+      });
     });
     svg.appendChild(refGroup);
 
@@ -1217,6 +1274,71 @@ export function createWorkspaceView(t, redrawWorkflow, closeInspector, callbacks
 
     stage.appendChild(rowsList);
     graphWrap.appendChild(stage);
+    applyAssetHighlights();
+  }
+
+  function createAssetRowItem(asset, model, row, includeOriginBtn = false) {
+    const li = document.createElement('li');
+    li.dataset.assetId = asset.assetId;
+    if (highlightedAssetId && highlightedAssetId === asset.assetId) {
+      li.classList.add('is-asset-linked');
+    }
+    const labelText = formatAssetLabel(asset, model);
+    const canInspect = typeof callbacks?.onInspectAsset === 'function' && Boolean(asset.assetId);
+    const origin =
+      includeOriginBtn && row && lastGs
+        ? resolveAssetOriginCommit(asset.assetId, row.commitId, row, lastGs)
+        : null;
+    const hasOriginJump = Boolean(origin && model.rowById.has(origin.commitId));
+
+    if (!canInspect && !hasOriginJump) {
+      li.textContent = labelText;
+      return li;
+    }
+
+    const wrap = document.createElement('div');
+    wrap.className = 'tree-detail-asset-row';
+
+    if (canInspect) {
+      const inspectBtn = document.createElement('button');
+      inspectBtn.type = 'button';
+      inspectBtn.className = 'tree-asset-inspect-btn';
+      inspectBtn.dataset.assetId = asset.assetId;
+      inspectBtn.dataset.commitId = row?.commitId || '';
+      inspectBtn.textContent = labelText;
+      inspectBtn.onclick = () => {
+        callbacks.onInspectAsset(asset.assetId, {
+          commitId: row?.commitId || null,
+          source: 'tree',
+          triggerEl: inspectBtn
+        });
+      };
+      wrap.appendChild(inspectBtn);
+    } else {
+      const labelSpan = document.createElement('span');
+      labelSpan.className = 'tree-detail-asset-label';
+      labelSpan.textContent = labelText;
+      wrap.appendChild(labelSpan);
+    }
+
+    if (hasOriginJump) {
+      const traceBtn = document.createElement('button');
+      traceBtn.type = 'button';
+      traceBtn.className = 'tree-asset-trace-btn';
+      traceBtn.dataset.originCommitId = origin.commitId;
+      traceBtn.dataset.assetId = asset.assetId;
+      traceBtn.textContent =
+        origin.roundIndex !== null
+          ? t('workspace.tree.trace_origin_round', { round: origin.roundIndex })
+          : t('workspace.tree.trace_origin');
+      traceBtn.onclick = () => {
+        selectCommit(origin.commitId, { scroll: true, focus: true });
+      };
+      wrap.appendChild(traceBtn);
+    }
+
+    li.appendChild(wrap);
+    return li;
   }
 
   function appendAssetSection(container, titleText, assets, model, row) {
@@ -1235,38 +1357,7 @@ export function createWorkspaceView(t, redrawWorkflow, closeInspector, callbacks
       const ul = document.createElement('ul');
       ul.className = 'tree-detail-asset-list';
       for (const asset of assets) {
-        const li = document.createElement('li');
-        li.dataset.assetId = asset.assetId;
-        const origin =
-          row && lastGs
-            ? resolveAssetOriginCommit(asset.assetId, row.commitId, row, lastGs)
-            : null;
-        if (origin && model.rowById.has(origin.commitId)) {
-          const wrap = document.createElement('div');
-          wrap.className = 'tree-detail-asset-row';
-          const labelSpan = document.createElement('span');
-          labelSpan.className = 'tree-detail-asset-label';
-          labelSpan.textContent = formatAssetLabel(asset, model);
-          wrap.appendChild(labelSpan);
-
-          const traceBtn = document.createElement('button');
-          traceBtn.type = 'button';
-          traceBtn.className = 'tree-asset-trace-btn';
-          traceBtn.dataset.originCommitId = origin.commitId;
-          traceBtn.dataset.assetId = asset.assetId;
-          traceBtn.textContent =
-            origin.roundIndex !== null
-              ? t('workspace.tree.trace_origin_round', { round: origin.roundIndex })
-              : t('workspace.tree.trace_origin');
-          traceBtn.onclick = () => {
-            selectCommit(origin.commitId, { scroll: true, focus: true });
-          };
-          wrap.appendChild(traceBtn);
-          li.appendChild(wrap);
-        } else {
-          li.textContent = formatAssetLabel(asset, model);
-        }
-        ul.appendChild(li);
+        ul.appendChild(createAssetRowItem(asset, model, row, true));
       }
       section.appendChild(ul);
     }
@@ -1463,9 +1554,7 @@ export function createWorkspaceView(t, redrawWorkflow, closeInspector, callbacks
           const sub = document.createElement('ul');
           sub.className = 'tree-detail-asset-list';
           for (const asset of edge.assets) {
-            const aLi = document.createElement('li');
-            aLi.textContent = formatAssetLabel(asset, model);
-            sub.appendChild(aLi);
+            sub.appendChild(createAssetRowItem(asset, model, row, false));
           }
           li.appendChild(sub);
         }
@@ -1489,9 +1578,7 @@ export function createWorkspaceView(t, redrawWorkflow, closeInspector, callbacks
           const sub = document.createElement('ul');
           sub.className = 'tree-detail-asset-list';
           for (const asset of bRef.assets) {
-            const aLi = document.createElement('li');
-            aLi.textContent = formatAssetLabel(asset, model);
-            sub.appendChild(aLi);
+            sub.appendChild(createAssetRowItem(asset, model, row, false));
           }
           li.appendChild(sub);
         }
@@ -1634,6 +1721,20 @@ export function createWorkspaceView(t, redrawWorkflow, closeInspector, callbacks
     getViewMode() {
       return viewMode;
     },
+    isSwitcherVisible() {
+      return !switcher.hidden;
+    },
+    setHighlightedAsset(assetId) {
+      highlightedAssetId = typeof assetId === 'string' && assetId ? assetId : null;
+      return applyAssetHighlights();
+    },
+    clearHighlightedAsset() {
+      highlightedAssetId = null;
+      return applyAssetHighlights();
+    },
+    getHighlightedAsset() {
+      return highlightedAssetId;
+    },
     getCommitRow(commitId) {
       return commitId ? lastModel.rowById.get(commitId) || null : null;
     },
@@ -1665,6 +1766,7 @@ export function createWorkspaceView(t, redrawWorkflow, closeInspector, callbacks
     reset() {
       selectedCommitId = null;
       followCurrent = true;
+      highlightedAssetId = null;
       lastGs = null;
       lastLegacyConfirmedTurns = 0;
       lastModel = buildSessionTreeModel(null);

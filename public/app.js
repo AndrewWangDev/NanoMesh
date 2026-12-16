@@ -19,6 +19,13 @@ import {
   resolveCommitHistoryRuns,
   resolveAssetOriginCommit
 } from './history-dag.js?v=20261215-views';
+import {
+  computeSessionAssetPrefixes,
+  resolveAuthorizedAssetUrl,
+  buildSessionAssetCatalog,
+  computeSurfaceAssetHits,
+  collectNodeAssetSummary
+} from './asset-inspector.js?v=20261215-views';
 
 function localToast(message, type = 'error') {
   const container = document.getElementById('toast-container');
@@ -793,6 +800,9 @@ document.addEventListener('DOMContentLoaded', async () => {
       histRevs.replaceChildren();
       histRevs.hidden = true;
     }
+    if (typeof closeAssetDetailDrawer === 'function') {
+      closeAssetDetailDrawer(false);
+    }
 
     if (clearCache) {
       _sessionHistoryCache = null;
@@ -818,10 +828,19 @@ document.addEventListener('DOMContentLoaded', async () => {
       onLocateCommitMessage: (commitRow) => {
         void locateCommitMessageInStream(commitRow, null, { explicitSelection: false });
       },
-      onExitHistoryDag: () => {
+      onInspectAsset: (assetId, meta = {}) => {
+        openAssetDetailDrawer(assetId, meta);
+      },
+      onExitHistoryDag: ({ nextMode } = {}) => {
         _historyDagRequestSeq++;
         closeDagEdgePopoverForSurface(historyDagSurface, false);
         historyDagPreviewState.loading = false;
+        if (assetInspectorState.mode === 'history_node') {
+          closeAssetDetailDrawer(false);
+        } else if (assetInspectorState.mode === 'asset' && assetInspectorState.assetId) {
+          applySurfaceAssetHighlightForMode(nextMode || 'workflow');
+          refreshAssetDetailDrawerIfOpen({ gentle: true });
+        }
       }
     }
   );
@@ -3940,6 +3959,9 @@ document.addEventListener('DOMContentLoaded', async () => {
     if (typeof scheduleDagConnectorsRefresh === 'function') {
       scheduleDagConnectorsRefresh();
     }
+    if (typeof refreshAssetDetailDrawerIfOpen === 'function') {
+      refreshAssetDetailDrawerIfOpen({ gentle: true });
+    }
   }
 
   function getRunScopedGeneratedAssetIds(runId, modalityFilter = null) {
@@ -4021,10 +4043,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
 
   function historyAssetUrl(asset) {
-    const key = asset?.r2Key || asset?.r2_key;
-    if (typeof key !== 'string' || !window.historyAccountId ||
-        !key.startsWith(`tmp/${window.historyAccountId}/`)) return '';
-    return '/api/asset?key=' + encodeURIComponent(key);
+    return resolveAuthorizedAssetUrl(asset, window.historyAccountId);
   }
 
   function showUnavailableImage(container) {
@@ -4042,32 +4061,75 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
   }
 
-  function appendGeneratedImage(gallery, { url, id, name, mimeType }) {
+  function appendGeneratedImage(gallery, { url, id, name, mimeType, runId = '', disambiguator = '' }) {
     const isEn = getLocale() === 'en';
     const card = document.createElement('div');
     card.className = 'generated-image-card';
+    if (id) card.dataset.assetId = String(id);
+    if (runId) card.dataset.runId = String(runId);
     card.style.cssText = 'max-width:360px;border-radius:8px;overflow:hidden;border:1px solid var(--border-color,#e2e8f0);';
     gallery.appendChild(card);
     if (!url) {
       showUnavailableImage(card);
+      if (id) {
+        const footer = document.createElement('div');
+        footer.style.cssText = 'padding:6px 10px;font-size:11px;color:var(--text-secondary,#64748b);background:var(--bg-secondary,#f8fafc);display:flex;justify-content:space-between;align-items:center;gap:8px;';
+        const title = document.createElement('span');
+        const baseName = name || (isEn ? 'AI image' : 'AI 生成图片');
+        title.textContent = `🖼️ ${disambiguator ? `${baseName} #${disambiguator}` : baseName}`;
+        footer.appendChild(title);
+        const traceBtn = document.createElement('button');
+        traceBtn.type = 'button';
+        traceBtn.className = 'msg-asset-trace-btn';
+        traceBtn.dataset.action = 'trace-asset';
+        traceBtn.dataset.assetId = String(id);
+        if (runId) traceBtn.dataset.runId = String(runId);
+        traceBtn.title = t('workspace.asset.trace_title');
+        traceBtn.textContent = t('workspace.asset.trace_btn');
+        footer.appendChild(traceBtn);
+        card.appendChild(footer);
+      }
       return;
     }
     const image = document.createElement('img');
-    image.alt = name || (isEn ? 'AI image' : 'AI 生成图片');
+    const baseName = name || (isEn ? 'AI image' : 'AI 生成图片');
+    image.alt = disambiguator ? `${baseName} #${disambiguator}` : baseName;
     image.style.cssText = 'width:100%;height:auto;display:block;';
     image.loading = 'lazy';
-    image.addEventListener('error', () => showUnavailableImage(card), { once: true });
+    image.addEventListener('error', () => {
+      const msg = document.createElement('span');
+      msg.textContent = getLocale() === 'en' ? 'Image unavailable' : '图片不可用';
+      msg.style.cssText = 'display:block;padding:10px;font-size:12px;color:var(--text-secondary,#64748b);';
+      if (typeof image.replaceWith === 'function') {
+        image.replaceWith(msg);
+      } else {
+        showUnavailableImage(card);
+      }
+    }, { once: true });
     image.src = url;
     const footer = document.createElement('div');
-    footer.style.cssText = 'padding:6px 10px;font-size:11px;color:var(--text-secondary,#64748b);background:var(--bg-secondary,#f8fafc);display:flex;justify-content:space-between;gap:8px;';
+    footer.style.cssText = 'padding:6px 10px;font-size:11px;color:var(--text-secondary,#64748b);background:var(--bg-secondary,#f8fafc);display:flex;justify-content:space-between;align-items:center;gap:8px;';
     const title = document.createElement('span');
+    title.style.cssText = 'margin-right:auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;';
     title.textContent = '🖼️ ' + image.alt;
     const download = document.createElement('a');
     download.href = url;
     download.download = `generated-${id.slice(0, 8)}.${generatedImageExtension(mimeType)}`;
     download.textContent = isEn ? 'Download' : '下载';
+    download.style.cssText = 'flex-shrink:0;';
     footer.appendChild(title);
     footer.appendChild(download);
+    if (id) {
+      const traceBtn = document.createElement('button');
+      traceBtn.type = 'button';
+      traceBtn.className = 'msg-asset-trace-btn';
+      traceBtn.dataset.action = 'trace-asset';
+      traceBtn.dataset.assetId = String(id);
+      if (runId) traceBtn.dataset.runId = String(runId);
+      traceBtn.title = t('workspace.asset.trace_title');
+      traceBtn.textContent = t('workspace.asset.trace_btn');
+      footer.appendChild(traceBtn);
+    }
     card.appendChild(image);
     card.appendChild(footer);
   }
@@ -4076,6 +4138,11 @@ document.addEventListener('DOMContentLoaded', async () => {
     const byId = new Map(ledger.map(asset => [asset.assetId || asset.asset_id || asset.id, asset]));
     const byKey = new Map(ledger.filter(asset => asset.r2Key || asset.r2_key)
       .map(asset => [asset.r2Key || asset.r2_key, asset]));
+    const allDisambiguators = computeSessionAssetPrefixes([
+      ...ledger,
+      ...(Array.isArray(window.currentRoundAssets) ? window.currentRoundAssets : []),
+      ...(Array.isArray(window._currentRoundGeneratedAssets) ? window._currentRoundGeneratedAssets : [])
+    ], 6);
     const isImage = asset => asset?.modality === 'image' || String(asset?.type || asset?.mime_type || '').startsWith('image/');
     for (const { round, row, isUser } of entries) {
       if (row.isConnected === false) continue;
@@ -4098,15 +4165,23 @@ document.addEventListener('DOMContentLoaded', async () => {
         });
         files.push(...originalUploads.filter(asset => isImage(asset) && !used.has(asset.assetId || asset.asset_id || asset.id)));
         grid.innerHTML = files.map(file => {
-          const name = String(file.name || file.filename || (getLocale() === 'en' ? 'Attachment' : '附件'));
+          const aid = String(file.assetId || file.asset_id || file.id || '');
+          const baseName = String(file.name || file.filename || (getLocale() === 'en' ? 'Attachment' : '附件'));
+          const prefix = aid ? (allDisambiguators.get(aid) || '') : '';
+          const displayName = prefix && baseName !== aid ? `${baseName} #${prefix}` : baseName;
           const size = formatFileSize(file.size ?? file.file_size);
           const url = historyAssetUrl(file);
-          const details = `<div class="user-asset-meta-col"><span class="user-asset-filename">${escapeHtml(name)}</span><span class="user-asset-filesize">${size}</span></div>`;
-          const icon = file.modality === 'audio' ? '🎙️' : name.toLowerCase().endsWith('.pdf') ? '📄' : '📎';
+          const traceBtnHtml = aid
+            ? `<button type="button" class="msg-asset-trace-btn" data-action="trace-asset" data-asset-id="${escapeHtml(aid)}" data-run-id="${escapeHtml(round.runId || round.baseRunId || '')}" title="${escapeHtml(t('workspace.asset.trace_title'))}">${escapeHtml(t('workspace.asset.trace_btn'))}</button>`
+            : '';
+          const details = `<div class="user-asset-meta-col"><span class="user-asset-filename">${escapeHtml(displayName)}</span><span class="user-asset-filesize">${size}</span></div>${traceBtnHtml}`;
+          const icon = file.modality === 'audio' ? '🎙️' : baseName.toLowerCase().endsWith('.pdf') ? '📄' : '📎';
           const thumb = isImage(file) && url
-            ? `<a class="user-asset-thumb-box" href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer"><img src="${escapeHtml(url)}" class="user-asset-thumb-img" alt="${escapeHtml(name)}" /></a>`
+            ? `<a class="user-asset-thumb-box" href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer"><img src="${escapeHtml(url)}" class="user-asset-thumb-img" alt="${escapeHtml(displayName)}" /></a>`
             : `<div class="user-asset-thumb-box is-doc"><span class="user-asset-doc-icon">${isImage(file) ? (getLocale() === 'en' ? 'Image unavailable' : '图片不可用') : icon}</span></div>`;
-          return `<div class="user-asset-card" title="${escapeHtml(name)} (${size})">${thumb}${details}</div>`;
+          const assetAttr = aid ? ` data-asset-id="${escapeHtml(aid)}"` : '';
+          const runAttr = (round.runId || round.baseRunId) ? ` data-run-id="${escapeHtml(round.runId || round.baseRunId)}"` : '';
+          return `<div class="user-asset-card"${assetAttr}${runAttr} title="${escapeHtml(displayName)} (${size})">${thumb}${details}</div>`;
         }).join('');
         for (const image of grid.querySelectorAll('img')) {
           image.addEventListener('error', () => {
@@ -4145,8 +4220,12 @@ document.addEventListener('DOMContentLoaded', async () => {
           if (!asset && !round.generatedImageIds?.includes(id)) continue;
           if (asset && (asset.origin !== 'generated' || !isImage(asset))) continue;
           appendGeneratedImage(gallery, {
-            id: String(id), url: historyAssetUrl(asset), name: asset?.name || asset?.filename,
-            mimeType: asset?.mime_type || asset?.type
+            id: String(id),
+            url: historyAssetUrl(asset),
+            name: asset?.name || asset?.filename,
+            mimeType: asset?.mime_type || asset?.type,
+            runId: round.runId || '',
+            disambiguator: allDisambiguators.get(String(id)) || ''
           });
         }
       }
@@ -5121,7 +5200,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       };
     }
 
-    // Bind click on work nodes to open Node Inspector ONLY on the live interactive surface
+    // Bind click on work nodes: live opens Node Inspector; history opens read-only Node Asset Drawer
     if (!isReadOnly) {
       nodesContainer.querySelectorAll('.dag-work-node').forEach(card => {
         card.onclick = (e) => {
@@ -5132,6 +5211,24 @@ document.addEventListener('DOMContentLoaded', async () => {
           if (roleId === 'role_edge_firewall' || roleId === 'role_unreachable' || roleId === 'role_branch_clarification' || roleId === 'role_evidence_reducer' || roleId === 'role_doc_reader') return;
           const nodeData = findActiveDagNode(activeDagNodes, { nodeId, roleId });
           if (nodeData) openNodeInspector(card, nodeData);
+        };
+      });
+    } else {
+      nodesContainer.querySelectorAll('.dag-work-node').forEach(card => {
+        card.setAttribute('tabindex', '0');
+        const openReadOnlyNode = (e) => {
+          e.stopPropagation();
+          const nodeId = card.getAttribute('data-node-id');
+          const roleId = card.getAttribute('data-role-id');
+          const nodeData = findActiveDagNode(surface.nodes, { nodeId, roleId });
+          if (nodeData) openHistoryNodeAssetDrawer(nodeData, card);
+        };
+        card.onclick = openReadOnlyNode;
+        card.onkeydown = (e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            openReadOnlyNode(e);
+          }
         };
       });
     }
@@ -5310,7 +5407,6 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   function resolveAuthorizedAssetPreview(assetId, modality, extraCandidates = []) {
     if (!assetId || typeof assetId !== 'string') return null;
-    const accountPrefix = window.historyAccountId ? `tmp/${window.historyAccountId}/` : '';
     const candidates = [
       ...(Array.isArray(extraCandidates) ? extraCandidates : []),
       ...(Array.isArray(window._currentRoundGeneratedAssets) ? window._currentRoundGeneratedAssets : []),
@@ -5321,16 +5417,9 @@ document.addEventListener('DOMContentLoaded', async () => {
       if (!item || typeof item !== 'object') continue;
       const id = item.assetId || item.asset_id || item.id;
       if (id !== assetId) continue;
-      const r2Key = item.r2Key || item.r2_key || '';
-      let authorizedR2Url = '';
-      if (typeof r2Key === 'string' && r2Key) {
-        if (accountPrefix && r2Key.startsWith(accountPrefix)) {
-          authorizedR2Url = `/api/assets/${encodeURIComponent(id)}?key=${encodeURIComponent(r2Key)}`;
-        }
-      }
-      const rawUrl = item.previewUrl || item.url || authorizedR2Url;
+      const rawUrl = resolveAuthorizedAssetUrl(item, window.historyAccountId);
       if (!rawUrl) continue;
-      if (isSafeLocalOrInlineImageSrc(rawUrl) || /^\/api\/assets?\//.test(rawUrl)) {
+      if (isSafeLocalOrInlineImageSrc(rawUrl) || /^\/api\/assets?(?:\/|\?)/.test(rawUrl)) {
         return {
           url: rawUrl,
           modality: item.modality || modality || 'image',
@@ -5500,6 +5589,27 @@ document.addEventListener('DOMContentLoaded', async () => {
           });
           actionWrap.appendChild(previewBtn);
         }
+      }
+
+      // Asset detail & cross-surface highlight trigger for any fact carrying an asset_id
+      if (fact.asset_id) {
+        const detailBtn = document.createElement('button');
+        detailBtn.type = 'button';
+        detailBtn.className = 'dag-edge-popover-preview-btn';
+        detailBtn.setAttribute('data-popover-focus-role', `detail:${fact.asset_id}`);
+        detailBtn.setAttribute('data-asset-id', fact.asset_id);
+        detailBtn.textContent = t('workspace.asset.details_btn');
+        detailBtn.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          closeDagEdgePopoverForSurface(surface, false);
+          openAssetDetailDrawer(fact.asset_id, {
+            source: surface?.readOnly ? 'history_dag' : 'live_dag',
+            commitId: surface?.commitId || null,
+            runId: surface?.activeRunId || null,
+            triggerEl: surface?.openAnchorEl || detailBtn
+          });
+        });
+        actionWrap.appendChild(detailBtn);
       }
 
       // Confirmed asset origin jump (strictly from explicit source_refs / assetVault.introducedCommitId)
@@ -6311,6 +6421,15 @@ document.addEventListener('DOMContentLoaded', async () => {
         }
       }
     }
+
+    if (assetInspectorState.highlightActive && assetInspectorState.assetId) {
+      applyAssetHighlightToSurface(surface, assetInspectorState.assetId);
+      if (assetInspectorState.mode === 'asset') {
+        refreshAssetDetailDrawerIfOpen({ gentle: true });
+      }
+    } else if (surface.readOnly && assetInspectorState.mode === 'history_node' && assetInspectorState.focusedHistoryNodeId) {
+      applyHistoryNodeFocus(assetInspectorState.focusedHistoryNodeId);
+    }
   }
 
   async function locateCommitMessageInStream(commitRow, selectedRound = null, options = {}) {
@@ -6830,7 +6949,10 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
   }
 
-  async function openCommitHistoryDag(commitRow, { preferCandidateKey = null, autoLoadPages = true } = {}) {
+  async function openCommitHistoryDag(
+    commitRow,
+    { preferCandidateKey = null, preferRunId = null, autoLoadPages = true, highlightAssetId = null } = {}
+  ) {
     if (!commitRow || !commitRow.commitId) return;
     const accountId = window.historyAccountId;
     const sessionId = window.chatSessionId;
@@ -6849,23 +6971,1049 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
 
     const resolution = resolveCommitHistoryRuns(commitRow, _sessionHistoryCache);
+    if (!historyDagPreviewState.selectedCandidateKey && preferRunId && Array.isArray(resolution?.candidates)) {
+      const byRun = resolution.candidates.find(c => c.runId === preferRunId);
+      if (byRun) historyDagPreviewState.selectedCandidateKey = byRun.key;
+    }
     historyDagPreviewState.lastResolution = resolution;
     workspaceView.showHistoryDag(true);
+
+    if (highlightAssetId) {
+      assetInspectorState.assetId = highlightAssetId;
+      assetInspectorState.highlightActive = true;
+      assetInspectorState.mode = 'asset';
+    }
 
     if (autoLoadPages && resolution.missingExactRevision) {
       if (window.isWorkflowExecuting) {
         historyDagPreviewState.paginationPaused = true;
         renderHistoryDagView(commitRow, resolution);
+        if (highlightAssetId) {
+          applyAssetHighlightToSurface(historyDagSurface, highlightAssetId);
+          renderAssetDetailDrawer();
+        }
         return;
       }
       if (_sessionHistoryCache && _sessionHistoryCache.nextBefore !== null) {
         renderHistoryDagView(commitRow, resolution);
         await loadMoreHistoryPagesForPreview(commitRow, reqSeq);
+        if (highlightAssetId && reqSeq === _historyDagRequestSeq && workspaceView.getViewMode() === 'history_dag') {
+          applyAssetHighlightToSurface(historyDagSurface, highlightAssetId);
+          renderAssetDetailDrawer();
+        }
         return;
       }
     }
 
     renderHistoryDagView(commitRow, resolution);
+    if (highlightAssetId) {
+      applyAssetHighlightToSurface(historyDagSurface, highlightAssetId);
+      renderAssetDetailDrawer();
+    }
+  }
+
+  // =========================================================================
+  // Batch 6: Read-Only Asset Detail Drawer & Four-Surface Bidirectional Linkage
+  // =========================================================================
+  const assetInspectorState = {
+    mode: null, // 'asset' | 'history_node' | null
+    assetId: null,
+    highlightActive: false,
+    focusedHistoryNodeId: null,
+    focusedCommitId: null,
+    focusedRunId: null,
+    previewLoaded: false,
+    textExpanded: false,
+    lastTriggerEl: null
+  };
+  let _locatedAssetFlashTimer = null;
+
+  function getCurrentAssetCatalog() {
+    return buildSessionAssetCatalog(window.gitState, _sessionHistoryCache, {
+      currentRoundAssets: window.currentRoundAssets,
+      generatedAssets: window._currentRoundGeneratedAssets,
+      activeNodes: activeDagNodes,
+      activeRunId: currentActiveRunId
+    });
+  }
+
+  function clearSurfaceAssetHighlight(surface) {
+    if (!surface) return;
+    const svg = document.getElementById(surface.svgId);
+    if (svg) {
+      svg.querySelectorAll('.dag-edge-group').forEach((g) => {
+        g.classList.remove('is-asset-highlighted', 'is-asset-dimmed');
+      });
+    }
+    const labelsLayer = document.getElementById(surface.labelsId);
+    if (labelsLayer) {
+      labelsLayer.querySelectorAll('.dag-edge-pill').forEach((btn) => {
+        btn.classList.remove('is-asset-highlighted', 'is-asset-dimmed');
+      });
+    }
+    const nodesContainer = document.getElementById(surface.nodesId);
+    if (nodesContainer) {
+      nodesContainer
+        .querySelectorAll('.dag-work-node, .dag-stage-group, .dag-stack-collapse-card, .dag-anchor-pill')
+        .forEach((el) => {
+          el.classList.remove('is-asset-highlighted', 'is-asset-dimmed', 'is-node-focused');
+        });
+    }
+  }
+
+  function applyAssetHighlightToSurface(surface, assetId) {
+    if (!surface) return null;
+    if (!assetId || !assetInspectorState.highlightActive) {
+      clearSurfaceAssetHighlight(surface);
+      return null;
+    }
+    const hits = computeSurfaceAssetHits(assetId, surface);
+    const hasAnyHit = hits.edgeKeys.size > 0 || hits.nodeKeys.size > 0;
+    const svg = document.getElementById(surface.svgId);
+    if (svg) {
+      svg.querySelectorAll('.dag-edge-group').forEach((g) => {
+        const key = g.getAttribute('data-edge-key');
+        const matched = Boolean(key && hits.edgeKeys.has(key));
+        g.classList.toggle('is-asset-highlighted', matched);
+        g.classList.toggle('is-asset-dimmed', hasAnyHit && !matched);
+      });
+    }
+    const labelsLayer = document.getElementById(surface.labelsId);
+    if (labelsLayer) {
+      labelsLayer.querySelectorAll('.dag-edge-pill').forEach((btn) => {
+        const key = btn.getAttribute('data-edge-key');
+        const matched = Boolean(key && hits.edgeKeys.has(key));
+        btn.classList.toggle('is-asset-highlighted', matched);
+        btn.classList.toggle('is-asset-dimmed', hasAnyHit && !matched);
+      });
+    }
+    const nodesContainer = document.getElementById(surface.nodesId);
+    if (nodesContainer) {
+      const p = surface.idPrefix || 'dag';
+      nodesContainer
+        .querySelectorAll('.dag-work-node, .dag-stage-group, .dag-stack-collapse-card, .dag-anchor-pill')
+        .forEach((el) => {
+          el.classList.remove('is-node-focused');
+          const elId = el.id || '';
+          const rawNodeId = el.getAttribute('data-node-id') || '';
+          const matched =
+            (elId && hits.nodeKeys.has(elId)) ||
+            (rawNodeId &&
+              (hits.producerNodeIds.has(rawNodeId) ||
+                hits.consumerNodeIds.has(rawNodeId) ||
+                hits.nodeKeys.has(`${p}-node-${rawNodeId}`)));
+          el.classList.toggle('is-asset-highlighted', Boolean(matched));
+          el.classList.toggle(
+            'is-asset-dimmed',
+            hasAnyHit && !matched && (el.classList.contains('dag-work-node') || el.classList.contains('dag-stage-group'))
+          );
+        });
+    }
+    return hits;
+  }
+
+  function applyHistoryNodeFocus(nodeId) {
+    clearSurfaceAssetHighlight(historyDagSurface);
+    if (!nodeId) return;
+    const nodesContainer = document.getElementById(historyDagSurface.nodesId);
+    if (nodesContainer) {
+      nodesContainer.querySelectorAll('.dag-work-node').forEach((card) => {
+        card.classList.toggle('is-node-focused', card.getAttribute('data-node-id') === nodeId);
+      });
+    }
+    const p = historyDagSurface.idPrefix || 'hist-dag';
+    const targetKey = `${p}-node-${nodeId}`;
+    const connectedKeys = new Set();
+    for (const [edgeKey, edge] of historyDagSurface.edgeMap.entries()) {
+      if (
+        edge.sourceKey === targetKey ||
+        edge.targetKey === targetKey ||
+        edge.sourceNodeId === nodeId ||
+        edge.targetNodeId === nodeId ||
+        (Array.isArray(edge.constituentEdges) &&
+          edge.constituentEdges.some((s) => s.sourceNodeId === nodeId || s.targetNodeId === nodeId))
+      ) {
+        connectedKeys.add(edgeKey);
+      }
+    }
+    const svg = document.getElementById(historyDagSurface.svgId);
+    if (svg) {
+      svg.querySelectorAll('.dag-edge-group').forEach((g) => {
+        const key = g.getAttribute('data-edge-key');
+        g.classList.toggle('is-asset-highlighted', Boolean(key && connectedKeys.has(key)));
+      });
+    }
+    const labelsLayer = document.getElementById(historyDagSurface.labelsId);
+    if (labelsLayer) {
+      labelsLayer.querySelectorAll('.dag-edge-pill').forEach((btn) => {
+        const key = btn.getAttribute('data-edge-key');
+        btn.classList.toggle('is-asset-highlighted', Boolean(key && connectedKeys.has(key)));
+      });
+    }
+  }
+
+  function applySurfaceAssetHighlightForMode(mode = workspaceView.getViewMode()) {
+    if (!assetInspectorState.highlightActive || !assetInspectorState.assetId) {
+      clearSurfaceAssetHighlight(liveDagSurface);
+      clearSurfaceAssetHighlight(historyDagSurface);
+      workspaceView.clearHighlightedAsset();
+      return;
+    }
+    const aid = assetInspectorState.assetId;
+    if (mode === 'tree') {
+      clearSurfaceAssetHighlight(liveDagSurface);
+      clearSurfaceAssetHighlight(historyDagSurface);
+      workspaceView.setHighlightedAsset(aid);
+    } else if (mode === 'history_dag') {
+      clearSurfaceAssetHighlight(liveDagSurface);
+      workspaceView.setHighlightedAsset(aid);
+      applyAssetHighlightToSurface(historyDagSurface, aid);
+    } else {
+      clearSurfaceAssetHighlight(historyDagSurface);
+      workspaceView.setHighlightedAsset(aid);
+      applyAssetHighlightToSurface(liveDagSurface, aid);
+    }
+  }
+
+  function clearAllAssetHighlights() {
+    assetInspectorState.highlightActive = false;
+    assetInspectorState.focusedHistoryNodeId = null;
+    clearSurfaceAssetHighlight(liveDagSurface);
+    clearSurfaceAssetHighlight(historyDagSurface);
+    workspaceView.clearHighlightedAsset();
+  }
+
+  function closeAssetDetailDrawer(restoreFocus = false) {
+    const drawer = document.getElementById('asset-detail-drawer');
+    const prevTrigger = assetInspectorState.lastTriggerEl;
+    assetInspectorState.mode = null;
+    assetInspectorState.assetId = null;
+    assetInspectorState.focusedHistoryNodeId = null;
+    assetInspectorState.focusedCommitId = null;
+    assetInspectorState.focusedRunId = null;
+    assetInspectorState.previewLoaded = false;
+    assetInspectorState.textExpanded = false;
+    assetInspectorState.lastTriggerEl = null;
+    clearAllAssetHighlights();
+    if (drawer) {
+      drawer.hidden = true;
+      if (typeof drawer.replaceChildren === 'function') {
+        drawer.replaceChildren();
+      } else {
+        drawer.textContent = '';
+      }
+    }
+    if (restoreFocus && prevTrigger && prevTrigger.isConnected && typeof prevTrigger.focus === 'function') {
+      try {
+        prevTrigger.focus({ preventScroll: true });
+      } catch {
+        prevTrigger.focus();
+      }
+    }
+  }
+
+  function getAssetModalityIcon(modality) {
+    if (modality === 'image') return '🖼️';
+    if (modality === 'audio') return '🎙️';
+    if (modality === 'document') return '📄';
+    if (modality === 'text') return '📝';
+    return '📎';
+  }
+
+  function getAssetRoleChipLabel(role) {
+    const key = `workspace.asset.role_${role}`;
+    const val = t(key);
+    return val && val !== key ? val : role;
+  }
+
+  function formatAssetCommitHeading(usage) {
+    const parts = [];
+    if (usage.roundIndex !== null && usage.roundIndex > 0) {
+      parts.push(t('workspace.head', { round: usage.roundIndex, revision: usage.revision || 1 }));
+    } else {
+      parts.push(`v${usage.revision || 1}`);
+    }
+    if (usage.branchTopic || usage.branchId) {
+      parts.push(usage.branchTopic || usage.branchId);
+    }
+    return parts.join(' · ');
+  }
+
+  async function locateAssetInMessageStream(assetId, commitRow, { runId = null, preferUser = false } = {}) {
+    const located = await locateCommitMessageInStream(
+      commitRow,
+      runId ? { runId } : null,
+      { explicitSelection: Boolean(runId) }
+    );
+    const messagesFlow = document.getElementById('messages-flow');
+    if (!messagesFlow || !assetId) return located;
+    const esc = (val) =>
+      typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+        ? CSS.escape(val)
+        : String(val).replace(/"/g, '\\"');
+
+    const safeAsset = esc(assetId);
+    const selectors = preferUser
+      ? [
+          `.user-asset-card[data-asset-id="${safeAsset}"]`,
+          `.generated-image-card[data-asset-id="${safeAsset}"]`,
+          `.generated-audio-card[data-asset-id="${safeAsset}"]`
+        ]
+      : [
+          `.generated-image-card[data-asset-id="${safeAsset}"]`,
+          `.generated-audio-card[data-asset-id="${safeAsset}"]`,
+          `.user-asset-card[data-asset-id="${safeAsset}"]`
+        ];
+
+    let cardEl = null;
+    const scopeRunId = runId || commitRow?.commitId || commitRow?.commit_id || '';
+    if (scopeRunId) {
+      const safeRun = esc(scopeRunId);
+      for (const sel of selectors) {
+        const scoped =
+          messagesFlow.querySelector(`${sel}[data-run-id="${safeRun}"]`) ||
+          messagesFlow.querySelector(`.chat-msg-row[data-run-id="${safeRun}"] ${sel}`) ||
+          messagesFlow.querySelector(`.chat-msg-row[data-base-run-id="${safeRun}"] ${sel}`);
+        if (scoped) {
+          cardEl = scoped;
+          break;
+        }
+      }
+    }
+    if (!cardEl) {
+      for (const sel of selectors) {
+        const found = messagesFlow.querySelector(sel);
+        if (found) {
+          cardEl = found;
+          break;
+        }
+      }
+    }
+    if (cardEl) {
+      if (typeof window !== 'undefined' && window.innerWidth <= 1024) {
+        const tabStream = document.getElementById('tab-btn-stream');
+        if (tabStream && !tabStream.classList.contains('active')) tabStream.click();
+      }
+      if (typeof cardEl.scrollIntoView === 'function') {
+        try {
+          cardEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        } catch {
+          cardEl.scrollIntoView();
+        }
+      }
+      messagesFlow
+        .querySelectorAll('.is-asset-located-flash')
+        .forEach((el) => el.classList.remove('is-asset-located-flash'));
+      cardEl.classList.add('is-asset-located-flash');
+      if (_locatedAssetFlashTimer) clearTimeout(_locatedAssetFlashTimer);
+      _locatedAssetFlashTimer = setTimeout(() => {
+        cardEl.classList.remove('is-asset-located-flash');
+        _locatedAssetFlashTimer = null;
+      }, 1800);
+      return true;
+    }
+    return located;
+  }
+
+  function renderAssetDetailDrawer() {
+    const drawer = document.getElementById('asset-detail-drawer');
+    if (!drawer || !assetInspectorState.mode) return;
+
+    if (!drawer._hasStopPropagation) {
+      drawer.addEventListener('click', (ev) => ev.stopPropagation());
+      drawer.addEventListener('mousedown', (ev) => ev.stopPropagation());
+      drawer._hasStopPropagation = true;
+    }
+
+    if (typeof drawer.replaceChildren === 'function') {
+      drawer.replaceChildren();
+    } else {
+      drawer.textContent = '';
+    }
+
+    if (assetInspectorState.mode === 'history_node') {
+      renderHistoryNodeDrawerContent(drawer);
+      drawer.hidden = false;
+      return;
+    }
+
+    const catalog = getCurrentAssetCatalog();
+    const dossier = assetInspectorState.assetId ? catalog.byId.get(assetInspectorState.assetId) : null;
+
+    // Header
+    const header = document.createElement('header');
+    header.className = 'asset-detail-header';
+    const titleGroup = document.createElement('div');
+    titleGroup.className = 'asset-detail-title-group';
+    const titleEl = document.createElement('h3');
+    titleEl.id = 'asset-detail-title';
+    titleEl.className = 'asset-detail-title';
+    titleEl.textContent = dossier
+      ? `${getAssetModalityIcon(dossier.modality)} ${dossier.displayName}`
+      : t('workspace.asset.drawer_label');
+    titleGroup.appendChild(titleEl);
+
+    if (dossier) {
+      const badges = document.createElement('div');
+      badges.className = 'asset-detail-badges';
+
+      const originBadge = document.createElement('span');
+      originBadge.className = `asset-detail-badge ${dossier.origin === 'generated' ? 'is-generated' : ''}`;
+      originBadge.textContent =
+        dossier.origin === 'generated'
+          ? t('workspace.asset.origin_generated')
+          : dossier.origin === 'upload'
+            ? t('workspace.asset.origin_upload')
+            : t('workspace.asset.origin_unknown');
+      badges.appendChild(originBadge);
+
+      const statusBadge = document.createElement('span');
+      statusBadge.className = `asset-detail-badge is-${dossier.status}`;
+      statusBadge.textContent = t(`workspace.asset.status_${dossier.status}`);
+      badges.appendChild(statusBadge);
+
+      if (dossier.cachedPerceptualText) {
+        const l1Badge = document.createElement('span');
+        l1Badge.className = 'asset-detail-badge is-cached';
+        l1Badge.textContent = t('workspace.asset.l1_cached_badge');
+        badges.appendChild(l1Badge);
+      }
+      titleGroup.appendChild(badges);
+    }
+
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'asset-detail-close';
+    closeBtn.setAttribute('aria-label', t('workspace.asset.close'));
+    closeBtn.textContent = '✕';
+    closeBtn.onclick = () => closeAssetDetailDrawer(true);
+
+    header.appendChild(titleGroup);
+    header.appendChild(closeBtn);
+    drawer.appendChild(header);
+
+    const body = document.createElement('div');
+    body.className = 'asset-detail-body';
+
+    if (!dossier) {
+      const note = document.createElement('p');
+      note.className = 'asset-detail-note';
+      note.textContent = t('workspace.asset.not_found');
+      body.appendChild(note);
+      drawer.appendChild(body);
+      drawer.hidden = false;
+      return;
+    }
+
+    // 1. Surface linkage bar
+    const viewMode = workspaceView.getViewMode();
+    const linkageBar = document.createElement('div');
+    linkageBar.className = 'asset-detail-linkage-bar';
+    const linkageText = document.createElement('span');
+    const toggleBtn = document.createElement('button');
+    toggleBtn.type = 'button';
+    toggleBtn.className = 'asset-detail-btn';
+    toggleBtn.dataset.action = 'toggle-highlight';
+
+    if (viewMode === 'tree') {
+      const matchedCount = assetInspectorState.highlightActive
+        ? workspaceView.setHighlightedAsset(dossier.assetId)
+        : 0;
+      linkageText.textContent = t('workspace.asset.tree_hits').replace('{n}', String(matchedCount));
+      if (!assetInspectorState.highlightActive) linkageBar.classList.add('is-muted');
+      toggleBtn.textContent = assetInspectorState.highlightActive
+        ? t('workspace.asset.highlight_clear')
+        : t('workspace.asset.highlight_on');
+      toggleBtn.onclick = () => {
+        assetInspectorState.highlightActive = !assetInspectorState.highlightActive;
+        applySurfaceAssetHighlightForMode('tree');
+        renderAssetDetailDrawer();
+      };
+      linkageBar.appendChild(linkageText);
+      linkageBar.appendChild(toggleBtn);
+    } else {
+      const activeSurface = viewMode === 'history_dag' ? historyDagSurface : liveDagSurface;
+      const hits = computeSurfaceAssetHits(dossier.assetId, activeSurface);
+      if (hits.totalHitEdges > 0 || hits.totalHitNodes > 0) {
+        const key =
+          hits.collapsedHitCount > 0
+            ? 'workspace.asset.surface_hits_collapsed'
+            : 'workspace.asset.surface_hits';
+        linkageText.textContent = t(key)
+          .replace('{nodes}', String(hits.totalHitNodes))
+          .replace('{edges}', String(hits.totalHitEdges))
+          .replace('{collapsed}', String(hits.collapsedHitCount));
+        if (!assetInspectorState.highlightActive) linkageBar.classList.add('is-muted');
+        toggleBtn.textContent = assetInspectorState.highlightActive
+          ? t('workspace.asset.highlight_clear')
+          : t('workspace.asset.highlight_on');
+        toggleBtn.onclick = () => {
+          assetInspectorState.highlightActive = !assetInspectorState.highlightActive;
+          applySurfaceAssetHighlightForMode(viewMode);
+          renderAssetDetailDrawer();
+        };
+        linkageBar.appendChild(linkageText);
+        linkageBar.appendChild(toggleBtn);
+      } else {
+        linkageBar.classList.add('is-muted');
+        linkageText.textContent = t('workspace.asset.surface_no_hit');
+        linkageBar.appendChild(linkageText);
+        if (dossier.originCommit) {
+          const originRow = workspaceView.getCommitRow(dossier.originCommit.commitId);
+          if (originRow) {
+            const jumpDagBtn = document.createElement('button');
+            jumpDagBtn.type = 'button';
+            jumpDagBtn.className = 'asset-detail-btn is-primary';
+            jumpDagBtn.dataset.action = 'jump-origin-dag';
+            jumpDagBtn.textContent = t('workspace.asset.action_dag');
+            jumpDagBtn.onclick = () => {
+              void openCommitHistoryDag(originRow, {
+                preferCandidateKey: dossier.originCommit.candidateKey || null,
+                preferRunId: dossier.originCommit.runId || assetInspectorState.focusedRunId || null,
+                highlightAssetId: dossier.assetId
+              });
+            };
+            linkageBar.appendChild(jumpDagBtn);
+          }
+        }
+      }
+    }
+    body.appendChild(linkageBar);
+
+    // 2. On-demand safe media preview / cached text summary
+    const authUrl = resolveAuthorizedAssetUrl(dossier, window.historyAccountId);
+    const isLocalDirect = Boolean(dossier.previewUrl && authUrl === dossier.previewUrl);
+    if ((dossier.modality === 'image' || dossier.modality === 'audio') && authUrl) {
+      const previewBox = document.createElement('div');
+      previewBox.className = 'asset-detail-preview-box';
+
+      const mountPreviewMedia = () => {
+        const showErr = () => {
+          const errP = document.createElement('p');
+          errP.className = 'asset-detail-note';
+          errP.dataset.previewError = 'true';
+          errP.textContent = t('workspace.asset.preview_unavailable');
+          previewBox.replaceChildren(errP);
+        };
+        if (dossier.modality === 'audio') {
+          const audio = document.createElement('audio');
+          audio.className = 'asset-detail-preview-audio';
+          audio.controls = true;
+          audio.src = authUrl;
+          audio.addEventListener('error', showErr, { once: true });
+          previewBox.appendChild(audio);
+        } else {
+          const img = document.createElement('img');
+          img.className = 'asset-detail-preview-img';
+          img.alt = dossier.displayName;
+          img.src = authUrl;
+          img.addEventListener('error', showErr, { once: true });
+          previewBox.appendChild(img);
+        }
+      };
+
+      if (isLocalDirect || assetInspectorState.previewLoaded) {
+        mountPreviewMedia();
+      } else {
+        const previewActions = document.createElement('div');
+        previewActions.className = 'asset-detail-preview-actions';
+        const loadBtn = document.createElement('button');
+        loadBtn.type = 'button';
+        loadBtn.className = 'asset-detail-btn is-primary';
+        loadBtn.dataset.action = 'load-media-preview';
+        loadBtn.textContent = t('workspace.asset.load_preview');
+        loadBtn.onclick = () => {
+          assetInspectorState.previewLoaded = true;
+          renderAssetDetailDrawer();
+        };
+        previewActions.appendChild(loadBtn);
+
+        const dlLink = document.createElement('a');
+        dlLink.className = 'asset-detail-btn';
+        dlLink.href = authUrl;
+        dlLink.download = dossier.filename || dossier.assetId;
+        dlLink.textContent = t('workspace.asset.download');
+        previewActions.appendChild(dlLink);
+        previewBox.appendChild(previewActions);
+      }
+      body.appendChild(previewBox);
+    }
+
+    const cachedPreviewText = dossier.cachedPerceptualText || dossier.summarySnippet || '';
+    if (cachedPreviewText) {
+      const details = document.createElement('details');
+      details.className = 'asset-detail-cached-details';
+      const summary = document.createElement('summary');
+      summary.textContent = t('workspace.asset.cached_text_title');
+      details.appendChild(summary);
+      const textP = document.createElement('p');
+      textP.className = 'asset-detail-cached-text';
+      const limit = 600;
+      const truncated = cachedPreviewText.length > limit && !assetInspectorState.textExpanded;
+      textP.textContent = truncated ? `${cachedPreviewText.slice(0, limit)}…` : cachedPreviewText;
+      details.appendChild(textP);
+      if (cachedPreviewText.length > limit) {
+        const expBtn = document.createElement('button');
+        expBtn.type = 'button';
+        expBtn.className = 'asset-detail-btn';
+        expBtn.style.marginTop = '6px';
+        expBtn.textContent = assetInspectorState.textExpanded
+          ? t('workspace.asset.collapse_text')
+          : t('workspace.asset.expand_text');
+        expBtn.onclick = () => {
+          assetInspectorState.textExpanded = !assetInspectorState.textExpanded;
+          renderAssetDetailDrawer();
+        };
+        details.appendChild(expBtn);
+      }
+      body.appendChild(details);
+    }
+
+    // 3. Metadata section
+    const metaSec = document.createElement('section');
+    metaSec.className = 'asset-detail-section';
+    const metaH = document.createElement('h4');
+    metaH.textContent = t('workspace.asset.meta_section');
+    metaSec.appendChild(metaH);
+
+    const dl = document.createElement('dl');
+    dl.className = 'asset-detail-meta';
+    const appendMeta = (label, valueNodeOrText) => {
+      const dt = document.createElement('dt');
+      dt.textContent = label;
+      const dd = document.createElement('dd');
+      if (typeof valueNodeOrText === 'string') {
+        dd.textContent = valueNodeOrText;
+      } else if (valueNodeOrText) {
+        dd.appendChild(valueNodeOrText);
+      }
+      dl.appendChild(dt);
+      dl.appendChild(dd);
+    };
+
+    const idWrap = document.createElement('span');
+    idWrap.style.cssText = 'display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap;';
+    const idCode = document.createElement('code');
+    idCode.textContent = dossier.assetId.length > 16 ? `${dossier.assetId.slice(0, 16)}…` : dossier.assetId;
+    idCode.title = dossier.assetId;
+    idWrap.appendChild(idCode);
+    const copyIdBtn = document.createElement('button');
+    copyIdBtn.type = 'button';
+    copyIdBtn.className = 'asset-detail-btn';
+    copyIdBtn.textContent = t('workspace.asset.copy_id');
+    copyIdBtn.onclick = () => {
+      if (navigator?.clipboard?.writeText) {
+        navigator.clipboard.writeText(dossier.assetId).catch(() => {});
+      }
+      copyIdBtn.textContent = t('workspace.asset.copied');
+      setTimeout(() => {
+        if (copyIdBtn.isConnected) copyIdBtn.textContent = t('workspace.asset.copy_id');
+      }, 1400);
+    };
+    idWrap.appendChild(copyIdBtn);
+    appendMeta(t('workspace.asset.meta_id'), idWrap);
+
+    const modParts = [dossier.modality];
+    if (dossier.mimeType) modParts.push(dossier.mimeType);
+    if (dossier.fileSize) modParts.push(formatFileSize(dossier.fileSize));
+    appendMeta(t('workspace.asset.meta_modality'), modParts.filter(Boolean).join(' · '));
+
+    if (dossier.digestShort) {
+      appendMeta(t('workspace.asset.meta_digest'), dossier.digestShort);
+    }
+
+    if (dossier.originCommit) {
+      const oc = dossier.originCommit;
+      const originLabel =
+        oc.roundIndex !== null
+          ? `${t('workspace.head', { round: oc.roundIndex, revision: oc.revision })} · ${oc.branchTopic || oc.branchId}`
+          : oc.commitId;
+      const originRow = workspaceView.getCommitRow(oc.commitId);
+      if (originRow && workspaceView.isSwitcherVisible()) {
+        const originJump = document.createElement('button');
+        originJump.type = 'button';
+        originJump.className = 'asset-detail-btn';
+        originJump.dataset.action = 'jump-origin-tree';
+        originJump.textContent = originLabel;
+        originJump.onclick = () => {
+          workspaceView.selectAndShowCommit(oc.commitId);
+          applySurfaceAssetHighlightForMode('tree');
+          renderAssetDetailDrawer();
+        };
+        appendMeta(t('workspace.asset.meta_origin_commit'), originJump);
+      } else {
+        appendMeta(t('workspace.asset.meta_origin_commit'), originLabel);
+      }
+    } else {
+      appendMeta(t('workspace.asset.meta_origin_commit'), t('workspace.asset.origin_unknown'));
+    }
+
+    if (dossier.producerNodeId) {
+      const surfaceRef = viewMode === 'history_dag' ? historyDagSurface : liveDagSurface;
+      appendMeta(
+        t('workspace.asset.meta_producer'),
+        resolveEdgeEndpointDisplayName(dossier.producerNodeId, dossier.producerNodeId, surfaceRef)
+      );
+    }
+
+    metaSec.appendChild(dl);
+    body.appendChild(metaSec);
+
+    // 4. Cross-commit usage timeline
+    const tlSec = document.createElement('section');
+    tlSec.className = 'asset-detail-section';
+    const tlH = document.createElement('h4');
+    tlH.textContent = `${t('workspace.asset.timeline_section')} (${dossier.usages.length})`;
+    tlSec.appendChild(tlH);
+
+    if (dossier.usages.length === 0) {
+      const emptyP = document.createElement('p');
+      emptyP.className = 'asset-detail-note';
+      emptyP.textContent = t('workspace.asset.timeline_empty');
+      tlSec.appendChild(emptyP);
+    } else {
+      const ul = document.createElement('ul');
+      ul.className = 'asset-detail-timeline';
+      const showTreeAction = workspaceView.isSwitcherVisible();
+
+      for (const usage of dossier.usages) {
+        const li = document.createElement('li');
+        li.className = 'asset-detail-timeline-item';
+        li.dataset.commitId = usage.commitId;
+
+        const head = document.createElement('div');
+        head.className = 'asset-detail-timeline-head';
+        const headingText = document.createElement('span');
+        headingText.textContent = formatAssetCommitHeading(usage);
+        head.appendChild(headingText);
+        li.appendChild(head);
+
+        if (usage.roles.length > 0) {
+          const rolesRow = document.createElement('div');
+          rolesRow.className = 'asset-detail-timeline-roles';
+          for (const r of usage.roles) {
+            const chip = document.createElement('span');
+            chip.className = 'asset-detail-role-chip';
+            chip.textContent = getAssetRoleChipLabel(r);
+            rolesRow.appendChild(chip);
+          }
+          li.appendChild(rolesRow);
+        }
+
+        if (usage.nodeUsages.length > 0) {
+          const nUl = document.createElement('ul');
+          nUl.className = 'asset-detail-node-hits';
+          for (const nu of usage.nodeUsages) {
+            const nLi = document.createElement('li');
+            const dirLabel =
+              nu.direction === 'output'
+                ? t('workspace.asset.dir_output')
+                : t('workspace.asset.dir_input');
+            const parts = [
+              resolveEdgeEndpointDisplayName(nu.nodeId, nu.roleId, historyDagSurface),
+              dirLabel,
+              getEdgeFactKindLabel(nu.kind)
+            ];
+            if (nu.coverage) parts.push(getEdgeCoverageLabel(nu.coverage));
+            if (nu.cacheSource === 'historical_asset') parts.push(t('workspace.asset.l1_cached_badge'));
+            nLi.textContent = `• ${parts.filter(Boolean).join(' · ')}`;
+            nUl.appendChild(nLi);
+          }
+          li.appendChild(nUl);
+        } else {
+          const hint = document.createElement('p');
+          hint.className = 'asset-detail-note';
+          hint.textContent = t('workspace.asset.timeline_note_unloaded');
+          li.appendChild(hint);
+        }
+
+        const commitRow = workspaceView.getCommitRow(usage.commitId) || {
+          commitId: usage.commitId,
+          revision: usage.revision,
+          roundIndex: usage.roundIndex,
+          branchId: usage.branchId,
+          branchTopic: usage.branchTopic
+        };
+
+        const actions = document.createElement('div');
+        actions.className = 'asset-detail-actions';
+
+        if (showTreeAction && workspaceView.getCommitRow(usage.commitId)) {
+          const treeBtn = document.createElement('button');
+          treeBtn.type = 'button';
+          treeBtn.className = 'asset-detail-btn';
+          treeBtn.dataset.action = 'view-in-tree';
+          treeBtn.dataset.commitId = usage.commitId;
+          treeBtn.textContent = t('workspace.asset.action_tree');
+          treeBtn.onclick = () => {
+            workspaceView.selectAndShowCommit(usage.commitId);
+            applySurfaceAssetHighlightForMode('tree');
+            renderAssetDetailDrawer();
+          };
+          actions.appendChild(treeBtn);
+        }
+
+        if (workspaceView.getCommitRow(usage.commitId)) {
+          const dagBtn = document.createElement('button');
+          dagBtn.type = 'button';
+          dagBtn.className = 'asset-detail-btn';
+          dagBtn.dataset.action = 'view-turn-dag';
+          dagBtn.dataset.commitId = usage.commitId;
+          dagBtn.textContent = t('workspace.asset.action_dag');
+          dagBtn.onclick = () => {
+            void openCommitHistoryDag(commitRow, {
+              preferCandidateKey: usage.candidateKey || null,
+              preferRunId: usage.runId || null,
+              highlightAssetId: dossier.assetId
+            });
+          };
+          actions.appendChild(dagBtn);
+        }
+
+        const msgBtn = document.createElement('button');
+        msgBtn.type = 'button';
+        msgBtn.className = 'asset-detail-btn';
+        msgBtn.dataset.action = 'locate-asset-msg';
+        msgBtn.dataset.commitId = usage.commitId;
+        msgBtn.textContent = t('workspace.asset.action_msg');
+        msgBtn.onclick = () => {
+          const preferUser = usage.roles.includes('introduced') && !usage.roles.includes('generated');
+          const explicitRunId =
+            assetInspectorState.focusedRunId &&
+            (assetInspectorState.focusedRunId === usage.runId ||
+              assetInspectorState.focusedCommitId === usage.commitId)
+              ? assetInspectorState.focusedRunId
+              : usage.runId;
+          void locateAssetInMessageStream(dossier.assetId, commitRow, {
+            runId: explicitRunId || null,
+            preferUser
+          });
+        };
+        actions.appendChild(msgBtn);
+
+        li.appendChild(actions);
+        ul.appendChild(li);
+      }
+      tlSec.appendChild(ul);
+    }
+    body.appendChild(tlSec);
+
+    drawer.appendChild(body);
+    drawer.hidden = false;
+  }
+
+  function renderHistoryNodeDrawerContent(drawer) {
+    const nodeId = assetInspectorState.focusedHistoryNodeId;
+    const nodeData = findActiveDagNode(historyDagSurface.nodes, { nodeId, roleId: nodeId });
+    const summary = collectNodeAssetSummary(nodeData);
+    const catalog = getCurrentAssetCatalog();
+
+    const header = document.createElement('header');
+    header.className = 'asset-detail-header';
+    const titleGroup = document.createElement('div');
+    titleGroup.className = 'asset-detail-title-group';
+    const titleEl = document.createElement('h3');
+    titleEl.id = 'asset-detail-title';
+    titleEl.className = 'asset-detail-title';
+    titleEl.textContent = nodeData
+      ? resolveEdgeEndpointDisplayName(summary.nodeId, summary.roleId, historyDagSurface)
+      : t('workspace.asset.node_drawer_badge');
+    titleGroup.appendChild(titleEl);
+
+    const badges = document.createElement('div');
+    badges.className = 'asset-detail-badges';
+    const roBadge = document.createElement('span');
+    roBadge.className = 'asset-detail-badge';
+    roBadge.textContent = t('workspace.asset.node_drawer_badge');
+    badges.appendChild(roBadge);
+    if (nodeData?.selected_model?.model_name || nodeData?.selected_model?.model_id) {
+      const mBadge = document.createElement('span');
+      mBadge.className = 'asset-detail-badge is-generated';
+      mBadge.textContent = String(
+        nodeData.selected_model.model_name || nodeData.selected_model.model_id
+      );
+      badges.appendChild(mBadge);
+    }
+    titleGroup.appendChild(badges);
+
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'asset-detail-close';
+    closeBtn.setAttribute('aria-label', t('workspace.asset.close'));
+    closeBtn.textContent = '✕';
+    closeBtn.onclick = () => closeAssetDetailDrawer(true);
+    header.appendChild(titleGroup);
+    header.appendChild(closeBtn);
+    drawer.appendChild(header);
+
+    const body = document.createElement('div');
+    body.className = 'asset-detail-body';
+
+    const appendFactSection = (headingText, facts, omittedCount, stateHint) => {
+      const sec = document.createElement('section');
+      sec.className = 'asset-detail-section';
+      const h = document.createElement('h4');
+      h.textContent = `${headingText} (${facts.length})`;
+      sec.appendChild(h);
+
+      if (facts.length === 0) {
+        const empty = document.createElement('p');
+        empty.className = 'asset-detail-note';
+        empty.textContent = t('workspace.asset.node_empty');
+        sec.appendChild(empty);
+      } else {
+        const ul = document.createElement('ul');
+        ul.className = 'asset-detail-node-list';
+        for (const fact of facts) {
+          const li = document.createElement('li');
+          li.className = 'asset-detail-node-item';
+          const main = document.createElement('div');
+          main.className = 'asset-detail-node-item-main';
+          const nameEl = document.createElement('div');
+          nameEl.className = 'asset-detail-node-item-name';
+          const dossier = fact.asset_id ? catalog.byId.get(fact.asset_id) : null;
+          const label = dossier?.displayName || fact.filename || getEdgeFactKindLabel(fact.kind || 'raw_media');
+          nameEl.textContent = `${getAssetModalityIcon(dossier?.modality || fact.modality || fact.kind)} ${label}`;
+          main.appendChild(nameEl);
+
+          const metaParts = [getEdgeFactKindLabel(fact.kind || 'raw_media')];
+          if (stateHint) metaParts.push(getEdgeStateLabel(stateHint));
+          if (fact.coverage) metaParts.push(getEdgeCoverageLabel(fact.coverage));
+          if (fact.status) metaParts.push(getEdgeMediaStatusLabel(fact.status));
+          const metaEl = document.createElement('div');
+          metaEl.className = 'asset-detail-node-item-meta';
+          metaEl.textContent = metaParts.filter(Boolean).join(' · ');
+          main.appendChild(metaEl);
+          li.appendChild(main);
+
+          if (fact.asset_id) {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'asset-detail-btn';
+            btn.dataset.assetId = fact.asset_id;
+            btn.textContent = t('workspace.asset.details_btn');
+            btn.onclick = () => {
+              openAssetDetailDrawer(fact.asset_id, {
+                source: 'history_node',
+                commitId: historyDagSurface.commitId,
+                runId: historyDagSurface.activeRunId,
+                triggerEl: btn
+              });
+            };
+            li.appendChild(btn);
+          }
+          ul.appendChild(li);
+        }
+        sec.appendChild(ul);
+      }
+
+      if (omittedCount > 0) {
+        const om = document.createElement('p');
+        om.className = 'asset-detail-note';
+        om.textContent = t('workspace.asset.node_omitted').replace('{n}', String(omittedCount));
+        sec.appendChild(om);
+      }
+      body.appendChild(sec);
+    };
+
+    appendFactSection(
+      t('workspace.asset.node_inputs'),
+      summary.inputs,
+      summary.omittedInputsCount,
+      summary.inputSource === 'planned' ? 'planned' : null
+    );
+    appendFactSection(
+      t('workspace.asset.node_outputs'),
+      summary.outputs,
+      summary.omittedOutputsCount,
+      null
+    );
+
+    drawer.appendChild(body);
+  }
+
+  function openAssetDetailDrawer(
+    assetId,
+    { source = 'unknown', commitId = null, runId = null, triggerEl = null, ensureCanvasTab = false } = {}
+  ) {
+    if (!assetId || typeof assetId !== 'string') return;
+    // Dismiss popovers & node inspector without writing back untouched node drafts
+    const inspector = document.getElementById('node-inspector-popover');
+    if (inspector) inspector.style.display = 'none';
+    currentInspectedNodeRoleId = null;
+    const macroDropdown = document.getElementById('macro-dropdown');
+    if (macroDropdown) macroDropdown.style.display = 'none';
+    closeDagEdgePopover(false);
+    closeDagEdgePopoverForSurface(historyDagSurface, false);
+
+    if (ensureCanvasTab && typeof window !== 'undefined' && window.innerWidth <= 1024) {
+      const tabCanvas = document.getElementById('tab-btn-canvas');
+      if (tabCanvas && !tabCanvas.classList.contains('active')) tabCanvas.click();
+    }
+
+    const switchingAsset = assetInspectorState.assetId !== assetId || assetInspectorState.mode !== 'asset';
+    assetInspectorState.mode = 'asset';
+    assetInspectorState.assetId = assetId;
+    assetInspectorState.highlightActive = true;
+    assetInspectorState.focusedHistoryNodeId = null;
+    assetInspectorState.focusedCommitId = commitId || null;
+    assetInspectorState.focusedRunId = runId || null;
+    if (switchingAsset) {
+      assetInspectorState.previewLoaded = false;
+      assetInspectorState.textExpanded = false;
+    }
+    if (triggerEl) {
+      assetInspectorState.lastTriggerEl = triggerEl;
+    }
+
+    applySurfaceAssetHighlightForMode(workspaceView.getViewMode());
+    renderAssetDetailDrawer();
+  }
+
+  function openHistoryNodeAssetDrawer(nodeData, triggerEl = null) {
+    if (!nodeData || workspaceView.getViewMode() !== 'history_dag') return;
+    closeDagEdgePopoverForSurface(historyDagSurface, false);
+    const nid = nodeData.node_id || nodeData.role_id || '';
+    if (!nid) return;
+    assetInspectorState.mode = 'history_node';
+    assetInspectorState.assetId = null;
+    assetInspectorState.highlightActive = false;
+    assetInspectorState.focusedHistoryNodeId = nid;
+    assetInspectorState.lastTriggerEl = triggerEl || null;
+    workspaceView.clearHighlightedAsset();
+    applyHistoryNodeFocus(nid);
+    renderAssetDetailDrawer();
+  }
+
+  function refreshAssetDetailDrawerIfOpen({ gentle = false } = {}) {
+    const drawer = document.getElementById('asset-detail-drawer');
+    if (!drawer || drawer.hidden || !assetInspectorState.mode) return;
+    if (gentle && assetInspectorState.mode === 'asset') {
+      const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+      const focusInsideDrawer = Boolean(activeEl && drawer.contains(activeEl));
+      if (focusInsideDrawer && assetInspectorState.previewLoaded) return;
+    }
+    renderAssetDetailDrawer();
+  }
+
+  const messagesFlowForAssetTrace = document.getElementById('messages-flow');
+  if (messagesFlowForAssetTrace && !messagesFlowForAssetTrace._hasAssetTraceListener) {
+    messagesFlowForAssetTrace.addEventListener('click', (ev) => {
+      const btn = ev.target?.closest?.('.msg-asset-trace-btn[data-action="trace-asset"]');
+      if (!btn) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      const assetId = btn.dataset.assetId || '';
+      const runId = btn.dataset.runId || btn.closest?.('[data-run-id]')?.dataset?.runId || null;
+      if (!assetId) return;
+      openAssetDetailDrawer(assetId, {
+        source: 'stream',
+        runId,
+        triggerEl: btn,
+        ensureCanvasTab: true
+      });
+    });
+    messagesFlowForAssetTrace._hasAssetTraceListener = true;
   }
 
   document.getElementById('history-dag-back-live')?.addEventListener('click', () => {
@@ -7306,6 +8454,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   function openNodeInspector(cardEl, nodeData) {
     if (isWorkflowExecuting || isAwaitingCommitResolution) return;
     closeDagEdgePopover();
+    closeAssetDetailDrawer(false);
     const popover = document.getElementById('node-inspector-popover');
     if (!popover) return;
 
@@ -7940,6 +9089,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
 
     // Trigger Stage 2: The "Panic" Split Transition
+    closeAssetDetailDrawer(false);
     workspaceView.beginRun(window.historyAccountId ? gsAtPreflight : null, reRouteOptions.isSwitch, getWorkspaceSyncOptions());
     setWorkflowActive(true);
     setWorkflowExecutionLocked(true);
@@ -7981,34 +9131,48 @@ document.addEventListener('DOMContentLoaded', async () => {
       
       let attachmentsHtml = '';
       if (selectedFiles.length > 0) {
+        const liveDisambiguators = computeSessionAssetPrefixes([
+          ...selectedFiles,
+          ...(window.gitState?.assetVault ? Object.values(window.gitState.assetVault) : [])
+        ], 6);
         attachmentsHtml = '<div class="user-attachments-grid">' + 
           selectedFiles.map(f => {
+            const aid = String(f.assetId || f.id || '');
+            const prefix = aid ? (liveDisambiguators.get(aid) || '') : '';
+            const displayName = prefix && f.name !== aid ? `${f.name} #${prefix}` : f.name;
             const sizeStr = formatFileSize(f.size);
+            const assetAttr = aid ? ` data-asset-id="${escapeHtml(aid)}"` : '';
+            const runAttr = ` data-run-id="${escapeHtml(runId)}"`;
+            const traceBtnHtml = aid
+              ? `<button type="button" class="msg-asset-trace-btn" data-action="trace-asset" data-asset-id="${escapeHtml(aid)}" data-run-id="${escapeHtml(runId)}" title="${escapeHtml(t('workspace.asset.trace_title'))}">${escapeHtml(t('workspace.asset.trace_btn'))}</button>`
+              : '';
             const isImg = f.previewUrl || (f.type && f.type.startsWith('image/')) || f.modality === 'image';
             if (isImg && f.previewUrl) {
               return `
-                <div class="user-asset-card" title="${escapeHtml(f.name)} (${sizeStr})">
+                <div class="user-asset-card"${assetAttr}${runAttr} title="${escapeHtml(displayName)} (${sizeStr})">
                   <div class="user-asset-thumb-box">
-                    <img src="${escapeHtml(f.previewUrl)}" class="user-asset-thumb-img" alt="${escapeHtml(f.name)}" />
+                    <img src="${escapeHtml(f.previewUrl)}" class="user-asset-thumb-img" alt="${escapeHtml(displayName)}" />
                   </div>
                   <div class="user-asset-meta-col">
-                    <span class="user-asset-filename">${escapeHtml(f.name)}</span>
+                    <span class="user-asset-filename">${escapeHtml(displayName)}</span>
                     <span class="user-asset-filesize">${sizeStr}</span>
                   </div>
+                  ${traceBtnHtml}
                 </div>
               `;
             } else {
               const isPdf = (f.name || '').toLowerCase().endsWith('.pdf') || f.modality === 'pdf';
               const docIcon = isPdf ? '📄' : f.modality === 'audio' ? '🎙️' : '📎';
               return `
-                <div class="user-asset-card" title="${escapeHtml(f.name)} (${sizeStr})">
+                <div class="user-asset-card"${assetAttr}${runAttr} title="${escapeHtml(displayName)} (${sizeStr})">
                   <div class="user-asset-thumb-box is-doc">
                     <span class="user-asset-doc-icon">${docIcon}</span>
                   </div>
                   <div class="user-asset-meta-col">
-                    <span class="user-asset-filename">${escapeHtml(f.name)}</span>
+                    <span class="user-asset-filename">${escapeHtml(displayName)}</span>
                     <span class="user-asset-filesize">${sizeStr}</span>
                   </div>
+                  ${traceBtnHtml}
                 </div>
               `;
             }
@@ -10088,17 +11252,44 @@ document.addEventListener('DOMContentLoaded', async () => {
 
         if (modality === 'image') {
           appendGeneratedImage(mediaGallery, {
-            url: previewUrl, id: assetId, name: data.role_name, mimeType: data.mime_type
+            url: previewUrl,
+            id: assetId,
+            name: data.filename || data.role_name,
+            mimeType: data.mime_type,
+            runId: currentActiveRunId || ''
           });
         } else if (modality === 'audio') {
+          const audioCard = document.createElement('div');
+          audioCard.className = 'generated-audio-card';
+          if (assetId) audioCard.dataset.assetId = String(assetId);
+          if (currentActiveRunId) audioCard.dataset.runId = String(currentActiveRunId);
           const audioEl = document.createElement('audio');
           audioEl.controls = true;
           audioEl.src = previewUrl;
           audioEl.style.width = '100%';
-          mediaGallery.appendChild(audioEl);
+          audioCard.appendChild(audioEl);
+          const audioFooter = document.createElement('div');
+          audioFooter.className = 'generated-audio-footer';
+          const audioTitle = document.createElement('span');
+          audioTitle.textContent = `🎙️ ${data.filename || data.role_name || (getLocale() === 'en' ? 'Generated Audio' : 'AI 生成音频')}`;
+          audioFooter.appendChild(audioTitle);
+          if (assetId) {
+            const traceBtn = document.createElement('button');
+            traceBtn.type = 'button';
+            traceBtn.className = 'msg-asset-trace-btn';
+            traceBtn.dataset.action = 'trace-asset';
+            traceBtn.dataset.assetId = String(assetId);
+            if (currentActiveRunId) traceBtn.dataset.runId = String(currentActiveRunId);
+            traceBtn.title = t('workspace.asset.trace_title');
+            traceBtn.textContent = t('workspace.asset.trace_btn');
+            audioFooter.appendChild(traceBtn);
+          }
+          audioCard.appendChild(audioFooter);
+          mediaGallery.appendChild(audioCard);
         }
       }
       scheduleDagConnectorsRefresh();
+      refreshAssetDetailDrawerIfOpen({ gentle: true });
     } else if (event === 'text_chunk') {
       const rawChunk = data.chunk || '';
       const cleanChunk = rawChunk.replace(/【执行输出】\s*/g, '');
@@ -10777,7 +11968,13 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   // Close dropdowns & popovers on outside click
   document.addEventListener('click', (e) => {
-    if (e.target.closest('#workspace-view-switcher')) return;
+    if (
+      e.target.closest('#workspace-view-switcher') ||
+      e.target.closest('#asset-detail-drawer') ||
+      e.target.closest('.msg-asset-trace-btn')
+    ) {
+      return;
+    }
     const macroDropdown = document.getElementById('macro-dropdown');
     if (macroDropdown && !e.target.closest('#macro-capsule-btn') && !e.target.closest('#macro-dropdown')) {
       macroDropdown.style.display = 'none';
@@ -10812,7 +12009,10 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
-      if (historyDagSurface.openEdgeKey) {
+      const assetDrawer = document.getElementById('asset-detail-drawer');
+      if (assetDrawer && !assetDrawer.hidden) {
+        closeAssetDetailDrawer(true);
+      } else if (historyDagSurface.openEdgeKey) {
         closeDagEdgePopoverForSurface(historyDagSurface, true);
       } else if (liveDagSurface.openEdgeKey) {
         closeDagEdgePopover(true);
@@ -11257,6 +12457,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         renderHistoryDagView(row, res);
       }
     }
+    refreshAssetDetailDrawerIfOpen({ gentle: false });
   };
   if (getLocale() !== initialLocale) refreshWorkflowLocale();
 
