@@ -121,8 +121,16 @@ npx wrangler secret put R2_ACCESS_KEY_ID
 npx wrangler secret put R2_SECRET_ACCESS_KEY
 
 # 敏感数据持久化专用盐值 (用于礼品卡哈希与账号注销墓碑哈希派生，至少 32 字符随机串, 生产环境必填)
-# (重要：切勿与 JWT_SECRET 复用！独立盐值可确保日常轮转 JWT 密钥时，现有兑换码和注销标记仍可继续识别)
+# (重要：切勿与 JWT_SECRET 复用！独立盐值可确保日常轮转 JWT 密钥时，现有兑换码和注销标记仍可继续识别。未配置 PERSISTENT_DATA_SALT 时仍兼容回退读取旧版 GIFT_CARD_SALT。)
 npx wrangler secret put PERSISTENT_DATA_SALT
+
+# 可选：OAuth 第三方登录凭据（在对应平台配置回调地址：
+#   GitHub: ${FRONTEND_URL}/api/auth/callback/github
+#   Google: ${FRONTEND_URL}/api/auth/callback/google）
+npx wrangler secret put GITHUB_CLIENT_ID
+npx wrangler secret put GITHUB_CLIENT_SECRET
+npx wrangler secret put GOOGLE_CLIENT_ID
+npx wrangler secret put GOOGLE_CLIENT_SECRET
 ```
 
 ---
@@ -225,16 +233,17 @@ npm run dev
 在本地开发调试或提交 PR 之前，可运行本地全量自动化测试：
 
 ```bash
-# 运行单元、Worker 集成及内存 SQLite 测试
+# 运行单元、Worker 集成、内存 SQLite、多轮意图与资产召回套件
 npm test
 
 # 运行 TypeScript 严格类型检查（源码与测试套件）
 npm run typecheck
 npm run typecheck:test
 
-# 执行代码风格与静态规则检查
+# 执行代码风格、静态规则与浏览器依赖安全公告检查
 npm run format:check
 npm run lint
+node scripts/check-browser-dependencies.mjs --advisories
 
 # 启动本地边缘仿真开发服务器
 npm run dev
@@ -242,8 +251,9 @@ npm run dev
 
 ### 各套件验证什么
 
-- `tests/unit_test.ts` 使用可控输入验证模型筛选、模板温饱规则、岗位选模、评分和缓存签名。
+- `tests/unit_test.ts` 使用可控输入验证模型筛选、模板温饱规则、岗位选模、评分、工作台前端辅助逻辑和缓存签名。
 - `tests/integration_test.ts` 通过 Worker 路由发起请求，模拟 D1、R2、AI 和上游响应，覆盖浏览器、Edge、VPS 作为首尾节点的九种组合，以及浏览器交接、云端续接和 SSE 完成。
-- `tests/sqlite_state_closure_test.ts` 将仓库迁移应用到内存 SQLite，验证真实唯一约束、事务、并发更新、结算重试、会话占用和冻结计划续接。该套件使用模拟 R2 和推理。
+- `tests/sqlite_state_closure_test.ts` 将仓库迁移应用到内存 SQLite，验证真实唯一约束、事务、并发更新、结算重试、会话占用、安全响应头和冻结计划续接。该套件使用模拟 R2 和推理。
+- `tests/intent_test.ts`、`tests/recall_test.ts` 与 `tests/intent_eval.ts --verify` 分别验证 Stage 0A 历史资产召回排序、Stage 0B/0C 多轮意图仲裁规则，以及合成评测记录的离线回放一致性。
 
 发布媒体处理或推理相关改动前，分别记录浏览器和真实节点的检查结果。调度矩阵验证指派和续接；WebGPU 模型加载、PDF 渲染、Workers AI 推理和 VPS 网关各自需要对应环境的实测。

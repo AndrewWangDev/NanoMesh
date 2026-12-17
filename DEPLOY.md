@@ -121,8 +121,16 @@ npx wrangler secret put R2_ACCESS_KEY_ID
 npx wrangler secret put R2_SECRET_ACCESS_KEY
 
 # Dedicated persistent data salt for gift card and tombstone hashes (>= 32 random characters, Required in production)
-# (Important: Never reuse JWT_SECRET. An independent salt ensures that routine JWT key rotations do not invalidate stored gift cards or account deletion cooldowns)
+# (Important: Never reuse JWT_SECRET. An independent salt ensures that routine JWT key rotations do not invalidate stored gift cards or account deletion cooldowns. Legacy GIFT_CARD_SALT is still accepted as a fallback when PERSISTENT_DATA_SALT is unset.)
 npx wrangler secret put PERSISTENT_DATA_SALT
+
+# Optional: OAuth sign-in providers (configure callback URLs in each provider app as:
+#   GitHub: ${FRONTEND_URL}/api/auth/callback/github
+#   Google: ${FRONTEND_URL}/api/auth/callback/google)
+npx wrangler secret put GITHUB_CLIENT_ID
+npx wrangler secret put GITHUB_CLIENT_SECRET
+npx wrangler secret put GOOGLE_CLIENT_ID
+npx wrangler secret put GOOGLE_CLIENT_SECRET
 ```
 
 ---
@@ -225,16 +233,17 @@ Use your configured database name. For the automated suites below, inference is 
 Run the local automated test suite before opening pull requests or deploying changes:
 
 ```bash
-# Run unit, Worker integration and in-memory SQLite tests
+# Run unit, Worker integration, real in-memory SQLite, intent & asset-recall suites
 npm test
 
 # Run TypeScript static type check (source and test suites)
 npm run typecheck
 npm run typecheck:test
 
-# Check code formatting and static lint rules
+# Check code formatting, static lint rules and browser dependency advisories
 npm run format:check
 npm run lint
+node scripts/check-browser-dependencies.mjs --advisories
 
 # Start local Miniflare edge simulation server
 npm run dev
@@ -242,8 +251,9 @@ npm run dev
 
 ### What each suite verifies
 
-- `tests/unit_test.ts` checks model filtering, template eligibility, role selection, scoring and cache signatures with controlled inputs.
+- `tests/unit_test.ts` checks model filtering, template eligibility, role selection, scoring, workbench UI helpers and cache signatures with controlled inputs.
 - `tests/integration_test.ts` sends requests through the Worker with simulated D1, R2, AI and upstream responses. It exercises all nine browser/Edge/VPS head–tail combinations, browser handover, cloud resumption and SSE completion.
-- `tests/sqlite_state_closure_test.ts` applies the repository migrations to an in-memory SQLite database. It exercises actual unique constraints, transactions, concurrent updates, billing retries, session ownership and frozen-plan continuation. R2 and inference are simulated.
+- `tests/sqlite_state_closure_test.ts` applies the repository migrations to an in-memory SQLite database. It exercises actual unique constraints, transactions, concurrent updates, billing retries, session ownership, security headers and frozen-plan continuation. R2 and inference are simulated.
+- `tests/intent_test.ts`, `tests/recall_test.ts`, and `tests/intent_eval.ts --verify` verify Stage 0A historical asset recall ranking, Stage 0B/0C multi-turn intent arbitration rules, and offline replay integrity of recorded synthetic evaluation choices.
 
 Before shipping changes to media handling or inference, record browser and live-node checks separately. The scheduling matrix tests dispatch and continuation; WebGPU model loading, PDF rendering, Workers AI inference and the VPS gateway each require their corresponding runtime.

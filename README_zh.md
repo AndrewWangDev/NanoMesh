@@ -37,7 +37,7 @@ NanoMesh 是一套支持自主部署的 AI 工作台与编排引擎。输入任�
 | :--- | :--- |
 | **岗位与模型解耦** | 以输入输出模态和有序能力标签定义岗位，运行时为各岗位选择兼容模型。 |
 | **异构算力调度** | 在兼容条件下使用 WebGPU/Wasm、Workers AI 或远程推理端点。 |
-| **可视化执行计划** | 查看实际模板、模型、节点进度与结果，可改选模板、切换兼容模型或微调岗位提示词，以冻结的本轮输入重新执行。 |
+| **可视化执行计划** | 查看实际模板、模型、DAG 箭头资产流向、节点输入输出明细、只读 Git 会话树、历史提交 DAG 与资产详情；可改选模板、切换兼容模型或微调岗位提示词，以冻结的本轮输入重新执行。 |
 | **多模态编排** | 支持有序多阶段工作流和并行执行，可组合媒体感知、文本分析和图片生成，也可在浏览器解析支持的文档。 |
 | **多轮任务树** | 按当前任务选取相关历史结果与媒体，支持续接结果、回溯原始素材、融合新证据和切换任务分支。 |
 | **可恢复的交付流程** | 支持恢复中断的结果，并在重新打开会话时查看已保存的历史。 |
@@ -105,32 +105,34 @@ npm run deploy
 ## 工程验证
 
 ```bash
-npm test
+npm test                                                # 单元、Worker 集成、内存 SQLite、多轮意图与资产召回套件
 npm run typecheck:all
 npm run lint
 npm run format:check
+node scripts/check-browser-dependencies.mjs --advisories
 ```
 
-| 最近一次已验证的代码基线 | 结果 |
+| 最近一次已验证基线（`599fbb0`，本地门禁） | 结果 |
 | :--- | :--- |
-| 单元测试套件 | 27 / 27 |
-| Worker 集成场景 | 28 / 28 |
-| SQLite 真实 D1 迁移 | 39 份成功应用 |
+| 单元测试套件 | 37 / 37 |
+| Worker 集成场景 | 30 / 30 |
+| SQLite 真实 D1 迁移 | 40 份成功应用 |
+| 多轮意图与资产召回套件 | 通过（意图单元、召回对照与离线回放核验） |
 | 浏览器依赖清单 | 20 项验证通过 |
 | 类型、Lint、格式与依赖安全门禁 | 通过 |
 
-[2026-12-04 · `726a13bd` 的 CI 记录](https://github.com/AndrewWangDev/NanoMesh/actions/runs/47332644109)
+分支实时状态：[GitHub Actions CI Quality Gate](https://github.com/AndrewWangDev/NanoMesh/actions/workflows/ci.yml)
 
 | 源码入口 | 文件 |
 | :--- | :--- |
-| 模型仲裁与岗位能力 | [`src/orchestration/`](src/orchestration/) |
+| 模型仲裁、意图解析与岗位能力 | [`src/orchestration/`](src/orchestration/) |
 | 权威状态与运行恢复 | [`src/api/session.ts`](src/api/session.ts) |
 | 按运行保存历史 | [`src/api/history.ts`](src/api/history.ts) |
-| 浏览器执行与画布 | [`public/app.js`](public/app.js) · [`public/local-runner.js`](public/local-runner.js) |
+| 浏览器执行与工作台视图 | [`public/app.js`](public/app.js) · [`public/local-runner.js`](public/local-runner.js) · [`public/workspace-view.js`](public/workspace-view.js) · [`public/dag-edges.js`](public/dag-edges.js) · [`public/history-dag.js`](public/history-dag.js) · [`public/asset-inspector.js`](public/asset-inspector.js) |
 | 测试 | [`tests/`](tests/) |
 
-## 开源协议
+## 开源协议与社区
 
-[MIT](LICENSE) · [第三方模型及依赖声明](NOTICE)。第三方模型和服务遵循各自的许可证及服务条款。
+[MIT](LICENSE) · [第三方模型及依赖声明](NOTICE) · [贡献指南](.github/CONTRIBUTING.md) · [安全策略](.github/SECURITY.md)。第三方模型和服务遵循各自的许可证及服务条款。
 
 Built by [Andrew Wang Dev](https://andrewwangdev.com).

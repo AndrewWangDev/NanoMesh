@@ -37,7 +37,7 @@ The orchestrator combines **browser inference**, **Cloudflare Workers AI**, and 
 | :--- | :--- |
 | **Role-first orchestration** | Define input/output modalities and capability tags once; resolve eligible models per role. Templates remain separate from model endpoints. |
 | **Three-tier execution** | Run compatible workloads locally with WebGPU/Wasm, on Workers AI, or on a remote inference endpoint. |
-| **Visible execution plans** | Inspect the selected template, model assignments, per-node progress and outputs. Change the template, choose an eligible model or edit a role prompt, then rerun the same round with its frozen inputs. |
+| **Visible execution plans** | Inspect the selected template, model assignments, edge asset flow, per-node inputs/outputs, read-only Git session tree, historical commit DAGs and asset details. Change the template, choose an eligible model or edit a role prompt, then rerun the same round with its frozen inputs. |
 | **Multimodal workflows** | Supports ordered multi-stage workflows with parallel execution patterns for perception, text analysis, and image generation. Parse supported documents in the browser. |
 | **Multi-turn task state** | Context-aware multi-turn execution with selective evidence retrieval. Refine a result, revisit source media, combine evidence, or switch task branches. |
 | **Recoverable delivery** | Recover interrupted results and return to saved conversations. |
@@ -105,32 +105,34 @@ npm run deploy    # deploy your configured Worker
 ## Engineering & verification
 
 ```bash
-npm test                  # unit + simulated Worker integration + real in-memory SQLite
+npm test                                                # unit, Worker integration, real SQLite, intent & asset-recall suites
 npm run typecheck:all
 npm run lint
 npm run format:check
+node scripts/check-browser-dependencies.mjs --advisories
 ```
 
-| Latest verified code baseline | Result |
+| Latest verified baseline (`599fbb0`, local gate) | Result |
 | :--- | :--- |
-| Unit test suites | 27 / 27 |
-| Worker integration scenarios | 28 / 28 |
-| Real D1 SQLite migrations | 39 applied successfully |
+| Unit test suites | 37 / 37 |
+| Worker integration scenarios | 30 / 30 |
+| Real D1 SQLite migrations | 40 applied successfully |
+| Multi-turn intent & asset recall suites | Passed (unit, recall & offline eval verification) |
 | Browser dependency inventory | 20 entries verified |
 | Typecheck, lint, formatting and dependency gate | Passed |
 
-[CI results for `726a13bd` (2026-12-04)](https://github.com/AndrewWangDev/NanoMesh/actions/runs/47332644109)
+Live branch status: [GitHub Actions CI Quality Gate](https://github.com/AndrewWangDev/NanoMesh/actions/workflows/ci.yml)
 
 | Code guide | Start here |
 | :--- | :--- |
-| Routing and competence | [`src/orchestration/`](src/orchestration/) |
+| Routing, intent arbitration and competence | [`src/orchestration/`](src/orchestration/) |
 | Durable run state and recovery | [`src/api/session.ts`](src/api/session.ts) |
 | Per-run history | [`src/api/history.ts`](src/api/history.ts) |
-| Browser execution and canvas | [`public/app.js`](public/app.js) · [`public/local-runner.js`](public/local-runner.js) |
+| Browser execution and workbench | [`public/app.js`](public/app.js) · [`public/local-runner.js`](public/local-runner.js) · [`public/workspace-view.js`](public/workspace-view.js) · [`public/dag-edges.js`](public/dag-edges.js) · [`public/history-dag.js`](public/history-dag.js) · [`public/asset-inspector.js`](public/asset-inspector.js) |
 | Test harness | [`tests/`](tests/) |
 
-## License
+## License & community
 
-[MIT](LICENSE) · [Third-party attribution and model notices](NOTICE). Third-party models and services are subject to their respective licenses and terms.
+[MIT](LICENSE) · [Third-party attribution and model notices](NOTICE) · [Contributing](.github/CONTRIBUTING.md) · [Security policy](.github/SECURITY.md). Third-party models and services are subject to their respective licenses and terms.
 
 Built by [Andrew Wang Dev](https://andrewwangdev.com).

@@ -2,7 +2,7 @@
 
 NanoMesh sends different stages of a multimodal task to models that can do the work. For example, a workflow can extract details from a document or image, collect the evidence, and pass it to a text model for synthesis. The canvas shows the resulting template, model assignments and progress.
 
-[Open the workspace](https://nano.andrewwangdev.com) · [Repository](https://github.com/AndrewWangDev/NanoMesh) · [工程设计说明](docs/engineering.zh-CN.md)
+[Open the workspace](https://nano.andrewwangdev.com) · [Repository](https://github.com/AndrewWangDev/NanoMesh) · [Engineering notes](docs/engineering.md) · [中文工程说明](docs/engineering.zh-CN.md)
 
 ## Choosing models for each stage
 

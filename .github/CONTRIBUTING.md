@@ -17,6 +17,8 @@ Use Node.js 22.12.0 or later and npm. For browser inference changes, test with a
    ```bash
    npm run typecheck:all
    npm run lint
+   npm run format:check
+   node scripts/check-browser-dependencies.mjs --advisories
    npm test
    ```
 
@@ -30,8 +32,8 @@ Use Node.js 22.12.0 or later and npm. For browser inference changes, test with a
    git checkout -b fix/issue-description
    ```
 
-2. **Commit Conventions**:
-   We follow the [Conventional Commits](https://www.conventionalcommits.org/) specification:
+2. **Commit Messages**:
+   Keep commit subjects concise, descriptive, and free of internal tracking or audit IDs. We recommend [Conventional Commits](https://www.conventionalcommits.org/) prefixes when applicable:
    - `feat(...)`: A new feature or capability
    - `fix(...)`: A bug fix or patch
    - `docs(...)`: Documentation only changes

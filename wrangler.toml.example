@@ -18,6 +18,12 @@
 #    wrangler secret put Cloudflare_Account_ID
 #    wrangler secret put R2_ACCESS_KEY_ID
 #    wrangler secret put R2_SECRET_ACCESS_KEY
+#    # Optional (Heavy VPS jwt_ephemeral default key & OAuth providers):
+#    # wrangler secret put HEAVY_JWT_SECRET
+#    # wrangler secret put GITHUB_CLIENT_ID
+#    # wrangler secret put GITHUB_CLIENT_SECRET
+#    # wrangler secret put GOOGLE_CLIENT_ID
+#    # wrangler secret put GOOGLE_CLIENT_SECRET
 # 6. Deploy:
 #    npm run deploy
 # ==============================================================================
