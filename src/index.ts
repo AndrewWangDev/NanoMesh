@@ -30,6 +30,24 @@ function getCorsHeaders(env: Env) {
   };
 }
 
+function appendNoTransformIfHtml(res: Response): void {
+  const mediaType = (res.headers.get("Content-Type") || "").split(";")[0].trim().toLowerCase();
+  if (mediaType !== "text/html") return;
+  const existing = res.headers.get("Cache-Control");
+  if (!existing || !existing.trim()) {
+    res.headers.set("Cache-Control", "no-transform");
+    return;
+  }
+  const directives = existing
+    .split(",")
+    .map((part) => part.trim())
+    .filter(Boolean);
+  if (!directives.some((dir) => dir.toLowerCase() === "no-transform")) {
+    directives.push("no-transform");
+    res.headers.set("Cache-Control", directives.join(", "));
+  }
+}
+
 function applySecurityHeaders(res: Response, isAdmin: boolean = false): Response {
   res.headers.set("X-Content-Type-Options", "nosniff");
   res.headers.set("X-Frame-Options", isAdmin ? "DENY" : "SAMEORIGIN");
@@ -59,6 +77,9 @@ function applySecurityHeaders(res: Response, isAdmin: boolean = false): Response
       "frame-ancestors 'self'; " +
       "object-src 'none'; base-uri 'self';";
   res.headers.set("Content-Security-Policy", csp);
+  // Prevent Cloudflare edge HTML rewriting (e.g., JS Detections inline script injection)
+  // while keeping strict script-src CSP without 'unsafe-inline'.
+  appendNoTransformIfHtml(res);
   return res;
 }
 

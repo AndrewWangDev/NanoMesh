@@ -6621,6 +6621,133 @@ async function verifyWave2SecurityAndCronRegressions(
   );
   assert.equal(pubAssetRes.headers.get("Cache-Control"), "public, max-age=31536000, immutable");
 
+  // 7. HTML responses include Cache-Control: no-transform to suppress edge inline script injection
+  // while keeping strict script-src CSP intact and leaving non-HTML static assets unchanged.
+  const htmlAssetEnv: Env = {
+    ...w2Env,
+    ASSETS: {
+      fetch: async (input: RequestInfo | URL) => {
+        const reqUrl = new URL(
+          typeof input === "string" ? input : input instanceof URL ? input.href : input.url
+        );
+        if (reqUrl.pathname === "/" || reqUrl.pathname === "/index.html") {
+          return new Response("<!doctype html><html><body>index</body></html>", {
+            status: 200,
+            headers: {
+              "Content-Type": "text/html",
+              "Cache-Control": "public, max-age=0, must-revalidate"
+            }
+          });
+        }
+        if (reqUrl.pathname === "/admin.html") {
+          return new Response("<!doctype html><html><body>admin</body></html>", {
+            status: 200,
+            headers: {
+              "Content-Type": "text/html; charset=utf-8",
+              "Cache-Control": "public, max-age=0, must-revalidate"
+            }
+          });
+        }
+        if (reqUrl.pathname === "/terms.html" || reqUrl.pathname === "/privacy.html") {
+          return new Response("<!doctype html><html><body>legal</body></html>", {
+            status: 200,
+            headers: {
+              "Content-Type": "text/html",
+              "Cache-Control": "public, max-age=0, no-transform"
+            }
+          });
+        }
+        if (reqUrl.pathname === "/404.html") {
+          return new Response("<!doctype html><html><body>404</body></html>", {
+            status: 200,
+            headers: { "Content-Type": "text/html" }
+          });
+        }
+        if (reqUrl.pathname === "/app.js") {
+          return new Response("console.log('ok');", {
+            status: 200,
+            headers: {
+              "Content-Type": "text/javascript; charset=utf-8",
+              "Cache-Control": "public, max-age=0, must-revalidate"
+            }
+          });
+        }
+        if (reqUrl.pathname === "/favicon.ico") {
+          return new Response(new Uint8Array([0, 0, 1, 0]), {
+            status: 200,
+            headers: { "Content-Type": "image/x-icon" }
+          });
+        }
+        return new Response("Not Found", { status: 404 });
+      }
+    } as unknown as Fetcher
+  };
+
+  const indexHtmlRes = await worker.fetch(
+    new Request("https://nanomesh.local/"),
+    htmlAssetEnv,
+    {} as ExecutionContext
+  );
+  assert.equal(
+    indexHtmlRes.headers.get("Cache-Control"),
+    "public, max-age=0, must-revalidate, no-transform"
+  );
+  const indexCsp = indexHtmlRes.headers.get("Content-Security-Policy") || "";
+  assert.ok(
+    indexCsp.includes("script-src 'self' 'wasm-unsafe-eval'") &&
+      !indexCsp
+        .split(";")
+        .find((d) => d.trim().startsWith("script-src "))
+        ?.includes("'unsafe-inline'"),
+    "Index HTML must keep strict script-src CSP without 'unsafe-inline'"
+  );
+
+  const adminHtmlRes = await worker.fetch(
+    new Request("https://nanomesh.local/admin.html"),
+    htmlAssetEnv,
+    {} as ExecutionContext
+  );
+  assert.equal(
+    adminHtmlRes.headers.get("Cache-Control"),
+    "public, max-age=0, must-revalidate, no-transform"
+  );
+  assert.ok(
+    (adminHtmlRes.headers.get("Content-Security-Policy") || "").includes("script-src 'self';"),
+    "Admin HTML must keep strict script-src 'self' CSP"
+  );
+
+  const termsHtmlRes = await worker.fetch(
+    new Request("https://nanomesh.local/terms"),
+    htmlAssetEnv,
+    {} as ExecutionContext
+  );
+  assert.equal(termsHtmlRes.headers.get("Cache-Control"), "public, max-age=0, no-transform");
+
+  const notFoundHtmlRes = await worker.fetch(
+    new Request("https://nanomesh.local/missing-page-check"),
+    htmlAssetEnv,
+    {} as ExecutionContext
+  );
+  assert.equal(notFoundHtmlRes.status, 404);
+  assert.equal(notFoundHtmlRes.headers.get("Cache-Control"), "no-transform");
+
+  const jsAssetRes = await worker.fetch(
+    new Request("https://nanomesh.local/app.js"),
+    htmlAssetEnv,
+    {} as ExecutionContext
+  );
+  assert.equal(jsAssetRes.headers.get("Cache-Control"), "public, max-age=0, must-revalidate");
+
+  const faviconRes = await worker.fetch(
+    new Request("https://nanomesh.local/favicon.ico"),
+    htmlAssetEnv,
+    {} as ExecutionContext
+  );
+  assert.equal(
+    faviconRes.headers.get("Cache-Control"),
+    "public, max-age=604800, stale-while-revalidate=86400"
+  );
+
   console.log(
     "  ✓ Wave 2 Security & Cron Regressions (CSRF/Media-Type, Re-Auth, Turnstile, Tombstones, Passkey, Cron, Cache-Control): PASSED"
   );
