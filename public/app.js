@@ -2954,19 +2954,17 @@ document.addEventListener('DOMContentLoaded', async () => {
       document.getElementById('messages-flow')?.prepend(button);
     }
     for (const item of pending.filter(entry => entry.syncState === 'permanent_413')) {
-      const isEn = getLocale() === 'en';
-      const pendingKey = historyRunPrefix(accountId, sessionId) + encodeURIComponent(item.round.runId);
       const banner = document.createElement('div');
       banner.className = 'history-unsynced-413-banner';
       banner.style.cssText = 'display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:10px 12px;margin-bottom:10px;border-radius:8px;border:1px solid rgba(245,158,11,0.45);background:rgba(245,158,11,0.1);font-size:0.85rem;';
       const label = document.createElement('span');
-      label.textContent = isEn
-        ? `Round ${item.round.roundIndex || ''} not synced to cloud (size limit exceeded). Full local result is preserved.`
-        : `第 ${item.round.roundIndex || ''} 轮未云端同步（体积超限），完整结果已保留在本地。`;
+      label.dataset.unsyncedRound = item.round.roundIndex || '';
+      label.textContent = t('history.unsynced_size', { round: label.dataset.unsyncedRound });
       const exportJsonBtn = document.createElement('button');
       exportJsonBtn.type = 'button';
       exportJsonBtn.className = 'top-action-btn';
-      exportJsonBtn.textContent = isEn ? 'Export Full Copy (JSON)' : '导出完整记录 (JSON)';
+      exportJsonBtn.dataset.i18n = 'history.export_json';
+      exportJsonBtn.textContent = t('history.export_json');
       exportJsonBtn.onclick = () => {
         if (accountId !== window.historyAccountId || sessionId !== window.chatSessionId) return;
         const url = URL.createObjectURL(new Blob([JSON.stringify(item.round, null, 2)], { type: 'application/json' }));
@@ -2979,7 +2977,8 @@ document.addEventListener('DOMContentLoaded', async () => {
       const exportMdBtn = document.createElement('button');
       exportMdBtn.type = 'button';
       exportMdBtn.className = 'top-action-btn';
-      exportMdBtn.textContent = isEn ? 'Export Markdown' : '导出 Markdown';
+      exportMdBtn.dataset.i18n = 'history.export_md';
+      exportMdBtn.textContent = t('history.export_md');
       exportMdBtn.onclick = () => {
         if (accountId !== window.historyAccountId || sessionId !== window.chatSessionId) return;
         const mdText = `# ${item.title || 'NanoMesh Round'}\n\n## User\n\n${item.round.userPrompt || ''}\n\n## Assistant\n\n${item.round.assistantOutput || ''}\n`;
@@ -2990,34 +2989,20 @@ document.addEventListener('DOMContentLoaded', async () => {
         link.click();
         setTimeout(() => URL.revokeObjectURL(url), 1000);
       };
-      const clearBtn = document.createElement('button');
-      clearBtn.type = 'button';
-      clearBtn.className = 'top-action-btn';
-      clearBtn.textContent = isEn ? 'Dismiss unsynced notice' : '已备份，清除未同步提示';
-      clearBtn.onclick = () => {
+      const hideBtn = document.createElement('button');
+      hideBtn.type = 'button';
+      hideBtn.className = 'top-action-btn';
+      hideBtn.dataset.i18n = 'history.hide_notice';
+      hideBtn.textContent = t('history.hide_notice');
+      hideBtn.onclick = () => {
         if (accountId !== window.historyAccountId || sessionId !== window.chatSessionId) return;
-        const doClear = () => {
-          try { localStorage.removeItem(pendingKey); } catch {}
-          banner.remove();
-        };
-        if (typeof window.showModal === 'function') {
-          window.showModal(
-            isEn ? 'Dismiss Unsynced Notice' : '确认清除未同步提示',
-            `<p style="color:var(--text-secondary);font-size:0.9rem;line-height:1.6;">${isEn ? 'This round is not stored on the server. Confirm you have exported or no longer need the unsynced reminder.' : '本轮内容未保存在云端。请确认已完成本地导出或不再需要该未同步提示。'}</p>`,
-            isEn ? 'Confirm' : '确认清除',
-            () => {
-              if (typeof window.hideModal === 'function') window.hideModal();
-              doClear();
-            }
-          );
-        } else {
-          doClear();
-        }
+        // This browser may hold the only copy. Reopening history restores the notice.
+        banner.remove();
       };
       banner.appendChild(label);
       banner.appendChild(exportJsonBtn);
       banner.appendChild(exportMdBtn);
-      banner.appendChild(clearBtn);
+      banner.appendChild(hideBtn);
       document.getElementById('messages-flow')?.prepend(banner);
     }
   }
@@ -12504,6 +12489,9 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   // The language button is usable while the login check is still pending.
   refreshWorkflowLocale = () => {
+    document.querySelectorAll('.history-unsynced-413-banner [data-unsynced-round]').forEach(label => {
+      label.textContent = t('history.unsynced_size', { round: label.dataset.unsyncedRound });
+    });
     document.querySelectorAll('.arb-text[data-arb-status]').forEach(el => {
       setRouteLabel(el, el.dataset.arbStatus, Number(el.dataset.measuredMs));
     });

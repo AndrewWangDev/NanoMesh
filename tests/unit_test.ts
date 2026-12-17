@@ -7901,26 +7901,33 @@ async function runUnitTests() {
   assert.ok(
     w4AppJs.includes("permanent_413") &&
       w4AppJs.includes("history-unsynced-413-banner") &&
-      w4AppJs.includes("Export Full Copy (JSON)") &&
-      w4AppJs.includes("Export Markdown"),
-    "public/app.js must mark 413 as permanent_413, preserve full local copy, and provide export + user-confirmed clear"
+      w4AppJs.includes("history.export_json") &&
+      w4AppJs.includes("history.export_md"),
+    "A permanent 413 must retain the local round and provide both export options"
   );
   // Test syncSaveHistoryToCloud directly via VM snippet: 413 marks permanent_413, preserves full text, second call sends 0 POSTs
   const histStart = w4AppJs.indexOf("const historySavesInFlight = new Map();");
   const histEnd = w4AppJs.indexOf("async function fetchHistoryPage(");
   assert.ok(histStart > 0 && histEnd > histStart);
   const histSnippet = w4AppJs.slice(histStart, histEnd);
+  const openStart = w4AppJs.indexOf("function historyRunPrefix(");
+  const openEnd = w4AppJs.indexOf("function setHistoryPageButton(", openStart);
+  assert.ok(openStart > 0 && openEnd > openStart);
   const lsStore = new Map<string, string>();
   let histPostCount = 0;
   const histToasts: string[] = [];
   const histVm: any = {
-    window: { historyAccountId: "acct_413" },
+    window: { historyAccountId: "acct_413", chatSessionId: "sess_413" },
+    historyOpenRequest: 0,
     localStorage: {
+      get length() {
+        return lsStore.size;
+      },
+      key: (i: number) => [...lsStore.keys()][i],
       getItem: (k: string) => (lsStore.has(k) ? lsStore.get(k)! : null),
       setItem: (k: string, v: string) => lsStore.set(k, v),
       removeItem: (k: string) => lsStore.delete(k)
     },
-    historyRunPrefix: (acct: string, sid: string) => `pending_${acct}_${sid}_`,
     historyHeaders: () => ({}),
     getLocale: () => "en",
     localToast: (msg: string) => histToasts.push(msg),
@@ -7930,8 +7937,8 @@ async function runUnitTests() {
     },
     console
   };
-  vm.runInNewContext(histSnippet, histVm);
-  const fullBigOutput = "FULL_UNTRUNCATED_RESULT_" + "Z".repeat(60000);
+  vm.runInNewContext(w4AppJs.slice(openStart, openEnd) + histSnippet, histVm);
+  const fullBigOutput = "FULL_UNTRUNCATED_RESULT_" + "Z".repeat(512 * 1024);
   const bigRecord = {
     sessionId: "sess_413",
     id: "sess_413",
@@ -7945,7 +7952,8 @@ async function runUnitTests() {
   const first413Res = await histVm.syncSaveHistoryToCloud(bigRecord, "acct_413");
   assert.equal(first413Res, false, "413 must NOT report synced=true");
   assert.equal(histPostCount, 1);
-  const storedRaw = lsStore.get("pending_acct_413_sess_413_run_413_1");
+  const runKey = "nanomesh_history_run:acct_413:sess_413:run_413_1";
+  const storedRaw = lsStore.get(runKey);
   assert.ok(storedRaw, "413 outbox record must NOT be silently deleted");
   const storedParsed = JSON.parse(storedRaw!);
   assert.equal(storedParsed.syncState, "permanent_413");
@@ -7959,6 +7967,49 @@ async function runUnitTests() {
   await histVm.syncSaveHistoryToCloud(bigRecord, "acct_413");
   assert.equal(histPostCount, 1, "permanent_413 must never auto-retry POST /api/history");
   assert.equal(histToasts.length, toastsBeforeRetry, "permanent_413 must not emit repeat toasts");
+
+  // Hiding a notice must not acknowledge, delete or re-send its only saved copy.
+  const notices: any[] = [];
+  histVm.document = {
+    getElementById: () => ({ prepend: (element: any) => notices.push(element) }),
+    createElement: () => ({
+      style: {},
+      dataset: {},
+      children: [] as any[],
+      appendChild(child: any) {
+        this.children.push(child);
+      },
+      remove() {
+        notices.splice(notices.indexOf(this), 1);
+      }
+    })
+  };
+  histVm.t = (key: string) => uiTranslations.en[key];
+  histVm.fetchHistoryPage = async () => ({ rounds: [], nextBefore: null });
+  const saveFetch = histVm.fetch;
+  histVm.fetch = async (url: string, options?: RequestInit) => {
+    if (options?.method === "POST") return saveFetch();
+    assert.equal(url, "/api/session/sess_413/state?history_media=1");
+    return { ok: true, json: async () => ({}) };
+  };
+  histVm.restoreConversationFromHistory = (record: any) => {
+    notices.length = 0;
+    assert.equal(record.rounds[0].assistantOutput, fullBigOutput);
+  };
+  const reopen = () => histVm.openHistoryConversation({ sessionId: bigRecord.sessionId });
+  await reopen();
+  assert.equal(notices.length, 1);
+  notices[0].children.find((el: any) => el.textContent === "Hide notice").onclick();
+  assert.equal(notices.length, 0);
+  assert.equal(lsStore.get(runKey), storedRaw);
+  await reopen();
+  assert.equal(notices.length, 1);
+  for (const caption of ["Export Full Copy (JSON)", "Export Markdown"]) {
+    const button = notices[0].children.find((el: any) => el.textContent === caption);
+    assert.equal(typeof button.onclick, "function");
+  }
+  assert.equal(lsStore.get(runKey), storedRaw);
+  assert.equal(histPostCount, 1);
 
   // 30.3 Copy selector, browser failure lock release, MIME alignment, notification trigger, and DAG card selector
   assert.ok(
