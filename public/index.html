@@ -58,11 +58,11 @@
         <span data-i18n="history.title">History</span>
       </div>
       <div style="display:flex; align-items:center; gap:8px;">
-        <button class="history-new-chat-btn" id="history-new-chat-btn" title="New Chat" aria-label="New Chat">
+        <button class="history-new-chat-btn" id="history-new-chat-btn" data-i18n-title="history.newChat" title="New Chat" data-i18n-aria-label="history.newChat" aria-label="New Chat">
           <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M12 5v14M5 12h14"></path></svg>
           <span data-i18n="history.newChat">New Chat</span>
         </button>
-        <button class="history-drawer-close" id="history-drawer-close" aria-label="Close History">✕</button>
+        <button class="history-drawer-close" id="history-drawer-close" data-i18n-aria-label="ui.close" aria-label="Close History">✕</button>
       </div>
     </div>
     <div class="history-drawer-list" id="history-drawer-list">
@@ -89,7 +89,7 @@
 
   <header class="header">
     <div class="header-left">
-      <button class="history-drawer-toggle" id="history-drawer-toggle" title="History" aria-label="History">
+      <button class="history-drawer-toggle" id="history-drawer-toggle" data-i18n-title="history.title" title="History" data-i18n-aria-label="history.title" aria-label="History">
         <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
           <line x1="3" y1="12" x2="21" y2="12"></line>
           <line x1="3" y1="6" x2="21" y2="6"></line>
@@ -98,14 +98,10 @@
       </button>
       <div class="mesh-logo" style="font-size: 1.5rem;">◎</div>
       <span>NanoMesh</span>
-      <div class="status-tooltip-wrapper">
-        <div class="status-dot"></div>
-        <div class="custom-tooltip" data-i18n="chat.status.connected">Edge node connected | Micro-models ready</div>
-      </div>
     </div>
     <div class="header-right">
       <div class="credits-dropdown-wrapper" id="credits-menu-btn">
-        <div class="badge" title="Credits" style="cursor:pointer">
+        <div class="badge" data-i18n-title="ui.credits" title="Credits" style="cursor:pointer">
           <svg viewBox="0 0 24 24" width="16" height="16" fill="var(--accent-color)"><path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"></path></svg>
           <span id="credits-display">0</span>
         </div>
@@ -120,7 +116,7 @@
       <button class="top-pill" id="theme-toggle">☀ / 🌙</button>
       <!-- Notification Center Entry -->
       <div class="notif-dropdown-wrapper" id="notif-dropdown-wrapper">
-        <button class="top-pill notif-btn" id="notif-btn" title="Notifications" aria-label="Notifications">
+        <button class="top-pill notif-btn" id="notif-btn" data-i18n-title="notif.title" title="Notifications" data-i18n-aria-label="notif.title" aria-label="Notifications">
           <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
             <path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"></path>
             <path d="M13.73 21a2 2 0 0 1-3.46 0"></path>
@@ -212,7 +208,7 @@
 
   <!-- Mobile Tab Switcher (Visible on < 1024px when active) -->
   <div class="mobile-tab-switcher" id="mobile-tab-switcher" style="display:none;">
-    <button class="mobile-back-to-home-btn" id="mobile-back-to-home-btn" title="Back to Workbench" aria-label="Back">
+    <button class="mobile-back-to-home-btn" id="mobile-back-to-home-btn" data-i18n-title="console.back" title="Back to Workbench" data-i18n-aria-label="console.back" aria-label="Back">
       <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"></polyline></svg>
       <span data-i18n="console.back">Back</span>
     </button>
@@ -246,7 +242,7 @@
               <p id="session-tree-count" role="status"></p>
             </div>
             <div class="session-tree-controls">
-              <div class="session-tree-legend" aria-label="Legend">
+              <div class="session-tree-legend" data-i18n-aria-label="ui.legend" aria-label="Legend">
                 <span class="tree-legend-item">
                   <svg aria-hidden="true" viewBox="0 0 24 10" width="24" height="10"><line x1="1" y1="5" x2="23" y2="5" class="tree-legend-solid"/></svg>
                   <span data-i18n="workspace.tree.legend_parent">Parent lineage</span>
@@ -293,7 +289,7 @@
           <div class="dag-canvas-container is-history-readonly" id="history-dag-canvas-container">
             <svg class="dag-svg-canvas" id="history-dag-svg-canvas"></svg>
             <div class="dag-nodes-container" id="history-dag-nodes-container"></div>
-            <div class="dag-edge-labels-layer" id="history-dag-edge-labels-layer" aria-label="Historical workflow edge asset labels"></div>
+            <div class="dag-edge-labels-layer" id="history-dag-edge-labels-layer" data-i18n-aria-label="dag.edge.labels_aria" aria-label="Historical workflow edge asset labels"></div>
           </div>
           <div class="history-dag-empty" id="history-dag-empty" hidden></div>
         </div>
@@ -302,7 +298,7 @@
       <aside class="asset-detail-drawer" id="asset-detail-drawer" role="dialog" aria-modal="false" aria-labelledby="asset-detail-title" hidden></aside>
       <!-- Unified Control Bar: [Back to Workbench] | Snapshot selector dropdown | [Apply Changes] -->
       <div class="unified-control-bar" id="unified-control-bar" style="display:none;">
-        <button class="control-bar-ghost-btn" id="console-back-btn" title="Back to Home">
+        <button class="control-bar-ghost-btn" id="console-back-btn" data-i18n-title="console.back" title="Back to Home">
           <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
             <polyline points="15 18 9 12 15 6"></polyline>
           </svg>
@@ -311,16 +307,16 @@
 
         <div class="control-bar-divider"></div>
 
-        <div class="macro-capsule" id="macro-capsule-btn" title="Click to switch candidate workflow">
+        <button type="button" class="macro-capsule" id="macro-capsule-btn" aria-controls="macro-dropdown" aria-expanded="false" data-i18n-title="ui.switch">
           <span class="macro-lock-icon" id="macro-lock-icon" style="display:none;">🔒</span>
           <span class="macro-label" id="macro-label" data-i18n="dag.route_label">Current Route:</span>
           <span class="macro-route-chain" id="macro-route-chain">—</span>
           <span class="macro-caret" id="macro-caret">▼</span>
-        </div>
+        </button>
 
         <div class="control-bar-divider" id="control-bar-divider-reroute"></div>
 
-        <button class="macro-reroute-btn" id="macro-reroute-btn" title="Apply configuration and re-route" disabled>
+        <button class="macro-reroute-btn" id="macro-reroute-btn" disabled>
           <span class="reroute-icon">▶</span>
           <span id="macro-reroute-label">Apply Changes</span>
         </button>
@@ -332,7 +328,7 @@
       <div class="dag-canvas-container" id="dag-canvas-container">
         <svg class="dag-svg-canvas" id="dag-svg-canvas"></svg>
         <div class="dag-nodes-container" id="dag-nodes-container"></div>
-        <div class="dag-edge-labels-layer" id="dag-edge-labels-layer" aria-label="Workflow edge asset labels"></div>
+        <div class="dag-edge-labels-layer" id="dag-edge-labels-layer" data-i18n-aria-label="dag.edge.labels_aria" aria-label="Workflow edge asset labels"></div>
       </div>
 
       <!-- Node Inspector Floating Properties Panel (Auto-save) -->
@@ -342,7 +338,7 @@
             <span class="inspector-title" id="inspector-node-title">Multimodal Synthesis</span>
             <span class="inspector-save-status" id="inspector-save-status"></span>
           </div>
-          <button class="inspector-close" id="inspector-close-btn" aria-label="Close Inspector">✕</button>
+          <button class="inspector-close" id="inspector-close-btn" data-i18n-aria-label="ui.close" aria-label="Close Inspector">✕</button>
         </div>
         <div class="inspector-body">
           <div class="inspector-field">
@@ -425,7 +421,7 @@
           
           <div class="input-row">
             <div class="popover-wrapper">
-              <button class="action-btn attach-btn" id="attach-btn" title="Attach Files">
+              <button class="action-btn attach-btn" id="attach-btn" data-i18n-title="ui.attach" title="Attach Files">
                 <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 5v14M5 12h14"></path></svg>
               </button>
               <div id="attach-menu" class="upload-popover" style="display:none;">
@@ -451,7 +447,7 @@
             
             <div class="input-actions-right">
               <div class="popover-wrapper" id="settings-popover-wrapper">
-                <button class="action-btn prefs-btn-inline" id="settings-btn" title="Settings">
+                <button class="action-btn prefs-btn-inline" id="settings-btn" data-i18n-title="ui.prefs" title="Settings">
                   <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"></path></svg>
                 </button>
                 <div class="settings-popover" id="settings-menu" style="display:none;">
@@ -487,7 +483,7 @@
                   </div>
                 </div>
               </div>
-              <button class="action-btn prefs-btn-inline local-inference-toggle-btn" id="local-inference-toggle-btn" title="不使用本地模型推理" type="button" aria-label="Toggle local model inference">
+              <button class="action-btn prefs-btn-inline local-inference-toggle-btn" id="local-inference-toggle-btn" type="button" data-i18n-aria-label="ui.local">
                 <svg class="icon-local-enabled" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                   <rect x="2" y="3" width="20" height="14" rx="2" ry="2"></rect>
                   <line x1="8" y1="21" x2="16" y2="21"></line>
@@ -619,10 +615,10 @@
                   <svg class="input-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect><path d="M7 11V7a5 5 0 0 1 10 0v4"></path></svg>
                   <input type="password" id="settings-new-password" class="input-field" data-i18n-placeholder="settings.account.newPasswordHint" placeholder="8-64 chars, letters & numbers" style="padding-right: 4.5rem; width: 100%; box-sizing: border-box;">
                   <div class="input-actions" style="position: absolute; right: 0.5rem; top: 50%; transform: translateY(-50%); display: flex; gap: 0.25rem;">
-                    <button type="button" class="action-icon-btn" id="generate-pwd-btn" title="Generate Password">
+                    <button type="button" class="action-icon-btn" id="generate-pwd-btn" data-i18n-title="ui.gen_pwd" title="Generate Password">
                       <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21.5 2v6h-6M21.34 15.57a10 10 0 1 1-.92-10.28l5.67-5.67"/></svg>
                     </button>
-                    <button type="button" class="action-icon-btn" id="toggle-new-pwd-btn" title="Show Password">
+                    <button type="button" class="action-icon-btn" id="toggle-new-pwd-btn" data-i18n-title="ui.show_pwd" title="Show Password">
                       <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path><circle cx="12" cy="12" r="3"></circle></svg>
                     </button>
                   </div>
@@ -634,7 +630,7 @@
                   <svg class="input-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect><path d="M7 11V7a5 5 0 0 1 10 0v4"></path></svg>
                   <input type="password" id="settings-confirm-password" class="input-field" data-i18n-placeholder="settings.account.confirmNewPassword" placeholder="Confirm New Password" style="padding-right: 2.5rem; width: 100%; box-sizing: border-box;">
                   <div class="input-actions" style="position: absolute; right: 0.5rem; top: 50%; transform: translateY(-50%); display: flex; gap: 0.25rem;">
-                    <button type="button" class="action-icon-btn" id="toggle-confirm-pwd-btn" title="Show Password">
+                    <button type="button" class="action-icon-btn" id="toggle-confirm-pwd-btn" data-i18n-title="ui.show_pwd" title="Show Password">
                       <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path><circle cx="12" cy="12" r="3"></circle></svg>
                     </button>
                   </div>

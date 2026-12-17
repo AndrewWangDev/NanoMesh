@@ -188,8 +188,41 @@ async function loadBillingQueue(retry = false) {
   finally { billingBusy = false; renderBillingQueue(); }
 }
 document.getElementById('billing-retry').addEventListener('click', () => loadBillingQueue(true));
+function tr(zh, en) {
+  return currentLang === 'en' ? en : zh;
+}
+
+function adminFailure(error) {
+  const detail = String(error?.message || '');
+  if (detail.startsWith('Invalid model_id format')) return tr('节点 ID 只能包含字母、数字、点、下划线和短横线。', 'Use letters, digits, dots, underscores or hyphens in the node ID.');
+  if (detail.includes('已存在')) return tr('ID 已存在。请更换 ID，或编辑现有记录。', 'That ID is taken. Choose another ID or edit the existing entry.');
+  if (detail.includes('HTTPS')) return tr('请检查端点地址，使用可访问的 HTTPS 地址。', 'Check the endpoint and use a reachable HTTPS URL.');
+  if (detail.includes('密钥') || detail.includes('auth_secret')) return tr('请检查鉴权方式与节点密钥。', 'Check the authentication method and node secret.');
+  if (detail.includes('模态')) return tr('请检查输入和输出类型。', 'Check the input and output types.');
+  if (detail.includes('岗位')) return tr('请检查岗位顺序和可用模型。', 'Check role order and model availability.');
+  return tr('操作未完成。请检查输入并刷新状态后重试。', 'Action not completed. Check your input and refresh the status before retrying.');
+}
+
+function roleName(role) {
+  return tr(role.name_zh, role.name_en) || role.name_zh || role.name_en || role.role_id;
+}
+
 function applyAdminLang(lang) {
   currentLang = lang;
+  document.documentElement.lang = tr('zh-CN', 'en');
+  document.getElementById('t-login-subtitle').textContent = tr('系统管理', 'System administration');
+  document.getElementById('admin-password').placeholder = tr('输入管理员密码', 'Enter admin password');
+  document.getElementById('btn-login').textContent = tr('登录', 'Sign in');
+  document.querySelectorAll('[data-en]').forEach(el => {
+    el.dataset.zh ??= el.textContent;
+    el.textContent = tr(el.dataset.zh, el.dataset.en);
+  });
+  document.querySelectorAll('[data-en-placeholder]').forEach(el => {
+    el.dataset.zhPlaceholder ??= el.placeholder;
+    el.placeholder = tr(el.dataset.zhPlaceholder, el.dataset.enPlaceholder);
+  });
+  document.getElementById('admin-sidebar-toggle').setAttribute('aria-label', tr('切换导航', 'Toggle navigation'));
+  if (!document.getElementById('btn-submit-create').disabled) updateCreateBtnText();
   renderBillingQueue();
   localStorage.setItem('nanomesh-lang', lang);
   document.getElementById('admin-lang-toggle').textContent = lang === 'zh' ? '中 / EN' : 'EN / 中';
@@ -222,10 +255,29 @@ function applyAdminLang(lang) {
 applyAdminLang(currentLang);
 document.getElementById('admin-lang-toggle').addEventListener('click', () => {
   applyAdminLang(currentLang === 'zh' ? 'en' : 'zh');
+  if (currentTab === 'nodes') void loadNodes();
+  if (currentTab === 'matrix') void loadMatrix();
+  if (currentTab === 'templates') void loadTemplates();
+  if (currentTab === 'notifications') void loadAdminNotifications();
+  if (currentTab === 'gift-codes') void loadGiftCodes();
+});
+
+document.querySelectorAll('.nav-item').forEach(tab => {
+  tab.tabIndex = 0;
+  tab.setAttribute('role', 'button');
+  tab.onkeydown = event => {
+    if (event.key === 'Enter' || event.key === ' ') {
+      event.preventDefault();
+      if (!event.repeat) tab.click();
+    }
+  };
 });
 
 // Tab Navigation
 function switchTab(tab) {
+  // Ignore requests from an earlier tab or a previous sign-in.
+  listRequests.clear();
+  giftCodeListRequest += 1;
   currentTab = tab;
   window.location.hash = tab;
   document.querySelectorAll('.nav-item').forEach(el => el.classList.remove('active'));
@@ -273,19 +325,62 @@ else currentTab = 'nodes';
 // 1. Compute Topology & Node Registry (Nodes View)
 // =========================================================================
 
-async function loadNodes(filter = currentNodeFilter) {
-  try {
-    const res = await fetch(`/api/admin/nodes?filter=${encodeURIComponent(filter)}`);
-    if (res.status === 401) {
-      document.getElementById('login-section').style.display = 'flex';
-      document.getElementById('admin-section').style.display = 'none';
-      return;
-    }
+const listRequests = new Map();
+
+function showListState(id, failed = false) {
+  const target = document.getElementById(id);
+  const retry = document.getElementById('admin-read-retry');
+  retry.hidden = !failed || document.getElementById('admin-section').style.display === 'flex';
+  const text = failed ? tr('加载失败，请点击刷新重试。', 'Could not load data. Select Refresh to try again.') : tr('正在加载…', 'Loading…');
+  target.replaceChildren();
+  const label = target.tagName === 'TBODY' ? target.insertRow().insertCell() : target;
+  if (label !== target) label.colSpan = target.closest('table').querySelectorAll('thead th').length;
+  label.setAttribute('role', 'status');
+  label.textContent = text;
+  if (id === 'matrix-container') {
+    const badge = document.getElementById('sidebar-matrix-badge');
+    badge.textContent = failed ? tr('未知', 'Unknown') : '…';
+    badge.style.background = 'transparent';
+    badge.style.color = 'inherit';
+  }
+  if (id === 'nodes-tbody') {
+    document.querySelectorAll('#view-nodes .stat-val, #sidebar-nodes-count').forEach(el => el.textContent = '—');
+  }
+  if (id === 'templates-tbody') document.getElementById('sidebar-templates-count').textContent = '—';
+}
+
+function beginListRead(id) {
+  const request = Symbol(id);
+  listRequests.set(id, request);
+  showListState(id);
+  return () => listRequests.get(id) === request && document.getElementById('admin-section').style.display !== 'none';
+}
+
+document.getElementById('admin-read-retry').addEventListener('click', () => switchTab(currentTab));
+
+async function readAdminList(response, field, current) {
+  if (response.status === 401) {
+    document.getElementById('login-section').style.display = 'flex';
+    document.getElementById('admin-section').style.display = 'none';
+    listRequests.clear();
+  }
+  if (!response.ok) throw new Error('admin_read_failed');
+  const data = await response.json();
+  if (!Array.isArray(data?.[field])) throw new Error('admin_invalid_list');
+  if (current?.()) {
     document.getElementById('login-section').style.display = 'none';
     document.getElementById('admin-section').style.display = 'flex';
+  }
+  return data[field];
+}
 
-    const data = await res.json();
-    const nodes = data.nodes || [];
+async function loadNodes(filter = currentNodeFilter) {
+  const current = beginListRead('nodes-tbody');
+  try {
+    const res = await fetch(`/api/admin/nodes?filter=${encodeURIComponent(filter)}`);
+    if (!current()) return;
+    const nodes = await readAdminList(res, 'nodes', current);
+    if (!current()) return;
     globalNodes = nodes;
 
     // Update stats
@@ -298,25 +393,25 @@ async function loadNodes(filter = currentNodeFilter) {
 
     let html = '';
     if (nodes.length === 0) {
-      html = `<tr><td colspan="6" style="text-align:center; padding:3rem; color:var(--text-secondary);">暂无相关算力节点</td></tr>`;
+      html = `<tr><td colspan="6" style="text-align:center; padding:3rem; color:var(--text-secondary);">${tr('暂无相关算力节点', 'No matching nodes')}</td></tr>`;
     } else {
       nodes.forEach(n => {
-        let tierBadge = '<span class="badge-pill badge-tier-edge">边缘 Workers AI</span>';
+        let tierBadge = `<span class="badge-pill badge-tier-edge">${tr('边缘 Workers AI', 'Edge · Workers AI')}</span>`;
         if (n.inference_target === 'browser') {
-          tierBadge = '<span class="badge-pill badge-tier-browser">端侧 WebGPU</span>';
+          tierBadge = `<span class="badge-pill badge-tier-browser">${tr('端侧 WebGPU', 'Browser · WebGPU')}</span>`;
         } else if (n.inference_target === 'heavy') {
-          tierBadge = '<span class="badge-pill badge-tier-heavy">专用重节点 (VPS/API)</span>';
+          tierBadge = `<span class="badge-pill badge-tier-heavy">${tr('专用重节点 (VPS/API)', 'Dedicated (VPS/API)')}</span>`;
         }
 
         const isRetired = !!n.is_retired || n.status === 'inactive';
         const statusClass = n.status === 'active' ? 'badge-active' : 'badge-revoked';
-        const statusText = n.status === 'active' ? '活跃' : (isRetired ? '已退役' : '已下线');
+        const statusText = n.status === 'active' ? tr('活跃', 'Active') : (isRetired ? tr('已退役', 'Retired') : tr('已下线', 'Disabled'));
 
-        let authBadge = '<span style="color:var(--text-secondary); font-size:0.75rem;">无鉴权 (none)</span>';
+        let authBadge = `<span style="color:var(--text-secondary); font-size:0.75rem;">${tr('无鉴权 (none)', 'None')}</span>`;
         if (n.auth_mode === 'jwt_ephemeral') {
-          authBadge = '<span class="badge-pill" style="background:rgba(99,102,241,0.15); color:#818cf8;">短效 JWT 密钥对</span>';
+          authBadge = `<span class="badge-pill" style="background:rgba(99,102,241,0.15); color:#818cf8;">${tr('短效 JWT 密钥对', 'Short-lived JWT')}</span>`;
         } else if (n.auth_mode === 'bearer_static') {
-          authBadge = '<span class="badge-pill" style="background:rgba(245,158,11,0.15); color:#fbbf24;">静态 API Key</span>';
+          authBadge = `<span class="badge-pill" style="background:rgba(245,158,11,0.15); color:#fbbf24;">${tr('静态 API Key', 'API key')}</span>`;
         }
 
         const secretDisplay = n.has_secret ? ' <span title="Secret Credential Masked" style="font-family:monospace; color:#34d399; font-size:0.75rem;">🔑 ••••••••</span>' : '';
@@ -324,15 +419,15 @@ async function loadNodes(filter = currentNodeFilter) {
         const outModsText = (n.out_modalities && n.out_modalities.length ? n.out_modalities : (n.modalities || ['text'])).join(',');
         const modSummaryHtml = `<div style="font-size:0.72rem; color:var(--text-secondary); margin-top:4px; font-family:'JetBrains Mono',monospace;">${escapeHtml(inModsText)} ➔ ${escapeHtml(outModsText)}</div>`;
 
-        const toggleActionText = n.status === 'active' ? '下线' : (isRetired ? '更换端点' : '启用');
+        const toggleActionText = n.status === 'active' ? tr('下线', 'Disable') : (isRetired ? tr('更换端点', 'Change endpoint') : tr('启用', 'Enable'));
         const toggleNewStatus = n.status === 'active' ? 'disabled' : 'active';
         const isDanger = n.status === 'active';
         const toggleActionName = isRetired && n.status !== 'active' ? 'edit-node' : 'toggle-node';
         const revisionLabel = n.endpoint === 'onnx-community/Janus-Pro-1B-ONNX'
-          ? 'Janus 固定版本'
+          ? tr('Janus 固定版本', 'Pinned Janus revision')
           : n.browser_revision
-            ? n.browser_revision.slice(0, 12)
-            : '仓库默认版本';
+            ? n.browser_revision
+            : tr('仓库默认版本', 'Default revision');
 
         html += `<tr>
           <td>
@@ -341,11 +436,11 @@ async function loadNodes(filter = currentNodeFilter) {
           </td>
           <td>${tierBadge}${modSummaryHtml}</td>
           <td>
-            <div style="font-family:'JetBrains Mono',monospace; font-size:0.8rem; max-width:240px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${escapeHtml(n.endpoint)}">${escapeHtml(n.endpoint)}</div>
+            <div style="font-family:'JetBrains Mono',monospace; font-size:0.8rem; max-width:240px; overflow-wrap:anywhere; white-space:normal;" title="${escapeHtml(n.endpoint)}">${escapeHtml(n.endpoint)}</div>
             <div style="display:flex; align-items:center; gap:6px; margin-top:3px;">
               <span style="font-size:0.75rem; color:var(--text-secondary);">${escapeHtml(n.api_format)}</span>
               ${authBadge}${secretDisplay}
-              ${n.inference_target === 'browser' ? `<span title="${escapeHtml(n.browser_revision || revisionLabel)}">${escapeHtml(revisionLabel)}</span>` : ''}
+              ${n.inference_target === 'browser' ? `<span style="max-width:16ch;white-space:normal;overflow-wrap:anywhere">${escapeHtml(revisionLabel)}</span>` : ''}
             </div>
           </td>
           <td>
@@ -355,9 +450,9 @@ async function loadNodes(filter = currentNodeFilter) {
           <td><span class="badge-pill ${statusClass}">${statusText}</span></td>
           <td style="text-align:right;">
             <div class="action-buttons-wrap">
-              <button class="btn btn-outline btn-sm" data-action="edit-node" data-id="${escapeHtml(n.model_id)}">编辑</button>
+              <button class="btn btn-outline btn-sm" data-action="edit-node" data-id="${escapeHtml(n.model_id)}">${tr('编辑', 'Edit')}</button>
               <button class="btn ${isDanger ? 'btn-danger-outline' : (isRetired ? 'btn-outline' : 'btn-primary')} btn-sm" data-action="${toggleActionName}" data-id="${escapeHtml(n.model_id)}" data-status="${escapeHtml(toggleNewStatus)}">${toggleActionText}</button>
-              <button class="btn btn-danger-outline btn-sm" data-action="delete-node" data-id="${escapeHtml(n.model_id)}">删除</button>
+              <button class="btn btn-danger-outline btn-sm" data-action="delete-node" data-id="${escapeHtml(n.model_id)}">${tr('删除', 'Delete')}</button>
             </div>
           </td>
         </tr>`;
@@ -377,7 +472,8 @@ async function loadNodes(filter = currentNodeFilter) {
       });
     }
   } catch (err) {
-    showToast('加载节点失败: ' + err.message);
+    if (!current()) return;
+    showListState('nodes-tbody', true);
   }
 }
 
@@ -423,11 +519,11 @@ function readSelectedModalities(dir) {
 
 // Open Add / Edit Node Modal
 document.getElementById('btn-add-node')?.addEventListener('click', () => {
-  document.getElementById('node-modal-title').textContent = '声明算力节点 (Register Compute Node)';
+  document.getElementById('node-modal-title').textContent = tr('声明算力节点 (Register Compute Node)', 'Add compute node');
   document.getElementById('node-is-edit').value = '0';
   document.getElementById('node-id-input').disabled = false;
-  document.getElementById('node-id-input').placeholder = '如 cf-llama-3.3-70b-custom';
-  document.getElementById('node-endpoint-input').placeholder = '如 @cf/meta/llama-3.3-70b-instruct 或 https://your-vps.com/v1/chat/completions';
+  document.getElementById('node-id-input').placeholder = tr('如 cf-llama-3.3-70b-custom', 'e.g. cf-llama-3.3-70b-custom');
+  document.getElementById('node-endpoint-input').placeholder = tr('如 @cf/meta/llama-3.3-70b-instruct 或 https://your-vps.com/v1/chat/completions', 'e.g. @cf/meta/llama-3.3-70b-instruct or https://your-vps.com/v1/chat/completions');
   document.getElementById('node-form').reset();
   updateBrowserRevisionField();
   document.querySelectorAll('#node-presets .preset-btn').forEach(b => b.classList.remove('active'));
@@ -438,7 +534,7 @@ document.getElementById('btn-add-node')?.addEventListener('click', () => {
   document.getElementById('node-clear-secret-wrap').style.display = 'none';
   setNodeModalities(['text'], ['text']);
   document.getElementById('node-tags-input').value = '#chat, #general';
-  document.getElementById('node-secret-input').placeholder = '输入密钥或 VPS Secret (可选，留空可保存为 disabled)';
+  document.getElementById('node-secret-input').placeholder = tr('输入密钥或 VPS Secret (可选，留空可保存为 disabled)', 'Enter a secret or leave blank to save as disabled');
   document.getElementById('node-modal-overlay').style.display = 'flex';
 });
 
@@ -446,7 +542,7 @@ window.openEditNodeModal = function(modelId) {
   const node = globalNodes.find(n => n.model_id === modelId);
   if (!node) return;
   document.querySelectorAll('#node-presets .preset-btn').forEach(b => b.classList.remove('active'));
-  document.getElementById('node-modal-title').textContent = '编辑算力节点 (Edit Compute Node)';
+  document.getElementById('node-modal-title').textContent = tr('编辑算力节点 (Edit Compute Node)', 'Edit compute node');
   document.getElementById('node-is-edit').value = '1';
   document.getElementById('node-id-input').value = node.model_id;
   document.getElementById('node-id-input').disabled = true;
@@ -460,7 +556,7 @@ window.openEditNodeModal = function(modelId) {
   document.getElementById('node-authmode-select').value = node.auth_mode || 'none';
   document.getElementById('node-status-select').value = node.status === 'active' ? 'active' : 'disabled';
   document.getElementById('node-secret-input').value = '';
-  document.getElementById('node-secret-input').placeholder = node.has_secret ? '已配置密钥 (留空保持现有密钥，输入新值覆盖)' : '输入密钥或 VPS Secret';
+  document.getElementById('node-secret-input').placeholder = node.has_secret ? tr('已配置密钥 (留空保持现有密钥，输入新值覆盖)', 'Leave blank to keep the stored secret') : tr('输入密钥或 VPS Secret', 'Enter the secret');
   document.getElementById('node-clear-secret').checked = false;
   document.getElementById('node-clear-secret-wrap').style.display = node.has_secret ? 'flex' : 'none';
   document.getElementById('node-context-input').value = node.context_window;
@@ -491,13 +587,13 @@ document.querySelectorAll('#node-presets .preset-btn').forEach(btn => {
     if (p === 'webgpu') {
       if (!isEdit) {
         document.getElementById('node-id-input').value = '';
-        document.getElementById('node-id-input').placeholder = '请输入新 ID，如 browser-custom-webgpu';
+        document.getElementById('node-id-input').placeholder = tr('请输入新 ID，如 browser-custom-webgpu', 'e.g. browser-custom-webgpu');
       }
       document.getElementById('node-name-input').value = 'SmolLM2 135M WebGPU (Custom)';
       document.getElementById('node-provider-input').value = 'In-Browser (WebGPU)';
       document.getElementById('node-target-select').value = 'browser';
       document.getElementById('node-endpoint-input').value = 'onnx-community/SmolLM2-135M-Instruct-ONNX-GQA';
-      document.getElementById('node-endpoint-input').placeholder = 'HuggingFace ONNX 模型仓库 ID，如 onnx-community/SmolLM2-135M-Instruct-ONNX-GQA';
+      document.getElementById('node-endpoint-input').placeholder = tr('HuggingFace ONNX 模型仓库 ID，如 onnx-community/SmolLM2-135M-Instruct-ONNX-GQA', 'e.g. onnx-community/SmolLM2-135M-Instruct-ONNX-GQA');
       document.getElementById('node-format-select').value = 'workers_ai';
       document.getElementById('node-authmode-select').value = 'none';
       document.getElementById('node-context-input').value = '2048';
@@ -507,13 +603,13 @@ document.querySelectorAll('#node-presets .preset-btn').forEach(btn => {
     } else if (p === 'workers_ai') {
       if (!isEdit) {
         document.getElementById('node-id-input').value = '';
-        document.getElementById('node-id-input').placeholder = '请输入新 ID，如 cf-llama-3.3-70b';
+        document.getElementById('node-id-input').placeholder = tr('请输入新 ID，如 cf-llama-3.3-70b', 'e.g. cf-llama-3.3-70b');
       }
       document.getElementById('node-name-input').value = 'Llama 3.3 70B Instruct';
       document.getElementById('node-provider-input').value = 'cloudflare';
       document.getElementById('node-target-select').value = 'edge';
       document.getElementById('node-endpoint-input').value = '@cf/meta/llama-3.3-70b-instruct-fp8-fast';
-      document.getElementById('node-endpoint-input').placeholder = '如 @cf/meta/llama-3.3-70b-instruct-fp8-fast';
+      document.getElementById('node-endpoint-input').placeholder = tr('如 @cf/meta/llama-3.3-70b-instruct-fp8-fast', 'e.g. @cf/meta/llama-3.3-70b-instruct-fp8-fast');
       document.getElementById('node-format-select').value = 'workers_ai';
       document.getElementById('node-authmode-select').value = 'none';
       document.getElementById('node-context-input').value = '8192';
@@ -523,13 +619,13 @@ document.querySelectorAll('#node-presets .preset-btn').forEach(btn => {
     } else if (p === 'vps') {
       if (!isEdit) {
         document.getElementById('node-id-input').value = '';
-        document.getElementById('node-id-input').placeholder = '请输入新 ID，如 heavy-custom-vps';
+        document.getElementById('node-id-input').placeholder = tr('请输入新 ID，如 heavy-custom-vps', 'e.g. heavy-custom-vps');
       }
       document.getElementById('node-name-input').value = 'Custom Dedicated VPS Node';
       document.getElementById('node-provider-input').value = 'private-vps';
       document.getElementById('node-target-select').value = 'heavy';
       document.getElementById('node-endpoint-input').value = '';
-      document.getElementById('node-endpoint-input').placeholder = '请输入真实地址，如 https://vps.example.com/v1/chat/completions';
+      document.getElementById('node-endpoint-input').placeholder = tr('请输入真实地址，如 https://vps.example.com/v1/chat/completions', 'e.g. https://vps.example.com/v1/chat/completions');
       document.getElementById('node-format-select').value = 'openai_compat';
       document.getElementById('node-authmode-select').value = 'jwt_ephemeral';
       document.getElementById('node-context-input').value = '4096';
@@ -539,7 +635,7 @@ document.querySelectorAll('#node-presets .preset-btn').forEach(btn => {
     } else if (p === 'gemini') {
       if (!isEdit) {
         document.getElementById('node-id-input').value = '';
-        document.getElementById('node-id-input').placeholder = '请输入新 ID，如 heavy-gemini-2.5-flash';
+        document.getElementById('node-id-input').placeholder = tr('请输入新 ID，如 heavy-gemini-2.5-flash', 'e.g. heavy-gemini-2.5-flash');
       }
       document.getElementById('node-name-input').value = 'Gemini 2.5 Flash (Google AI)';
       document.getElementById('node-provider-input').value = 'google-ai';
@@ -580,13 +676,15 @@ document.getElementById('node-endpoint-input')?.addEventListener('input', (e) =>
 
 async function confirmCascadeTemplates(affectedTemplates, actionLabel) {
   const details = (affectedTemplates || []).map(t => {
-    const rolesText = (t.orphaned_roles || []).map(r => r.name_zh || r.role_id).join('、');
+    const rolesText = (t.orphaned_roles || []).map(roleName).join(tr('、', ', '));
+    if (currentLang === 'en') return `• ${t.name_en || t.name_zh || t.template_id} (missing roles: ${rolesText})`;
     return `• ${t.name_zh || t.template_id}（缺失岗位：${rolesText}）`;
   }).join('\n');
   return await showConfirmModal(
-    '依赖模板将失去唯一胜任节点',
+    tr('以下模板将失去可用模型', 'Templates will lose model coverage'),
+    currentLang === 'en' ? `These templates would stop working:\n${details}\n\nAdd replacement models first or disable the affected templates now.` :
     `继续${actionLabel}将导致以下已启用工作流模板无法执行：\n${details}\n\n请选择先补充替代节点，或确认同时停用上述受影响模板。`,
-    `同时停用模板并${actionLabel}`,
+    tr(`同时停用模板并${actionLabel}`, `Disable templates and ${actionLabel}`),
     true
   );
 }
@@ -611,7 +709,7 @@ document.getElementById('node-form')?.addEventListener('submit', async (e) => {
   const inModalities = readSelectedModalities('in');
   const outModalities = readSelectedModalities('out');
   if (inModalities.length === 0 || outModalities.length === 0) {
-    showToast('请至少各勾选一种输入模态与输出模态');
+    showToast(tr('请至少各勾选一种输入模态与输出模态', 'Select at least one input and one output type.'));
     return;
   }
   const modalities = Array.from(new Set([...inModalities, ...outModalities]));
@@ -648,7 +746,7 @@ document.getElementById('node-form')?.addEventListener('submit', async (e) => {
 
   const btn = document.getElementById('btn-submit-node');
   btn.disabled = true;
-  btn.textContent = '保存中...';
+  btn.textContent = tr('保存中...', 'Saving…');
 
   try {
     const url = isEdit ? `/api/admin/nodes/${encodeURIComponent(modelId)}` : '/api/admin/nodes';
@@ -662,7 +760,7 @@ document.getElementById('node-form')?.addEventListener('submit', async (e) => {
     if (res.status === 409 && data.code === 'DEPENDENT_TEMPLATES_AFFECTED' && isEdit) {
       const confirmRes = await confirmCascadeTemplates(
         data.affected_templates,
-        status === 'disabled' ? '保存下线' : '保存节点修改'
+        status === 'disabled' ? tr('保存下线', 'disable node') : tr('保存节点修改', 'save changes')
       );
       if (!confirmRes || !confirmRes.confirmed) {
         return;
@@ -676,17 +774,17 @@ document.getElementById('node-form')?.addEventListener('submit', async (e) => {
     }
     if (!res.ok) throw new Error(data.error || '保存失败');
 
-    showToast(isEdit ? '节点已成功更新' : '新节点声明成功！', 'success');
+    showToast(isEdit ? tr('节点已成功更新', 'Node updated') : tr('新节点声明成功！', 'Node added'), 'success');
     closeNodeModal();
     loadNodes(currentNodeFilter);
     if (data.disabled_templates && data.disabled_templates.length > 0) {
       loadTemplates();
     }
   } catch (err) {
-    showToast(err.message);
+    showToast(adminFailure(err));
   } finally {
     btn.disabled = false;
-    btn.textContent = '保存节点配置';
+    btn.textContent = tr('保存节点配置', 'Save node');
   }
 });
 
@@ -699,26 +797,26 @@ window.toggleNodeStatus = async function(modelId, newStatus, cascade = false) {
     });
     const data = await res.json().catch(() => ({}));
     if (res.status === 409 && data.code === 'DEPENDENT_TEMPLATES_AFFECTED' && !cascade) {
-      const ok = await confirmCascadeTemplates(data.affected_templates, '下线节点');
+      const ok = await confirmCascadeTemplates(data.affected_templates, tr('下线节点', 'disable node'));
       if (ok && ok.confirmed) {
         return await window.toggleNodeStatus(modelId, newStatus, true);
       }
       return;
     }
     if (!res.ok) throw new Error(data.error || '状态切换失败');
-    showToast(`节点已变更为「${newStatus === 'active' ? '活跃' : '已下线'}」`, 'success');
+    showToast(newStatus === 'active' ? tr('已启用节点', 'Node enabled') : tr('已停用节点', 'Node disabled'), 'success');
     loadNodes(currentNodeFilter);
     if (data.disabled_templates && data.disabled_templates.length > 0) {
       loadTemplates();
     }
   } catch (err) {
-    showToast(err.message);
+    showToast(adminFailure(err));
   }
 };
 
 window.deleteNode = async function(modelId, cascade = false) {
   if (!cascade) {
-    const ok = await showConfirmModal('确认删除算力节点', `确定要彻底删除节点「${modelId}」吗？`, '删除', true);
+    const ok = await showConfirmModal(tr('确认删除算力节点', 'Delete compute node?'), currentLang === "en" ? `Permanently delete node ${modelId}?` : `确定要彻底删除节点「${modelId}」吗？`, tr('删除', 'Delete'), true);
     if (!ok || !ok.confirmed) return;
   }
 
@@ -727,20 +825,20 @@ window.deleteNode = async function(modelId, cascade = false) {
     const res = await fetch(`/api/admin/nodes/${encodeURIComponent(modelId)}?${qs}`, { method: 'DELETE' });
     const data = await res.json().catch(() => ({}));
     if (res.status === 409 && data.code === 'DEPENDENT_TEMPLATES_AFFECTED' && !cascade) {
-      const cascadeOk = await confirmCascadeTemplates(data.affected_templates, '删除节点');
+      const cascadeOk = await confirmCascadeTemplates(data.affected_templates, tr('删除节点', 'delete node'));
       if (cascadeOk && cascadeOk.confirmed) {
         return await window.deleteNode(modelId, true);
       }
       return;
     }
     if (!res.ok) throw new Error(data.error || '删除失败');
-    showToast('节点已彻底删除', 'success');
+    showToast(tr('节点已彻底删除', 'Node deleted'), 'success');
     loadNodes(currentNodeFilter);
     if (data.disabled_templates && data.disabled_templates.length > 0) {
       loadTemplates();
     }
   } catch (err) {
-    showToast(err.message);
+    showToast(adminFailure(err));
   }
 };
 
@@ -749,15 +847,20 @@ window.deleteNode = async function(modelId, cascade = false) {
 // =========================================================================
 
 async function loadMatrix() {
+  const current = beginListRead('matrix-container');
   try {
     const res = await fetch('/api/admin/competence-matrix');
-    if (res.status === 401) {
-      document.getElementById('login-section').style.display = 'flex';
-      document.getElementById('admin-section').style.display = 'none';
+    if (!current()) return;
+    const matrix = await readAdminList(res, 'matrix', current);
+    if (!current()) return;
+    if (matrix.some(row => !['healthy', 'warning_single_point', 'critical_orphaned'].includes(row?.health_status)
+      || !Number.isInteger(row.count) || row.count < 0)) throw new Error('invalid_matrix');
+    if (!matrix.length) {
+      globalMatrix = [];
+      document.getElementById('matrix-container').textContent = tr('没有可检查的岗位。', 'No roles to check.');
+      document.getElementById('sidebar-matrix-badge').textContent = '—';
       return;
     }
-    const data = await res.json();
-    const matrix = data.matrix || [];
     globalMatrix = matrix;
 
     let hasCritical = false;
@@ -765,12 +868,12 @@ async function loadMatrix() {
     let html = '';
 
     matrix.forEach(item => {
-      let badgeHtml = '<span class="badge-pill badge-healthy">✓ 健康就绪 (' + item.count + ' 候选)</span>';
+      let badgeHtml = `<span class="badge-pill badge-healthy">${tr("可用模型", "Available models")} · ${item.count}</span>`;
       if (item.health_status === 'critical_orphaned') {
-        badgeHtml = '<span class="badge-pill badge-critical">🚨 孤儿岗位 (0 候选)</span>';
+        badgeHtml = `<span class="badge-pill badge-critical">${tr('🚨 孤儿岗位 (0 候选)', 'No available model')}</span>`;
         hasCritical = true;
       } else if (item.health_status === 'warning_single_point') {
-        badgeHtml = '<span class="badge-pill badge-warning">⚠️ 单点故障 (仅 1 候选)</span>';
+        badgeHtml = `<span class="badge-pill badge-warning">${tr('⚠️ 单点故障 (仅 1 候选)', 'Only one model')}</span>`;
         hasWarning = true;
       }
 
@@ -782,13 +885,13 @@ async function loadMatrix() {
       if (item.matching_models && item.matching_models.length > 0) {
         modelsListHtml = item.matching_models.map(m => {
           return `<div style="display:flex; align-items:center; justify-content:space-between; padding:6px 10px; background:rgba(255,255,255,0.03); border:1px solid var(--admin-border-subtle); border-radius:8px; font-size:0.8rem;">
-            <span style="font-weight:500;">${escapeHtml(m.display_name)}</span>
+            <span style="font-weight:500;overflow-wrap:anywhere;">${escapeHtml(m.display_name)}</span>
             <span style="font-family:'JetBrains Mono',monospace; color:var(--text-secondary); font-size:0.75rem;">${escapeHtml(m.provider)} · ${Number(m.cost_per_1k_tokens).toFixed(2)} ⚡</span>
           </div>`;
         }).join('');
       } else {
         modelsListHtml = `<div style="padding:10px; background:rgba(239,68,68,0.1); border:1px solid rgba(239,68,68,0.25); border-radius:8px; color:#f87171; font-size:0.8rem;">
-          ⚠️ 调度池中无任何模型满足此岗位资质。依赖此岗位的工作流模板在运行时将被熔断。
+          ${tr('⚠️ 调度池中无任何模型满足此岗位资质。依赖此岗位的工作流模板在运行时将被熔断。', 'No model can fill this role. Workflows that require it cannot run.')}
         </div>`;
       }
 
@@ -802,7 +905,7 @@ async function loadMatrix() {
         </div>
 
         <div style="font-size:0.82rem; display:flex; align-items:center; gap:6px;">
-          <span style="color:var(--text-secondary);">模态流转:</span>
+          <span style="color:var(--text-secondary);">${tr('模态流转:', 'Input → output')}</span>
           ${inMods} <span class="pipeline-arrow">➔</span> ${outMods}
         </div>
 
@@ -811,7 +914,7 @@ async function loadMatrix() {
         </div>
 
         <div style="margin-top:6px;">
-          <span style="font-size:0.78rem; color:var(--text-secondary); display:block; margin-bottom:6px;">匹配算力模型池 (${item.count}):</span>
+          <span style="font-size:0.78rem; color:var(--text-secondary); display:block; margin-bottom:6px;">${tr('匹配算力模型池', 'Matching models')} (${item.count}):</span>
           <div style="display:flex; flex-direction:column; gap:4px;">
             ${modelsListHtml}
           </div>
@@ -819,7 +922,7 @@ async function loadMatrix() {
         ${item.health_status !== 'healthy' ? `
         <div style="margin-top:10px; display:flex; justify-content:flex-end;">
           <button class="btn btn-outline btn-sm" data-action="quick-register-role" data-role-id="${escapeHtml(item.role_id)}" style="font-size:0.75rem; padding:4px 8px; display:flex; align-items:center; gap:4px;">
-            + 为此岗位配置算力
+            ${tr('+ 为此岗位配置算力', '+ Add model for role')}
           </button>
         </div>` : ''}
       </div>`;
@@ -851,7 +954,7 @@ async function loadMatrix() {
       badgeEl.style.color = '#34d399';
     }
   } catch (err) {
-    showToast('加载矩阵诊断失败: ' + err.message);
+    if (current()) showListState('matrix-container', true);
   }
 }
 document.getElementById('btn-refresh-matrix')?.addEventListener('click', loadMatrix);
@@ -870,33 +973,30 @@ window.quickRegisterForRole = function(roleId) {
 // =========================================================================
 
 async function loadTemplates() {
+  const current = beginListRead('templates-tbody');
   try {
     const res = await fetch('/api/admin/templates');
-    if (res.status === 401) {
-      document.getElementById('login-section').style.display = 'flex';
-      document.getElementById('admin-section').style.display = 'none';
-      return;
-    }
-    const data = await res.json();
-    const templates = data.templates || [];
+    if (!current()) return;
+    const templates = await readAdminList(res, 'templates', current);
+    if (!current()) return;
+    const rolesRes = await fetch('/api/admin/roles');
+    if (!current()) return;
+    const roles = await readAdminList(rolesRes, 'roles', current);
+    if (!current()) return;
     globalTemplates = templates;
     document.getElementById('sidebar-templates-count').textContent = templates.length;
-
-    // Also fetch roles to map role names
-    const rolesRes = await fetch('/api/admin/roles');
-    const rolesData = await rolesRes.json();
-    globalRoles = rolesData.roles || [];
+    globalRoles = roles;
     const rolesMap = new Map(globalRoles.map(r => [r.role_id, r]));
 
     let html = '';
     if (templates.length === 0) {
-      html = `<tr><td colspan="5" style="text-align:center; padding:3rem; color:var(--text-secondary);">暂无工作流模板</td></tr>`;
+      html = `<tr><td colspan="5" style="text-align:center; padding:3rem; color:var(--text-secondary);">${tr('暂无工作流模板', 'No workflow templates')}</td></tr>`;
     } else {
       templates.forEach(t => {
         const seq = t.role_sequence || [];
         const stepsHtml = seq.map((rid, idx) => {
           const r = rolesMap.get(rid);
-          const rName = r ? r.name_zh : rid;
+          const rName = r ? roleName(r) : rid;
           return `<span class="pipeline-step-pill">${idx + 1}. ${escapeHtml(rName)}</span>`;
         }).join(' <span class="pipeline-arrow">➔</span> ');
 
@@ -904,8 +1004,8 @@ async function loadTemplates() {
 
         const isTplActive = t.status ? t.status === 'active' : !!t.is_active;
         const statusClass = isTplActive ? 'badge-active' : 'badge-revoked';
-        const statusText = isTplActive ? '已启用' : '已停用';
-        const toggleActionText = isTplActive ? '停用' : '启用';
+        const statusText = isTplActive ? tr('已启用', 'Enabled') : tr('已停用', 'Disabled');
+        const toggleActionText = isTplActive ? tr('停用', 'Disable') : tr('启用', 'Enable');
 
         html += `<tr>
           <td>
@@ -918,9 +1018,9 @@ async function loadTemplates() {
           <td><span class="badge-pill ${statusClass}">${statusText}</span></td>
           <td style="text-align:right;">
             <div class="action-buttons-wrap">
-              <button class="btn btn-outline btn-sm" data-action="edit-tpl" data-id="${escapeHtml(t.template_id)}">编辑</button>
+              <button class="btn btn-outline btn-sm" data-action="edit-tpl" data-id="${escapeHtml(t.template_id)}">${tr('编辑', 'Edit')}</button>
               <button class="btn btn-outline btn-sm" data-action="toggle-tpl" data-id="${escapeHtml(t.template_id)}" data-active="${isTplActive ? 1 : 0}">${toggleActionText}</button>
-              <button class="btn btn-danger-outline btn-sm" data-action="delete-tpl" data-id="${escapeHtml(t.template_id)}">删除</button>
+              <button class="btn btn-danger-outline btn-sm" data-action="delete-tpl" data-id="${escapeHtml(t.template_id)}">${tr('删除', 'Delete')}</button>
             </div>
           </td>
         </tr>`;
@@ -940,7 +1040,7 @@ async function loadTemplates() {
       });
     }
   } catch (err) {
-    showToast('加载工作流模板失败: ' + err.message);
+    if (current()) showListState('templates-tbody', true);
   }
 }
 document.getElementById('btn-refresh-templates')?.addEventListener('click', loadTemplates);
@@ -948,9 +1048,12 @@ document.getElementById('btn-refresh-templates')?.addEventListener('click', load
 // Open Template Modal & Linear Splicer
 document.getElementById('btn-add-template')?.addEventListener('click', async () => {
   if (globalRoles.length === 0) {
-    const rolesRes = await fetch('/api/admin/roles');
-    const rolesData = await rolesRes.json();
-    globalRoles = rolesData.roles || [];
+    try {
+      globalRoles = await readAdminList(await fetch('/api/admin/roles'), 'roles');
+    } catch {
+      showToast(tr('岗位加载失败，请刷新后再试。', 'Roles could not be loaded. Refresh and try again.'));
+      return;
+    }
   }
   document.getElementById('template-form').reset();
   document.getElementById('tpl-id-input').value = '';
@@ -964,9 +1067,12 @@ document.getElementById('btn-add-template')?.addEventListener('click', async () 
 
 window.openEditTemplateModal = async function(templateId) {
   if (globalRoles.length === 0) {
-    const rolesRes = await fetch('/api/admin/roles');
-    const rolesData = await rolesRes.json();
-    globalRoles = rolesData.roles || [];
+    try {
+      globalRoles = await readAdminList(await fetch('/api/admin/roles'), 'roles');
+    } catch {
+      showToast(tr('岗位加载失败，请刷新后再试。', 'Roles could not be loaded. Refresh and try again.'));
+      return;
+    }
   }
   const t = (globalTemplates || []).find(item => item.template_id === templateId);
   if (!t) return;
@@ -985,16 +1091,16 @@ window.openEditTemplateModal = async function(templateId) {
 };
 
 window.deleteTemplate = async function(templateId) {
-  const ok = await showConfirmModal('确认删除工作流模板', `确定要彻底删除工作流模板「${templateId}」吗？`, '删除', true);
+  const ok = await showConfirmModal(tr('确认删除工作流模板', 'Delete workflow template?'), currentLang === "en" ? `Permanently delete template ${templateId}?` : `确定要彻底删除工作流模板「${templateId}」吗？`, tr('删除', 'Delete'), true);
   if (!ok || !ok.confirmed) return;
 
   try {
     const res = await fetch(`/api/admin/templates/${encodeURIComponent(templateId)}`, { method: 'DELETE' });
     if (!res.ok) throw new Error('删除失败');
-    showToast('工作流模板已彻底删除', 'success');
+    showToast(tr('工作流模板已彻底删除', 'Template deleted'), 'success');
     loadTemplates();
   } catch (err) {
-    showToast(err.message);
+    showToast(adminFailure(err));
   }
 };
 
@@ -1012,24 +1118,24 @@ function renderPipelineSteps() {
     let opts = '';
     globalRoles.forEach(r => {
       const isSel = r.role_id === selectedRoleId ? 'selected' : '';
-      opts += `<option value="${escapeHtml(r.role_id)}" ${isSel}>${escapeHtml(r.name_zh)} (${escapeHtml(r.role_id)}) [输入: ${escapeHtml((r.in_modalities || []).join(','))} ➔ 输出: ${escapeHtml((r.out_modalities || []).join(','))}]</option>`;
+      opts += `<option value="${escapeHtml(r.role_id)}" ${isSel}>${escapeHtml(roleName(r))} (${escapeHtml(r.role_id)}) [${tr('输入','In')}: ${escapeHtml((r.in_modalities || []).join(','))} ➔ ${tr('输出','Out')}: ${escapeHtml((r.out_modalities || []).join(','))}]</option>`;
     });
 
     const stepDiv = document.createElement('div');
     stepDiv.style.cssText = 'display:flex; align-items:center; gap:8px; padding:8px 12px; background:rgba(255,255,255,0.03); border:1px solid var(--admin-border-subtle); border-radius:8px;';
     stepDiv.innerHTML = `
-      <span style="font-weight:600; font-size:0.85rem; color:#818cf8; min-width:60px;">工序 ${idx + 1}:</span>
-      <select class="input-field step-role-select" style="flex:1; background:#11131f; font-size:0.84rem;" data-idx="${idx}">
+      <span style="font-weight:600; font-size:0.85rem; color:#818cf8; min-width:60px;">${tr('步骤', 'Step')} ${idx + 1}:</span>
+      <select aria-label="${tr('步骤', 'Step')} ${idx + 1} ${tr('岗位', 'role')}" class="input-field step-role-select" style="flex:1; background:#11131f; font-size:0.84rem;" data-idx="${idx}">
         ${opts}
       </select>
-      ${pipelineSteps.length > 1 ? `<button type="button" class="btn btn-danger-outline btn-sm" data-remove-pipeline-step="${idx}" style="padding:4px 8px !important;">✕</button>` : ''}
+      ${pipelineSteps.length > 1 ? `<button type="button" class="btn btn-danger-outline btn-sm" aria-label="${tr('移除步骤', 'Remove step')} ${idx + 1}" data-remove-pipeline-step="${idx}" style="padding:4px 8px !important;">✕</button>` : ''}
     `;
     const mediaTypes = (globalRoles.find(r => r.role_id === selectedRoleId)?.in_modalities || []).filter(m => m === 'image' || m === 'audio');
     if (mediaTypes.length) {
       const select = document.createElement('select');
-      select.setAttribute('aria-label', '工序 ' + (idx + 1) + ' 媒体来源');
-      select.add(new Option('优先使用上游产物', ''));
-      for (const m of mediaTypes) select.add(new Option(m === 'image' ? '读取本轮原图' : '读取本轮原音频', m));
+      select.setAttribute('aria-label', tr('步骤 ' + (idx + 1) + ' 媒体来源', 'Media source for step ' + (idx + 1)));
+      select.add(new Option(tr('优先使用上游产物', 'Prefer upstream output'), ''));
+      for (const m of mediaTypes) select.add(new Option(m === 'image' ? tr('读取本轮原图', 'Original image') : tr('读取本轮原音频', 'Original audio'), m));
       select.value = originalMedia[selectedRoleId] || '';
       select.onchange = () => { if (select.value) originalMedia[selectedRoleId] = select.value; else delete originalMedia[selectedRoleId]; };
       stepDiv.appendChild(select);
@@ -1078,7 +1184,7 @@ function validatePipelineClient() {
     banner.style.background = 'rgba(239,68,68,0.15)';
     banner.style.border = '1px solid rgba(239,68,68,0.3)';
     banner.style.color = '#f87171';
-    banner.textContent = '同一模板内不能重复使用同一个岗位，请移除重复工序。';
+    banner.textContent = tr('同一模板内不能重复使用同一个岗位，请移除重复工序。', 'Each role can appear only once. Remove the duplicate step.');
     submitBtn.disabled = true;
     return;
   }
@@ -1096,19 +1202,22 @@ function validatePipelineClient() {
       banner.style.background = 'rgba(239,68,68,0.15)';
       banner.style.border = '1px solid rgba(239,68,68,0.3)';
       banner.style.color = '#f87171';
-      banner.innerHTML = `<strong>✕ 模态断裂:</strong> 工序 ${i + 1} (${escapeHtml(cur.name_zh)}) 输出 [${escapeHtml((cur.out_modalities || []).join(', '))}]，而工序 ${i + 2} (${escapeHtml(next.name_zh)}) 要求输入 [${escapeHtml((next.in_modalities || []).join(', '))}]。相邻模态无法闭环传递！`;
+      banner.textContent = tr(
+        `步骤 ${i + 1} 输出 ${cur.out_modalities.join(', ')}，步骤 ${i + 2} 需要 ${next.in_modalities.join(', ')}。请更换不兼容的岗位。`,
+        `Step ${i + 1} outputs ${cur.out_modalities.join(', ')}. Step ${i + 2} needs ${next.in_modalities.join(', ')}. Choose compatible roles.`
+      );
       submitBtn.disabled = true;
       return;
     }
   }
 
   // Check continuous
-  const chain = pipelineSteps.map(rid => rolesMap.get(rid)?.name_zh || rid).join(' ➔ ');
+  const chain = pipelineSteps.map(rid => rolesMap.has(rid) ? roleName(rolesMap.get(rid)) : rid).join(' ➔ ');
   banner.style.display = 'block';
   banner.style.background = 'rgba(16,185,129,0.15)';
   banner.style.border = '1px solid rgba(16,185,129,0.3)';
   banner.style.color = '#34d399';
-  banner.innerHTML = `<strong>✓ 模态连续闭环验证通过:</strong> ${escapeHtml(chain)}`;
+  banner.innerHTML = `<strong>✓ ${tr('相邻步骤的类型兼容','Compatible step types')}</strong> ${escapeHtml(chain)}`;
   submitBtn.disabled = false;
 }
 
@@ -1124,7 +1233,7 @@ document.getElementById('template-form')?.addEventListener('submit', async (e) =
 
   const btn = document.getElementById('btn-submit-template');
   btn.disabled = true;
-  btn.textContent = '验证并保存中...';
+  btn.textContent = tr('验证并保存中...', 'Validating and saving…');
 
   try {
     const res = await fetch('/api/admin/templates', {
@@ -1146,14 +1255,14 @@ document.getElementById('template-form')?.addEventListener('submit', async (e) =
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || '保存模板失败');
 
-    showToast('工作流模板已成功保存并通过双重校验！', 'success');
+    showToast(tr('工作流模板已成功保存并通过双重校验！', 'Template saved'), 'success');
     closeTemplateModal();
     loadTemplates();
   } catch (err) {
-    showToast(err.message);
+    showToast(adminFailure(err));
   } finally {
     btn.disabled = false;
-    btn.textContent = '保存工作流模板';
+    btn.textContent = tr('保存工作流模板', 'Save template');
   }
 });
 
@@ -1167,15 +1276,15 @@ window.toggleTemplateActive = async function(templateId, currentActive) {
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.error || '切换状态失败');
-    showToast('模板启用状态已更新', 'success');
+    showToast(tr('模板启用状态已更新', 'Template status updated'), 'success');
     loadTemplates();
   } catch (err) {
-    showToast(err.message);
+    showToast(adminFailure(err));
   }
 };
 // ----------------- Gift Codes Console -----------------
 async function loadGiftCodes() {
-  const requestId = ++giftCodeListRequest;
+  const en = document.documentElement?.lang === 'en'; const requestId = ++giftCodeListRequest;
   try {
     const batchVal = document.getElementById('filter-batch-select').value;
     const qVal = document.getElementById('filter-search-input').value.trim();
@@ -1197,7 +1306,7 @@ async function loadGiftCodes() {
 
     if (!res.ok) throw new Error('加载兑换码失败');
     const data = await res.json();
-    if (requestId !== giftCodeListRequest || currentTab !== 'gift-codes') return;
+    if (requestId !== giftCodeListRequest || currentTab !== 'gift-codes' || document.getElementById('admin-section').style.display === 'none') return;
     document.getElementById('login-section').style.display = 'none';
     document.getElementById('admin-section').style.display = 'flex';
     const pageCount = Math.max(1, Math.ceil(data.total / data.limit));
@@ -1207,7 +1316,7 @@ async function loadGiftCodes() {
     }
     document.getElementById('codes-prev-page').disabled = data.page <= 1;
     document.getElementById('codes-next-page').disabled = data.page >= pageCount;
-    document.getElementById('codes-page-info').textContent = `第 ${data.page} / ${pageCount} 页 · 共 ${data.total} 个`;
+    document.getElementById('codes-page-info').textContent = en ? `Page ${data.page} / ${pageCount} · ${data.total} codes` : `第 ${data.page} / ${pageCount} 页 · 共 ${data.total} 个`;
     
     // Update Stats
     const s = data.stats || {};
@@ -1219,11 +1328,11 @@ async function loadGiftCodes() {
     // Populate Batch Dropdown
     const batchSelect = document.getElementById('filter-batch-select');
     const prevVal = batchSelect.value;
-    let batchOpts = '<option value="all">所有批次 (All Batches)</option>';
+    let batchOpts = `<option value="all">${en ? 'All batches' : '所有批次 (All Batches)'}</option>`;
     (data.batches || []).forEach(b => {
       const shortId = escapeHtml(String(b.batch_id || '').slice(0, 8));
       const noteText = b.note ? ` (${escapeHtml(b.note)})` : '';
-      batchOpts += `<option value="${escapeHtml(b.batch_id)}">${shortId}${noteText} · ${Number(b.code_count || 0)}个</option>`;
+      batchOpts += `<option value="${escapeHtml(b.batch_id)}">${shortId}${noteText} · ${Number(b.code_count || 0)}${en ? '' : '个'}</option>`;
     });
     batchSelect.innerHTML = batchOpts;
     batchSelect.value = prevVal;
@@ -1240,19 +1349,19 @@ async function loadGiftCodes() {
     const items = data.items || [];
     let html = '';
     if (items.length === 0) {
-      html = `<tr><td colspan="7" style="text-align:center; padding:3rem; color:var(--text-secondary);">暂无相关兑换码</td></tr>`;
+      html = `<tr><td colspan="7" style="text-align:center; padding:3rem; color:var(--text-secondary);">${en ? 'No matching codes' : '暂无相关兑换码'}</td></tr>`;
     } else {
       items.forEach(c => {
         const hint = `****-${escapeHtml(c.code_hint)}`;
         const amtStr = Number(c.amount).toLocaleString() + ' ⚡';
-        const expStr = c.expires_at ? formatLocalDate(c.expires_at) : '永不过期';
+        const expStr = c.expires_at ? formatLocalDate(c.expires_at) : document.documentElement?.lang === 'en' ? 'Never' : '永不过期';
         const dateStr = formatLocalDate(c.created_at);
 
         let statusPill = '';
-        if (c.computed_status === 'active') statusPill = '<span class="badge-pill badge-active">未使用</span>';
-        else if (c.computed_status === 'redeemed') statusPill = '<span class="badge-pill badge-redeemed">已兑换</span>';
-        else if (c.computed_status === 'expired') statusPill = '<span class="badge-pill badge-expired">已过期</span>';
-        else statusPill = '<span class="badge-pill badge-revoked">已吊销</span>';
+        if (c.computed_status === 'active') statusPill = `<span class="badge-pill badge-active">${en ? 'Unused' : '未使用'}</span>`;
+        else if (c.computed_status === 'redeemed') statusPill = `<span class="badge-pill badge-redeemed">${en ? 'Redeemed' : '已兑换'}</span>`;
+        else if (c.computed_status === 'expired') statusPill = `<span class="badge-pill badge-expired">${en ? 'Expired' : '已过期'}</span>`;
+        else statusPill = `<span class="badge-pill badge-revoked">${en ? 'Revoked' : '已吊销'}</span>`;
 
         let userStr = '—';
         if (c.redeemed_username || c.redeemed_email) {
@@ -1262,16 +1371,16 @@ async function loadGiftCodes() {
 
         let timeStr = dateStr;
         if (c.redeemed_at) {
-          timeStr = `<span style="color:#60a5fa;">兑换: ${formatLocalDate(c.redeemed_at)}</span>`;
+          timeStr = `<span style="color:#60a5fa;">${en ? 'Redeemed' : '兑换:'} ${formatLocalDate(c.redeemed_at)}</span>`;
         } else if (c.revoked_at) {
-          timeStr = `<span style="color:#a1a1aa;">吊销: ${formatLocalDate(c.revoked_at)}</span>`;
+          timeStr = `<span style="color:#a1a1aa;">${en ? 'Revoked' : '吊销:'} ${formatLocalDate(c.revoked_at)}</span>`;
         }
 
         let actions = '';
         if (c.computed_status === 'active') {
-          actions = `<button class="btn btn-danger-outline btn-sm" data-action="revoke-code" data-id="${escapeHtml(c.code_id)}" data-hint="${escapeHtml(c.code_hint)}" data-amount="${Number(c.amount)}">吊销</button>`;
+          actions = `<button class="btn btn-danger-outline btn-sm" data-action="revoke-code" data-id="${escapeHtml(c.code_id)}" data-hint="${escapeHtml(c.code_hint)}" data-amount="${Number(c.amount)}">${en ? 'Revoke' : '吊销'}</button>`;
         } else {
-          actions = `<button class="btn btn-outline btn-sm" style="opacity:0.4; cursor:not-allowed;" disabled>已失效</button>`;
+          actions = `<button class="btn btn-outline btn-sm" style="opacity:0.4; cursor:not-allowed;" disabled>${en ? 'Inactive' : '已失效'}</button>`;
         }
 
         html += `<tr>
@@ -1299,7 +1408,7 @@ async function loadGiftCodes() {
     }
   } catch (err) {
     if (requestId !== giftCodeListRequest) return;
-    showToast('加载兑换码失败: ' + err.message);
+    showToast(document.documentElement?.lang === 'en' ? 'Could not load codes. Refresh to retry.' : '兑换码加载失败，请刷新重试。');
   }
 }
 
@@ -1357,7 +1466,7 @@ document.getElementById('create-count-input').addEventListener('input', updateCr
 function updateCreateBtnText() {
   const cnt = document.getElementById('create-count-input').value || 1;
   const amt = Number(document.getElementById('create-amount-input').value || 0).toLocaleString();
-  document.getElementById('btn-submit-create').textContent = `生成 ${cnt} 个 × ${amt} ⚡ 兑换码`;
+  document.getElementById('btn-submit-create').textContent = tr(`生成 ${cnt} 个 × ${amt} ⚡ 兑换码`, `Generate ${cnt} codes × ${amt} ⚡`);
 }
 
 // Expiry radio toggle
@@ -1384,9 +1493,9 @@ document.querySelectorAll('#expiry-quick-buttons .preset-btn').forEach(btn => {
 // Revoke Single Code
 window.revokeSingleCode = async function(id, hint, amount) {
   const ok = await showConfirmModal(
-    '确认吊销兑换码',
-    `确定要吊销卡密 ****-${hint} (${Number(amount).toLocaleString()} ⚡) 吗？吊销后该码立即失效，且不可恢复。`,
-    '确认吊销',
+    tr('确认吊销兑换码', 'Revoke gift code?'),
+    currentLang === "en" ? `Revoke ****-${hint} (${Number(amount).toLocaleString()} ⚡) immediately? This cannot be undone.` : `确定要吊销卡密 ****-${hint} (${Number(amount).toLocaleString()} ⚡) 吗？吊销后该码立即失效，且不可恢复。`,
+    tr('确认吊销', 'Revoke'),
     true
   );
   if (!ok || !ok.confirmed) return;
@@ -1395,10 +1504,10 @@ window.revokeSingleCode = async function(id, hint, amount) {
     const res = await fetch(`/api/admin/gift-codes/${id}/revoke`, { method: 'POST' });
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || 'Revoke failed');
-    showToast('已成功吊销卡密', 'success');
+    showToast(tr('已成功吊销卡密', 'Code revoked'), 'success');
     loadGiftCodes();
   } catch (err) {
-    showToast(err.message);
+    showToast(adminFailure(err));
   }
 };
 
@@ -1409,9 +1518,9 @@ document.getElementById('btn-revoke-batch').addEventListener('click', async () =
   if (batchId === 'all') return;
 
   const res = await showConfirmModal(
-    '批量吊销卡密',
-    `确定要一键吊销批次 [${batchId.slice(0, 8)}] 下所有未使用的兑换码吗？已兑换的码不受影响，已吊销的码不可恢复！`,
-    '全部吊销',
+    tr('批量吊销卡密', 'Revoke batch?'),
+    currentLang === "en" ? `Revoke all unused codes in batch ${batchId.slice(0,8)}? Redeemed codes are unaffected. This cannot be undone.` : `确定要一键吊销批次 [${batchId.slice(0, 8)}] 下所有未使用的兑换码吗？已兑换的码不受影响，已吊销的码不可恢复！`,
+    tr('全部吊销', 'Revoke all'),
     true
   );
   if (!res || !res.confirmed) return;
@@ -1424,10 +1533,10 @@ document.getElementById('btn-revoke-batch').addEventListener('click', async () =
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || 'Batch revoke failed');
-    showToast(`已成功吊销该批次下 ${data.revokedCount} 个卡密`, 'success');
+    showToast(currentLang === "en" ? `Revoked ${data.revokedCount} codes` : `已成功吊销该批次下 ${data.revokedCount} 个卡密`, 'success');
     loadGiftCodes();
   } catch (err) {
-    showToast(err.message);
+    showToast(adminFailure(err));
   }
 });
 
@@ -1436,7 +1545,7 @@ document.getElementById('create-gift-codes-form').addEventListener('submit', asy
   e.preventDefault();
   const btn = document.getElementById('btn-submit-create');
   btn.disabled = true;
-  btn.textContent = '正在批量计算并哈希入库...';
+  btn.textContent = tr('正在批量计算并哈希入库...', 'Generating codes…');
 
   const amount = Number(document.getElementById('create-amount-input').value);
   const count = Number(document.getElementById('create-count-input').value);
@@ -1447,7 +1556,7 @@ document.getElementById('create-gift-codes-form').addEventListener('submit', asy
   if (expiryType === 'expire') {
     const rawLocal = document.getElementById('create-expiry-input').value;
     if (!rawLocal) {
-      showToast('请选择有效期截止时间');
+      showToast(tr('请选择有效期截止时间', 'Select an expiration date.'));
       btn.disabled = false;
       updateCreateBtnText();
       return;
@@ -1468,7 +1577,7 @@ document.getElementById('create-gift-codes-form').addEventListener('submit', asy
 
     // Show Results Modal
     generatedDataForModal = data;
-    document.getElementById('result-modal-title').textContent = `成功生成 ${data.count} 个兑换码 (${Number(data.amount).toLocaleString()} ⚡)`;
+    document.getElementById('result-modal-title').textContent = currentLang === "en" ? `Generated ${data.count} codes (${Number(data.amount).toLocaleString()} ⚡)` : `成功生成 ${data.count} 个兑换码 (${Number(data.amount).toLocaleString()} ⚡)`;
     document.getElementById('result-codes-text').textContent = data.codes.join('\n');
     
     // Disable Close until user copies or downloads
@@ -1479,7 +1588,7 @@ document.getElementById('create-gift-codes-form').addEventListener('submit', asy
     document.getElementById('result-modal-overlay').style.display = 'flex';
     loadGiftCodes();
   } catch (err) {
-    showToast(err.message);
+    showToast(adminFailure(err));
   } finally {
     btn.disabled = false;
     updateCreateBtnText();
@@ -1492,10 +1601,10 @@ document.getElementById('btn-copy-all-codes').addEventListener('click', async ()
   try {
     await navigator.clipboard.writeText(generatedDataForModal.codes.join('\n'));
   } catch {
-    showToast('复制失败，请重试或下载 CSV');
+    showToast(document.documentElement?.lang === 'en' ? 'Copy failed. Retry or download the CSV.' : '复制失败，请重试或下载 CSV');
     return;
   }
-  showToast('所有卡密明文已复制到剪贴板', 'success');
+  showToast(document.documentElement?.lang === 'en' ? 'Codes copied to clipboard' : '所有卡密明文已复制到剪贴板', 'success');
   const closeBtn = document.getElementById('btn-close-result-modal');
   closeBtn.disabled = false;
   closeBtn.style.opacity = '1';
@@ -1515,7 +1624,7 @@ document.getElementById('btn-download-csv').addEventListener('click', () => {
   a.download = `gift_codes_${d.batch_id.slice(0, 8)}.csv`;
   a.click();
   URL.revokeObjectURL(url);
-  showToast('CSV 文件已开始下载', 'success');
+  showToast(tr('CSV 文件已开始下载', 'CSV download started'), 'success');
   const closeBtn = document.getElementById('btn-close-result-modal');
   closeBtn.disabled = false;
   closeBtn.style.opacity = '1';
@@ -1530,12 +1639,12 @@ document.getElementById('btn-close-result-modal').addEventListener('click', () =
 document.getElementById('btn-login').addEventListener('click', async () => {
   const pwd = document.getElementById('admin-password').value;
   if (!pwd) {
-    showToast('请输入管理员密码');
+    showToast(tr('请输入管理员密码', 'Enter the administrator password.'));
     return;
   }
   const btn = document.getElementById('btn-login');
   btn.disabled = true;
-  btn.textContent = '验证中...';
+  btn.textContent = tr('验证中...', 'Signing in…');
   
   try {
     const res = await fetch('/api/admin/login', {
@@ -1545,18 +1654,19 @@ document.getElementById('btn-login').addEventListener('click', async () => {
     });
     const data = await res.json().catch(() => ({}));
     if (res.ok) {
-      showToast('登录成功', 'success');
+      showToast(tr('登录成功', 'Signed in'), 'success');
       document.getElementById('login-section').style.display = 'none';
       document.getElementById('admin-section').style.display = 'flex';
       switchTab(currentTab);
     } else {
-      showToast(data.error || '密码错误', 'error');
+      showToast(res.status === 429 ? tr('尝试次数过多，请稍后重试。', 'Too many attempts. Try again later.') :
+        res.status === 401 ? tr('管理员密码不正确。', 'Incorrect password.') : tr('登录失败，请稍后重试。', 'Sign-in failed. Try again later.'), 'error');
     }
   } catch (err) {
-    showToast('网络请求错误');
+    showToast(tr('网络请求错误', 'Network error. Try again.'));
   } finally {
     btn.disabled = false;
-    btn.textContent = 'Authenticate';
+    btn.textContent = tr('登录', 'Sign in');
   }
 });
 
@@ -1574,7 +1684,7 @@ document.getElementById('btn-logout').addEventListener('click', async () => {
     document.getElementById('admin-section').style.display = 'none';
     document.getElementById('admin-password').value = '';
   } catch {
-    showToast('退出失败，请重试');
+    showToast(document.documentElement?.lang === 'en' ? 'Sign-out failed. Try again.' : '退出失败，请重试');
   } finally {
     button.disabled = false;
   }
@@ -1590,28 +1700,25 @@ document.querySelectorAll('input[name="notif-target"]').forEach(r => {
 });
 
 async function loadAdminNotifications() {
+  const current = beginListRead('notifs-tbody');
   try {
     const res = await fetch('/api/admin/notifications');
-    if (res.status === 401) {
-      document.getElementById('login-section').style.display = 'flex';
-      document.getElementById('admin-section').style.display = 'none';
-      return;
-    }
-    const data = await res.json();
-    const items = data.items || [];
+    if (!current()) return;
+    const items = await readAdminList(res, 'items', current);
+    if (!current()) return;
     let html = '';
     if (items.length === 0) {
-      html = '<tr><td colspan="6" style="text-align:center; padding:32px; color:var(--text-secondary);">暂无推送历史 (No notification history)</td></tr>';
+      html = `<tr><td colspan="6" style="text-align:center; padding:32px; color:var(--text-secondary);">${tr('暂无推送历史 (No notification history)', 'No notifications sent')}</td></tr>`;
     } else {
       items.forEach(n => {
         const isAll = !n.user_id;
         const targetBadge = isAll 
-          ? '<span class="badge-pill badge-approved">全员广播</span>'
+          ? `<span class="badge-pill badge-approved">${tr('全员广播', 'Everyone')}</span>`
           : `<span class="badge-pill" style="background:rgba(99,102,241,0.15); color:#818cf8;">${escapeHtml(n.target_email || n.user_id.slice(0,8))}</span>`;
         
         const priorityBadge = n.priority === 'urgent'
-          ? '<span class="badge-pill badge-rejected">紧急</span>'
-          : '<span class="badge-pill" style="background:rgba(255,255,255,0.06); color:#cbd5e1;">普通</span>';
+          ? `<span class="badge-pill badge-rejected">${tr('紧急', 'Urgent')}</span>`
+          : `<span class="badge-pill" style="background:rgba(255,255,255,0.06); color:#cbd5e1;">${tr('普通', 'Normal')}</span>`;
 
         const timeStr = formatLocalDate(n.created_at);
         const titleDisplay = escapeHtml(n.title_zh) + (n.title_en ? ` <span style="color:var(--text-secondary); font-size:0.75rem;">(${escapeHtml(n.title_en)})</span>` : '');
@@ -1623,7 +1730,7 @@ async function loadAdminNotifications() {
           <td style="font-weight:500;">${titleDisplay}</td>
           <td style="font-size:0.82rem; color:var(--text-secondary); max-width:280px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${escapeHtml(n.content_zh)}">${escapeHtml(n.content_zh)}</td>
           <td style="text-align:right;">
-            <button class="btn btn-danger-outline btn-sm" data-action="revoke-notif" data-id="${escapeHtml(n.notification_id)}">撤回</button>
+            <button class="btn btn-danger-outline btn-sm" data-action="revoke-notif" data-id="${escapeHtml(n.notification_id)}">${tr('撤回', 'Withdraw')}</button>
           </td>
         </tr>`;
       });
@@ -1638,23 +1745,23 @@ async function loadAdminNotifications() {
       });
     }
   } catch (err) {
-    showToast('加载推送历史失败: ' + err.message);
+    if (current()) showListState('notifs-tbody', true);
   }
 }
 
 document.getElementById('btn-refresh-notifs').addEventListener('click', loadAdminNotifications);
 
 window.revokeNotification = async function(id) {
-  const res = await showConfirmModal('确认撤回', '确定要撤回该推送消息吗？撤回后所有用户的消息列表中将不再显示该内容。', '撤回', true);
+  const res = await showConfirmModal(tr('确认撤回', 'Withdraw notification?'), tr('确定要撤回该推送消息吗？撤回后所有用户的消息列表中将不再显示该内容。', 'This notification will disappear from all recipients’ lists. Withdraw it?'), tr('撤回', 'Withdraw'), true);
   if (!res || !res.confirmed) return;
 
   try {
     const fetchRes = await fetch(`/api/admin/notifications/${id}`, { method: 'DELETE' });
     if (!fetchRes.ok) throw new Error('Revoke failed');
-    showToast('消息已成功撤回', 'success');
+    showToast(tr('消息已成功撤回', 'Notification withdrawn'), 'success');
     loadAdminNotifications();
   } catch (err) {
-    showToast(err.message);
+    showToast(adminFailure(err));
   }
 };
 
@@ -1662,7 +1769,7 @@ document.getElementById('admin-send-notif-form').addEventListener('submit', asyn
   e.preventDefault();
   const btn = document.getElementById('btn-submit-notif');
   btn.disabled = true;
-  btn.textContent = '正在发送...';
+  btn.textContent = tr('正在发送...', 'Sending…');
 
   const target = document.querySelector('input[name="notif-target"]:checked').value;
   const targetUser = document.getElementById('notif-target-user').value.trim();
@@ -1708,15 +1815,15 @@ document.getElementById('admin-send-notif-form').addEventListener('submit', asyn
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || 'Failed to send notification');
 
-    showToast('消息推送成功！', 'success');
+    showToast(tr('消息推送成功！', 'Notification sent'), 'success');
     document.getElementById('admin-send-notif-form').reset();
     document.getElementById('target-user-wrap').style.display = 'none';
     loadAdminNotifications();
   } catch (err) {
-    showToast(err.message);
+    showToast(adminFailure(err));
   } finally {
     btn.disabled = false;
-    btn.textContent = '🚀 立即推送';
+    btn.textContent = tr('🚀 立即推送', 'Send now');
   }
 });
 

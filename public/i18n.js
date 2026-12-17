@@ -61,9 +61,9 @@ const translations = {
     'chat.prefs.detailed': '详细',
     'chat.prefs.creative': '创意',
     'chat.local_inference.disable': '不使用本地模型推理',
-    'chat.local_inference.enabled_tip': '端侧本地推理已启用（点击开启：不使用本地模型推理）',
-    'chat.local_inference.disabled_tip': '已开启：不使用本地模型推理（强制仅使用云端模型，点击恢复）',
-    'chat.local_inference.toast_disabled': '已开启：不使用本地模型推理（仅云端调度）',
+    'chat.local_inference.enabled_tip': '允许本地推理，点击关闭',
+    'chat.local_inference.disabled_tip': '仅使用云端模型，点击允许本地推理',
+    'chat.local_inference.toast_disabled': '仅使用云端模型',
     'chat.local_inference.toast_enabled': '已恢复：允许本地模型推理',
     'chat.credits': '积分',
     'cards.image.title': '解析与翻译海报图片',
@@ -78,6 +78,61 @@ const translations = {
     'cards.code.title': '编写与重构复杂代码',
     'cards.code.desc': '深入分析底层算法逻辑，生成优雅、安全的可运行代码片段。',
     'cards.code.prompt': '请帮我编写一段快速排序的核心逻辑代码，要求函数结构清晰，并为这段代码补充完整的边界条件与容错处理。',
+    'ui.incomplete': "响应中断，未保存不完整的正文。请重试。",
+    'ui.pool': "候选模型没有返回有效结果，请更换模型或重试。",
+    'ui.expired': "会话运行已过期，请重试。",
+    'ui.unread': "运行失败",
+    'ui.too_large': "输入过长，请缩短指令或减少附件。",
+    'ui.newer': "请刷新页面后再使用本地模型。",
+    'ui.retry_commit': '重试提交状态',
+    'ui.discard': '放弃此结果',
+    'ui.result_waiting': '结果尚未保存。请重试提交，无需重新运行。',
+    'ui.result_rejected': '未能保存结果，请刷新会话并检查最新记录。',
+    'ui.result_abandoned': '已放弃此结果，已恢复上一次保存的状态。',
+    'ui.local_error': '本地推理失败',
+    'ui.local_help': '本地推理失败，请检查设备或更换模型后重试。',
+    'ui.handover_error': '后续节点未能继续执行，请检查网络后重试。',
+    'ui.deleting_busy': '会话正在运行或等待保存。请先完成运行或处理待保存的结果。',
+    'ui.delete_error': '删除会话失败，请稍后重试。',
+    'ui.pending': "结果待提交，请先处理待提交的结果。",
+    'ui.rate': "请求过于频繁，请在 {seconds} 秒后重试。",
+    'ui.stream': "输出途中连接中断，请重试。",
+    'ui.aborted': "执行中断",
+    'ui.close': '关闭',
+    'ui.message_only': '这里只显示所选副本的消息。',
+    'ui.page_error': '历史记录加载失败，请重试。',
+    'ui.retry_load': '重新加载',
+    'ui.rev_pending': '尚未加载修订 v{revision}。',
+    'ui.loading': '正在加载历史记录…',
+    'ui.saving': '正在同步…',
+    'ui.not_saved': '更改未同步。',
+    'ui.retry_save': '重试同步',
+    'ui.pinned': '已置顶',
+    'ui.more': '更多操作',
+    'ui.nodes': '个节点',
+    'ui.untitled': '未命名会话',
+    'ui.prefs': '回复偏好',
+    'ui.local': '允许本地推理',
+    'ui.attach': '添加附件',
+    'ui.remove': '移除附件',
+    'ui.cut': '仅前 30,000 字符',
+    'ui.switch': '切换模板并重跑',
+    'ui.route_fail': '未能开始运行',
+    'ui.failed': '运行中断',
+    'ui.resume': '请返回执行图检查配置后重试。',
+    'ui.busy': '会话状态已变化，请刷新后重试。',
+    'ui.unavailable': '服务暂不可用，请稍后重试。',
+    'ui.submit_error': '请求失败，请检查输入并重试。',
+    'ui.routing': '正在选择模板…',
+    'ui.failed_tab': '本次运行失败',
+    'ui.legend': '图例',
+    'ui.credits': '积分',
+    'ui.gen_pwd': '生成密码',
+    'ui.show_pwd': '显示密码',
+    'ui.switching': '已切换模型',
+    'chat.copied': '已复制',
+    'chat.copy_failed': '复制失败，请选中文字手动复制。',
+    'ui.history_copy': '查看副本正文',
     'console.back': '返回',
     'history.title': '历史记录',
     'history.newChat': '新建会话',
@@ -95,9 +150,12 @@ const translations = {
     'dag.retrying': '重试中...',
     'arb.locked': '✓ 已选定路由',
     'arb.optimizing': '⌛ 正在寻优拓扑...',
-    'arb.cache_hit': '⚡ 缓存命中：秒级直出',
+    'arb.cache_hit': '⚡ 已使用缓存',
     'arb.gateway_block': '🛑 边界防御网关拦截',
-    'arb.unreachable': '∅ 意图不可达 (0 ⚡ 零消耗)',
+    'arb.unreachable': '没有匹配的模板',
+    'arb.denied': '请求未通过安全检查',
+    'arb.denied_help': '工作流未启动。请检查输入，说明任务用途后重试。',
+    'arb.no_match_help': '工作流未启动。请说明需要的结果，或换用其他输入。',
     'dag.root': 'P₀ 源头',
     'dag.input_payload': '初始载荷',
     'dag.plain_text': '纯文本无多模态',
@@ -150,9 +208,9 @@ const translations = {
     'dag.card.status_reducer': '汇入 {n} 路准备证据',
     'dag.card.status_doc_reader': '直接读取提取文档文本',
     'dag.card.status_ready': '输入输出见连线标注',
-    'tabs.dag': '📐 DAG 拓扑网格',
+    'tabs.dag': '📐 工作台',
     'workspace.views': '工作台视图',
-    'workspace.workflow': '工作流',
+    'workspace.workflow': '执行图',
     'workspace.tree': '会话树',
     'workspace.count': '已提交 {n} 轮',
     'workspace.current': '当前',
@@ -209,16 +267,16 @@ const translations = {
     'workspace.tree.cycle_item': '存在异常父子环路，已终止递归。',
     'workspace.tree.self_loop_item': '存在指向自身的异常连线，已忽略。',
     'workspace.tree.duplicate_parent_item': '重复父提交引用（#{id}），已去重。',
-    'workspace.tree.view_workflow': '查看本次工作流',
-    'workspace.tree.locate_message': '定位右侧正文',
+    'workspace.tree.view_workflow': '查看执行图',
+    'workspace.tree.locate_message': '跳到本轮消息',
     'workspace.tree.trace_origin': '溯源',
     'workspace.tree.trace_origin_round': '溯源第 {round} 轮',
     'workspace.history_dag.readonly_badge': '只读历史运行',
     'workspace.history_dag.title_round': '正在查看第 {round} 轮 · v{revision}',
     'workspace.history_dag.title_rev_only': '正在查看历史运行 · v{revision}',
-    'workspace.history_dag.back_live': '返回实时工作流',
+    'workspace.history_dag.back_live': '返回实时执行图',
     'workspace.history_dag.back_tree': '返回会话树',
-    'workspace.history_dag.locate_message': '定位正文',
+    'workspace.history_dag.locate_message': '跳到本轮消息',
     'workspace.history_dag.revisions_label': '本提交修订：',
     'workspace.history_dag.rev_pill': 'v{revision}',
     'workspace.history_dag.rev_latest': '最新成功',
@@ -228,7 +286,7 @@ const translations = {
     'workspace.history_dag.loading': '正在按需加载该提交对应的历史工作流记录…',
     'workspace.history_dag.unavailable': '暂无该次工作流记录。仅展示已确认的提交摘要，无法重建原始节点拓扑。',
     'workspace.history_dag.summary_only': '该历史运行仅保留正文摘要，未保存可还原的节点拓扑记录。',
-    'workspace.history_dag.missing_exact_rev': '尚未找到最新修订 v{revision} 的完整工作流记录，未以其他修订静默替代。你可在上方手动选择已加载的修订查看。',
+    'workspace.history_dag.missing_exact_rev': '没有修订 v{revision} 的执行图记录。',
     'workspace.history_dag.pagination_paused': '实时任务正在执行或待提交，已暂停加载更早的历史分页，仅展示当前已加载资料。',
     'workspace.history_dag.load_more': '尝试加载更早历史页',
     'workspace.history_dag.incomplete_details': '为满足历史体积限制，该次运行的部分节点输入/输出明细未完整保存。',
@@ -283,7 +341,7 @@ const translations = {
     'workspace.asset.dir_output': '输出',
     'workspace.asset.action_tree': '在会话树查看',
     'workspace.asset.action_dag': '查看该轮 DAG',
-    'workspace.asset.action_msg': '定位右侧消息',
+    'workspace.asset.action_msg': '跳到本轮消息',
     'workspace.asset.node_drawer_badge': '只读历史节点',
     'workspace.asset.node_inputs': '节点输入',
     'workspace.asset.node_outputs': '节点输出',
@@ -369,7 +427,7 @@ const translations = {
     'chat.suggest.1': '提取这张照片的海报文字并翻译',
     'chat.suggest.2': '根据上传的财报 PDF 生成执行摘要',
     'chat.suggest.3': '分析这段语音，提炼核心行动项',
-    'chat.status.connected': '边缘节点已连接，微模型就绪',
+    'chat.status.connected': '模型由运行时选择',
     'chat.estCost': '预估: ~{n} ⚡',
     'chat.credits.history': '最近消耗流水',
     'chat.credits.topup': '兑换积分',
@@ -681,7 +739,7 @@ const translations = {
     'chat.upload.audio': 'Audio',
     'chat.upload.text': 'Text',
     'chat.prefs': 'Preferences',
-    'chat.prefs.lang': 'Language',
+    'chat.prefs.lang': 'Response language',
     'chat.prefs.style': 'Style',
     'chat.prefs.auto': 'Auto',
     'chat.prefs.chinese': '中文',
@@ -707,6 +765,61 @@ const translations = {
     'cards.code.title': 'Write & Refactor Complex Code',
     'cards.code.desc': 'Analyze underlying algorithmic logic and generate clean, robust, runnable code.',
     'cards.code.prompt': 'Please write the core quicksort algorithm logic with clean structure, and supplement comprehensive boundary condition checks and error handling.',
+    'ui.incomplete': "The response was interrupted. Partial output was not saved. Try again.",
+    'ui.pool': "No candidate returned a usable result. Choose another model or retry.",
+    'ui.expired': "The run expired. Try again.",
+    'ui.unread': "Run failed",
+    'ui.too_large': "Shorten your message or remove some attachments.",
+    'ui.newer': "Refresh the page before using a local model.",
+    'ui.retry_commit': 'Retry Commit',
+    'ui.discard': 'Abandon Result',
+    'ui.result_waiting': 'Result not saved. Retry the commit to save it without rerunning the workflow.',
+    'ui.result_rejected': 'Could not save this result. Reload the conversation to check the latest saved run.',
+    'ui.result_abandoned': 'Result discarded. The last saved state has been restored.',
+    'ui.local_error': 'Local inference failed',
+    'ui.local_help': 'Local inference failed. Check your device or choose another model and retry.',
+    'ui.handover_error': 'The next node could not run. Check your connection and retry.',
+    'ui.deleting_busy': 'This conversation has a run in progress or a result waiting to be saved. Resolve it before deleting.',
+    'ui.delete_error': 'Could not delete the conversation. Try again later.',
+    'ui.pending': "A result is waiting to be saved. Resolve it before continuing.",
+    'ui.rate': "Too many requests. Try again in {seconds} seconds.",
+    'ui.stream': "The connection dropped before output was complete. Try again.",
+    'ui.aborted': "Interrupted",
+    'ui.close': 'Close',
+    'ui.message_only': 'Only the selected copy’s message is shown here.',
+    'ui.page_error': 'Could not load history. Please try again.',
+    'ui.retry_load': 'Reload',
+    'ui.rev_pending': 'Revision v{revision} hasn’t loaded yet.',
+    'ui.loading': 'Loading history…',
+    'ui.saving': 'Syncing…',
+    'ui.not_saved': 'Changes haven’t synced.',
+    'ui.retry_save': 'Retry sync',
+    'ui.pinned': 'Pinned',
+    'ui.more': 'More actions',
+    'ui.nodes': 'nodes',
+    'ui.untitled': 'Untitled conversation',
+    'ui.prefs': 'Response preferences',
+    'ui.local': 'Allow local inference',
+    'ui.attach': 'Attach files',
+    'ui.remove': 'Remove file',
+    'ui.cut': 'First 30,000 characters only',
+    'ui.switch': 'Switch template and rerun',
+    'ui.route_fail': 'Couldn’t start run',
+    'ui.failed': 'Run interrupted',
+    'ui.resume': 'Return to the run graph to check settings and retry.',
+    'ui.busy': 'The conversation has changed. Refresh and try again.',
+    'ui.unavailable': 'Service unavailable. Please try again later.',
+    'ui.submit_error': 'Request failed. Check your input and try again.',
+    'ui.routing': 'Selecting template…',
+    'ui.failed_tab': 'Run failed',
+    'ui.legend': 'Legend',
+    'ui.credits': 'Credits',
+    'ui.gen_pwd': 'Generate password',
+    'ui.show_pwd': 'Show password',
+    'ui.switching': 'Model switched',
+    'chat.copied': 'Copied',
+    'chat.copy_failed': 'Copy failed. Select the text and copy it manually.',
+    'ui.history_copy': 'View copy text',
     'console.back': 'Back',
     'history.title': 'History',
     'history.newChat': 'New Chat',
@@ -724,9 +837,12 @@ const translations = {
     'dag.retrying': 'Retrying...',
     'arb.locked': '✓ Route selected',
     'arb.optimizing': '⌛ Optimizing DAG...',
-    'arb.cache_hit': '⚡ Cache Hit (0ms)',
+    'arb.cache_hit': '⚡ Cache hit',
     'arb.gateway_block': '🛑 Gateway Block',
-    'arb.unreachable': '∅ Unreachable (0 ⚡)',
+    'arb.unreachable': 'No matching template',
+    'arb.denied': 'Request blocked by the safety check',
+    'arb.denied_help': 'The workflow didn’t start. Review your input and clarify the intended use before trying again.',
+    'arb.no_match_help': 'The workflow didn’t start. Describe the result you need or try a different input.',
     'dag.root': 'P₀ Root',
     'dag.input_payload': 'Input Payload',
     'dag.plain_text': 'Plain Text',
@@ -779,9 +895,9 @@ const translations = {
     'dag.card.status_reducer': 'Converging {n} evidence streams',
     'dag.card.status_doc_reader': 'Direct document text read',
     'dag.card.status_ready': 'See edge labels for I/O flow',
-    'tabs.dag': '📐 DAG Topology',
+    'tabs.dag': '📐 Workspace',
     'workspace.views': 'Workspace views',
-    'workspace.workflow': 'Workflow',
+    'workspace.workflow': 'Run graph',
     'workspace.tree': 'Session tree',
     'workspace.count': 'Committed turns · {n}',
     'workspace.current': 'Current',
@@ -839,15 +955,15 @@ const translations = {
     'workspace.tree.self_loop_item': 'Anomalous self-reference ignored.',
     'workspace.tree.duplicate_parent_item': 'Duplicate parent reference (#{id}) deduplicated.',
     'workspace.tree.view_workflow': 'Inspect workflow',
-    'workspace.tree.locate_message': 'Locate message',
+    'workspace.tree.locate_message': 'Go to message',
     'workspace.tree.trace_origin': 'Origin',
     'workspace.tree.trace_origin_round': 'Origin R{round}',
     'workspace.history_dag.readonly_badge': 'Read-only history',
     'workspace.history_dag.title_round': 'Viewing Turn {round} · v{revision}',
     'workspace.history_dag.title_rev_only': 'Viewing historical run · v{revision}',
-    'workspace.history_dag.back_live': 'Live workflow',
+    'workspace.history_dag.back_live': 'Live run graph',
     'workspace.history_dag.back_tree': 'Session tree',
-    'workspace.history_dag.locate_message': 'Locate message',
+    'workspace.history_dag.locate_message': 'Go to message',
     'workspace.history_dag.revisions_label': 'Revisions:',
     'workspace.history_dag.rev_pill': 'v{revision}',
     'workspace.history_dag.rev_latest': 'Latest',
@@ -857,7 +973,7 @@ const translations = {
     'workspace.history_dag.loading': 'Loading historical workflow record on demand…',
     'workspace.history_dag.unavailable': 'No workflow record is available for this commit. Only the confirmed summary is shown; original DAG topology is never fabricated.',
     'workspace.history_dag.summary_only': 'This historical run only retains a text summary without restorable DAG node details.',
-    'workspace.history_dag.missing_exact_rev': 'The workflow record for target revision v{revision} was not found and was not substituted with another revision. You may manually pick an available revision above.',
+    'workspace.history_dag.missing_exact_rev': 'No run graph was found for revision v{revision}.',
     'workspace.history_dag.pagination_paused': 'A live workflow is currently executing or awaiting commit; older history pagination is paused and only loaded data is shown.',
     'workspace.history_dag.load_more': 'Load older history page',
     'workspace.history_dag.incomplete_details': 'Some per-node input/output details were omitted to stay within history size limits.',
@@ -912,7 +1028,7 @@ const translations = {
     'workspace.asset.dir_output': 'Output',
     'workspace.asset.action_tree': 'View in tree',
     'workspace.asset.action_dag': 'View turn DAG',
-    'workspace.asset.action_msg': 'Locate message',
+    'workspace.asset.action_msg': 'Go to message',
     'workspace.asset.node_drawer_badge': 'Read-only historical node',
     'workspace.asset.node_inputs': 'Node Inputs',
     'workspace.asset.node_outputs': 'Node Outputs',
@@ -998,7 +1114,7 @@ const translations = {
     'chat.suggest.1': 'Extract and translate text from this poster',
     'chat.suggest.2': 'Generate an executive summary from the uploaded financial PDF',
     'chat.suggest.3': 'Analyze this audio and extract key action items',
-    'chat.status.connected': 'Edge node connected | Micro-models ready',
+    'chat.status.connected': 'Models are selected at runtime',
     'chat.estCost': 'Est: ~{n} ⚡',
     'chat.credits.history': 'Recent Transactions',
     'chat.credits.topup': 'Redeem credits',
@@ -1295,6 +1411,12 @@ export function t(key, params = {}) {
 }
 
 function applyTranslations() {
+  if (document.documentElement) document.documentElement.lang = getLocale() === 'zh' ? 'zh-CN' : 'en';
+  for (const attr of ['title', 'aria-label']) {
+    document.querySelectorAll('[data-i18n-' + attr + ']').forEach(el => {
+      el.setAttribute(attr, t(el.getAttribute('data-i18n-' + attr)));
+    });
+  }
   document.querySelectorAll('[data-i18n]').forEach(el => {
     const key = el.getAttribute('data-i18n');
     if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') {
@@ -1352,10 +1474,10 @@ export const COMPACT_EN_MAP = {
     'tpl-audio-action-items': 'Audio Actions'
   },
   intents: {
-    'ANCHOR_TAIL': '🎯 Tail Refine',
-    'DETACH_RESET': '✨ Context Reset',
-    'REBIND_ROOT': '🔄 Asset Rebind',
-    'CROSS_FUSION': '🔀 Cross Fusion',
+    'ANCHOR_TAIL': '🎯 Continue previous answer',
+    'DETACH_RESET': '✨ New topic',
+    'REBIND_ROOT': '🔄 Revisit original assets',
+    'CROSS_FUSION': '🔀 Combine context',
     'SWITCH_BRANCH': '🌿 Resume Branch'
   }
 };
@@ -1381,18 +1503,18 @@ export function getCompactTemplateName(tplId, nameZh, nameEn) {
 export function getCompactIntentName(intentState, isEn = getLocale() === 'en') {
   if (isEn) {
     return COMPACT_EN_MAP.intents[intentState] || (
-      intentState === 'ANCHOR_TAIL' ? '🎯 Tail Refine' :
-      intentState === 'DETACH_RESET' ? '✨ Context Reset' :
-      intentState === 'REBIND_ROOT' ? '🔄 Asset Rebind' :
-      intentState === 'CROSS_FUSION' ? '🔀 Cross Fusion' :
+      intentState === 'ANCHOR_TAIL' ? '🎯 Continue previous answer' :
+      intentState === 'DETACH_RESET' ? '✨ New topic' :
+      intentState === 'REBIND_ROOT' ? '🔄 Revisit original assets' :
+      intentState === 'CROSS_FUSION' ? '🔀 Combine context' :
       intentState === 'SWITCH_BRANCH' ? '🌿 Resume Branch' : intentState
     );
   }
-  return intentState === 'ANCHOR_TAIL' ? '🎯 尾节点追问 / 增量修改' :
-         intentState === 'DETACH_RESET' ? '✨ 意图跳变 / 上下文断离' :
-         intentState === 'REBIND_ROOT' ? '🔄 回溯原始资产 / 重探上游' :
-         intentState === 'CROSS_FUSION' ? '🔀 多源融合 / 跨轮对比' :
-         intentState === 'SWITCH_BRANCH' ? '🌿 分支回弹 / 恢复任务' : intentState;
+  return intentState === 'ANCHOR_TAIL' ? '🎯 继续上轮回答' :
+         intentState === 'DETACH_RESET' ? '✨ 开始新话题' :
+         intentState === 'REBIND_ROOT' ? '🔄 重新查看原始资产' :
+         intentState === 'CROSS_FUSION' ? '🔀 结合多轮内容' :
+         intentState === 'SWITCH_BRANCH' ? '🌿 切回历史分支' : intentState;
 }
 
 export function formatMeasuredDuration(durationMs) {
@@ -1400,13 +1522,9 @@ export function formatMeasuredDuration(durationMs) {
 }
 
 export function getCompactArbitrationText(isFirewall, isUnreachable, latency, isEn = getLocale() === 'en') {
-  if (isFirewall) {
-    return isEn ? '🛑 Gateway Block' : '🛑 边界防御网关拦截';
-  }
-  if (isUnreachable) {
-    return isEn ? '∅ Unreachable (0 ⚡)' : '∅ 意图不可达 (0 ⚡ 零消耗)';
-  }
-  const label = translations[isEn ? 'en' : 'zh']['arb.locked'];
+  const label = isFirewall ? (isEn ? '🛑 Request blocked' : '🛑 请求已拦截')
+    : isUnreachable ? (isEn ? '∅ No eligible route' : '∅ 无可用路由')
+    : translations[isEn ? 'en' : 'zh']['arb.locked'];
   const measuredDuration = formatMeasuredDuration(latency);
   return measuredDuration ? `${label} (${measuredDuration})` : label;
 }

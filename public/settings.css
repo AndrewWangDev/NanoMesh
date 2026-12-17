@@ -2395,3 +2395,6 @@
     font-size: 16px !important;
   }
 }
+
+.settings-content { overflow-wrap: anywhere; }
+.settings-content :is(.form-group, .setting-row, .account-info) { min-width: 0; }

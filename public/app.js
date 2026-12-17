@@ -758,6 +758,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   }
 
   function resetHistoryDagPreviewAndCache({ clearCache = false } = {}) {
+    document.querySelector('.history-copy-dialog')?.close();
     _historyDagRequestSeq++;
     _locateMessageRequestSeq++;
     closeDagEdgePopoverForSurface(historyDagSurface, false);
@@ -1059,6 +1060,10 @@ document.addEventListener('DOMContentLoaded', async () => {
   const chatInput = document.getElementById('chat-input');
   const initialLocale = getLocale();
   let refreshWorkflowLocale;
+  let historyFetchSeq = 0;
+  let historyListStatus = null;
+  const historyUpdates = new Map();
+  const historyUpdateKey = (account, session) => JSON.stringify([account, session]);
   const savedTheme = localStorage.getItem('nanomesh-theme') || 'dark';
   document.documentElement.setAttribute('data-theme', savedTheme);
   
@@ -1163,6 +1168,11 @@ document.addEventListener('DOMContentLoaded', async () => {
       
       // Quota
       window.currentUser = user;
+      if (window.historyAccountId !== user.user_id) {
+        historyUpdates.clear();
+        historyListStatus = null;
+        historyFetchSeq++;
+      }
       window.historyAccountId = user.user_id;
       document.getElementById('dropdown-points').textContent = (user.credits || 0);
       const settingsPoints = document.getElementById('settings-points-display');
@@ -1694,6 +1704,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       // 1. Shift-left pre-processing (Browser memory text/image normalization)
       let processedBlob = file;
       let inMemoryText = null;
+      let textTruncated = false;
 
       if (modality === 'image') {
         processedBlob = await downsampleImage(file);
@@ -1760,7 +1771,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
         if (inMemoryText.length > 30000) {
           inMemoryText = inMemoryText.slice(0, 30000) + '\n\n[...内容过长，已就地截取前 30,000 字符...]';
-          localToast('文本总长超出 30,000 字软限制，已自动就地截断。', 'info');
+          textTruncated = true;
         }
       }
 
@@ -1789,7 +1800,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         previewUrl,
         assetId: crypto.randomUUID(),
         r2Key: null,
-        inMemoryText,
+        inMemoryText, textTruncated,
         rawFile: uploadBlob,
         uploadStatus: inMemoryText ? 'ready' : 'uploading'
       };
@@ -1923,7 +1934,9 @@ document.addEventListener('DOMContentLoaded', async () => {
       const isEn = (typeof getLocale === 'function' ? getLocale() : 'zh') === 'en';
 
       let statusBadge = '';
-      if (isReady) {
+      if (isReady && file.textTruncated) {
+        statusBadge = '<span class="local-parse-badge is-truncated">' + t('ui.cut') + '</span>';
+      } else if (isReady) {
         statusBadge = `<span class="local-parse-badge success-flash">${isEn ? '✓ Ready' : '✓ 已就绪'}</span>`;
       } else if (isError) {
         statusBadge = `<span class="local-parse-badge" style="background:rgba(239,68,68,0.15);color:#ef4444;">${isEn ? '⚠ Failed' : '⚠ 上传失败'}</span>`;
@@ -1933,11 +1946,11 @@ document.addEventListener('DOMContentLoaded', async () => {
 
       chip.innerHTML = `
         ${statusBadge}
-        <span style="max-width:120px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:0.8rem;color:var(--text-primary);font-weight:500;">
-          ${escapeHtml(file.name)}
-        </span>
-        <svg class="file-chip-close" data-index="${index}" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" style="cursor:pointer;margin-left:4px;"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
+        <button type="button" class="file-name" aria-expanded="false">${escapeHtml(file.name)}</button>
+        <button type="button" class="file-chip-close" data-index="${index}" aria-label="${escapeHtml(t('ui.remove') + ' ' + file.name)}">✕</button>
       `;
+      const name = chip.querySelector('.file-name');
+      if (name) name.onclick = () => name.setAttribute('aria-expanded', String(name.getAttribute('aria-expanded') !== 'true'));
       container.appendChild(chip);
     });
 
@@ -2362,7 +2375,8 @@ document.addEventListener('DOMContentLoaded', async () => {
             retryBtn.type = 'button';
             retryBtn.className = 'chat-action-btn';
             retryBtn.style.cssText = 'padding:4px 10px;';
-            retryBtn.textContent = isEn ? 'Retry Save' : '重试提交状态';
+            retryBtn.dataset.i18n = 'ui.retry_commit';
+            retryBtn.textContent = t('ui.retry_commit');
             retryBtn.onclick = async () => {
               if (!matchesSession() || window._awaitingCommitMeta?.run_id !== pendingRunId) return;
               retryBtn.disabled = true;
@@ -2403,7 +2417,8 @@ document.addEventListener('DOMContentLoaded', async () => {
           abandonBtn.type = 'button';
           abandonBtn.className = 'chat-action-btn';
           abandonBtn.style.cssText = 'padding:4px 10px; color:#ef4444;';
-          abandonBtn.textContent = isEn ? 'Abandon Result' : '放弃此结果';
+          abandonBtn.dataset.i18n = 'ui.discard';
+          abandonBtn.textContent = t('ui.discard');
           abandonBtn.onclick = async () => {
             if (!matchesSession() || window._awaitingCommitMeta?.run_id !== pendingRunId) return;
             abandonBtn.disabled = true;
@@ -2500,7 +2515,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     } else {
       if (macroCapsuleBtn) {
         macroCapsuleBtn.classList.remove('is-locked');
-        macroCapsuleBtn.setAttribute('title', isEn ? 'Click to expand macro routes' : '点击展开宏观切换路线');
+        macroCapsuleBtn.setAttribute('title', t('ui.switch'));
       }
       if (nodesContainer) nodesContainer.classList.remove('is-executing');
       const sinkAnchor = document.getElementById('dag-sink-anchor');
@@ -2625,6 +2640,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     workspaceView.reset();
     // 1. Abort active execution if running
     pendingDownloadCancellation = null;
+    document.querySelector('#tab-btn-stream .run-alert')?.remove();
     historyOpenRequest++;
     activeRunLookup = null;
     isAwaitingRunResult = false;
@@ -3068,15 +3084,22 @@ document.addEventListener('DOMContentLoaded', async () => {
   async function fetchCloudHistory() {
     const accountId = window.historyAccountId;
     if (!accountId) return;
+    const seq = ++historyFetchSeq;
+    const current = () => seq === historyFetchSeq && window.historyAccountId === accountId;
+    historyListStatus = { accountId, key: 'ui.loading' };
+    renderHistoryList();
     try {
       const res = await fetch('/api/history', { headers: historyHeaders(accountId) });
-      if (!res.ok) return;
+      if (!res.ok) throw new Error('history_unavailable');
       const data = await res.json();
-      if (accountId !== window.historyAccountId || !Array.isArray(data?.sessions)) return;
+      if (!current()) return;
+      if (!Array.isArray(data?.sessions)) throw new Error('invalid_history_list');
+      historyListStatus = null;
       const merged = new Map(data.sessions.map(item => [item.sessionId, item]));
       for (const item of readLocalHistory(accountId)) {
         const cloud = merged.get(item.sessionId);
-        merged.set(item.sessionId, { ...item, ...cloud });
+        const update = historyUpdates.get(historyUpdateKey(accountId, item.sessionId || item.id));
+        merged.set(item.sessionId, { ...item, ...cloud, ...update?.patch });
       }
       const sorted = [...merged.values()].sort((a, b) => {
         if (!!a.pinned !== !!b.pinned) return a.pinned ? -1 : 1;
@@ -3096,6 +3119,9 @@ document.addEventListener('DOMContentLoaded', async () => {
           .catch(error => console.warn('Failed to sync previous pending history:', error));
       }
     } catch (e) {
+      if (!current()) return;
+      historyListStatus = { accountId, key: 'ui.page_error' };
+      renderHistoryList();
       console.warn('Failed to sync cloud history:', e);
     }
   }
@@ -3267,15 +3293,34 @@ document.addEventListener('DOMContentLoaded', async () => {
   async function syncHistoryItemUpdate(sessionId, patchData) {
     const accountId = window.historyAccountId;
     if (!sessionId || !accountId) return;
-    try {
-      await fetch('/api/history/' + encodeURIComponent(sessionId), {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json', 'X-History-Account': accountId },
-        body: JSON.stringify(patchData)
-      });
-    } catch (e) {
-      console.warn('Failed to update history on cloud:', e);
-    }
+    const key = historyUpdateKey(accountId, sessionId);
+    const previous = historyUpdates.get(key);
+    const update = { patch: { ...previous?.patch, ...patchData }, failed: false };
+    historyUpdates.set(key, update);
+    renderHistoryList();
+    // Preserve click order across a rename and a pin on the same conversation.
+    update.request = (async () => {
+      await previous?.request;
+      if (accountId !== window.historyAccountId || historyUpdates.get(key) !== update) return;
+      try {
+        const res = await fetch('/api/history/' + encodeURIComponent(sessionId), {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json', 'X-History-Account': accountId },
+          body: JSON.stringify(update.patch)
+        });
+        if (!res.ok) throw new Error('history_update_failed');
+      } catch {
+        update.failed = true;
+      }
+      if (accountId !== window.historyAccountId || historyUpdates.get(key) !== update) return;
+      if (!update.failed) {
+        historyUpdates.delete(key);
+        // A list read begun before this write may return an older title.
+        if (historyListStatus?.key === 'ui.loading') void fetchCloudHistory();
+      }
+      renderHistoryList();
+    })();
+    await update.request;
   }
 
   async function syncHistoryItemDelete(sessionId) {
@@ -3297,7 +3342,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         ok: false,
         status: res.status,
         error: errBody.error || 'delete_failed',
-        message: errBody.message || (res.status === 409 ? '当前会话正在运行或等待保存，请完成或放弃后再删除。' : '删除会话失败，请稍后重试。')
+        message: t(res.status === 409 ? 'ui.deleting_busy' : 'ui.delete_error')
       };
     } catch (e) {
       console.warn('Failed to delete history on cloud:', e);
@@ -3305,7 +3350,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         ok: false,
         status: 0,
         error: 'network_error',
-        message: '网络异常，无法删除云端会话记录。'
+        message: t('ui.delete_error')
       };
     }
   }
@@ -3358,9 +3403,10 @@ document.addEventListener('DOMContentLoaded', async () => {
       if (!itemToDelete) return;
       const deleteRes = await syncHistoryItemDelete(itemToDelete.sessionId || itemToDelete.id);
       if (!deleteRes.ok) {
-        localToast(deleteRes.message || '当前会话正在运行中，请完成后再删除。', 'warning');
+        localToast(deleteRes.message || t('ui.delete_error'), 'warning');
         return;
       }
+      historyUpdates.delete(historyUpdateKey(window.historyAccountId, itemToDelete.sessionId || itemToDelete.id));
       const nextHistory = readLocalHistory()
         .filter(x => x.id !== traceId);
       writeLocalHistory(nextHistory);
@@ -4260,6 +4306,22 @@ document.addEventListener('DOMContentLoaded', async () => {
       .map(asset => asset.assetId);
   }
 
+  function nodeDuration(node) {
+    const ms = node.duration_ms;
+    const duration = Number.isFinite(ms) && ms >= 0 ? ms + 'ms' : '';
+    return node.cache_hit ? ('⚡ ' + duration).trim() : duration;
+  }
+
+  function stoppedWorkflowBanner(blocked) {
+    const title = blocked ? 'arb.denied' : 'arb.unreachable';
+    const help = blocked ? 'arb.denied_help' : 'arb.no_match_help';
+    const terms = blocked ? ` <a href="/terms" target="_blank" rel="noopener" class="guardrail-link" data-i18n="terms.title">${t('terms.title')}</a>` : '';
+    return `<div class="${blocked ? 'security' : 'capability'}-guardrail-banner">
+      <div class="guardrail-header"><span data-i18n="${title}">${t(title)}</span></div>
+      <div class="guardrail-body"><span data-i18n="${help}">${t(help)}</span>${terms}</div>
+    </div>`;
+  }
+
   function renderHistoryRounds(messagesFlow, rawRounds) {
     // 6. User avatar
     const u = window.currentUser;
@@ -4300,28 +4362,14 @@ document.addEventListener('DOMContentLoaded', async () => {
           baseRound.intentState === 'REBIND_ROOT' ? 'state-b' :
           baseRound.intentState === 'CROSS_FUSION' ? 'state-d' :
           baseRound.intentState === 'SWITCH_BRANCH' ? 'state-e' : 'state-c';
-        const titleText = isEn 
-          ? (baseRound.intentState === 'ANCHOR_TAIL' ? 'State A: Stripped raw media, inheriting prior turn text context' :
-             baseRound.intentState === 'REBIND_ROOT' ? 'State B: Reset asset pointer, re-exploring raw media assets' :
-             baseRound.intentState === 'CROSS_FUSION' ? 'State D: Cross-turn asset fusion and comparison' :
-             baseRound.intentState === 'SWITCH_BRANCH' ? 'State E: Switched context to recalled historical task branch' :
-             'State C: Detached historical context, independent clean orchestration')
-          : (baseRound.intentState === 'ANCHOR_TAIL' ? '状态 A：已剥离原始媒体资产，装载上轮产物，精简重组文本润色图' :
-             baseRound.intentState === 'REBIND_ROOT' ? '状态 B：重置资产指针，全链路重新探索原始素材' :
-             baseRound.intentState === 'CROSS_FUSION' ? '状态 D：多源融合与跨轮对比，继承历史资产并结合新输入' :
-             baseRound.intentState === 'SWITCH_BRANCH' ? '状态 E：已切回关联的历史任务分支，挂载该分支产物为基底' :
-             '状态 C：断离历史上下文，全新任务独立编排');
-        intentPillHtml = `<div class="telemetry-pill intent-telemetry-pill ${escapeHtml(stateClass)}" title="${escapeHtml(titleText)}">${escapeHtml(compactIntent)}</div>`;
+        intentPillHtml = `<div class="telemetry-pill intent-telemetry-pill ${escapeHtml(stateClass)}" data-intent="${escapeHtml(baseRound.intentState)}">${escapeHtml(compactIntent)}</div>`;
       }
 
-      const cachePillHtml = baseRound.cached ? `<div class="telemetry-pill cache-telemetry-pill"><span>${isEn ? '⚡ Cached · Fast-Pass' : '⚡ 节省算力: 命中直出'}</span></div>` : '';
+      const cachePillHtml = baseRound.cached ? `<div class="telemetry-pill cache-telemetry-pill"><span data-i18n="arb.cache_hit">${t('arb.cache_hit')}</span></div>` : '';
       const safeRunId = escapeHtml(baseRound.runId);
-      const safeCompactArb = escapeHtml(getCompactArbitrationText(
-        baseRound.nodes && baseRound.nodes.some(n => n.role_id === 'role_edge_firewall'),
-        baseRound.nodes && baseRound.nodes.some(n => n.role_id === 'role_unreachable'),
-        undefined,
-        isEn
-      ));
+      const arbStatus = baseRound.nodes?.some(n => n.role_id === 'role_edge_firewall') ? 'blocked'
+        : baseRound.nodes?.some(n => n.role_id === 'role_unreachable') ? 'unreachable' : 'selected';
+      const safeCompactArb = escapeHtml(getCompactArbitrationText(arbStatus === 'blocked', arbStatus === 'unreachable', undefined, isEn));
 
       userRow.innerHTML = `
         <div class="msg-avatar-col">
@@ -4330,7 +4378,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         <div class="msg-content-col">
           <div class="telemetry-meta-bar" id="telemetry-bar-${safeRunId}">
             <div class="telemetry-pill arb-telemetry-pill locked" id="arb-pill-${safeRunId}">
-              <span class="arb-text" id="arb-text-${safeRunId}">${safeCompactArb}</span>
+              <span class="arb-text" data-arb-status="${arbStatus}" id="arb-text-${safeRunId}">${safeCompactArb}</span>
             </div>
             ${intentPillHtml}
             ${cachePillHtml}
@@ -4339,10 +4387,10 @@ document.addEventListener('DOMContentLoaded', async () => {
             <div class="user-attachments-grid history-round-attachments"></div>
             <div class="chat-user-text">${escapeHtml(baseRound.userPrompt)}</div>
             <div class="user-action-row">
-              <button class="chat-action-btn copy-btn" title="${isEn ? 'Copy' : '复制内容'}" aria-label="${isEn ? 'Copy' : '复制'}">
+              <button class="chat-action-btn copy-btn" data-i18n-title="chat.copy" data-i18n-aria-label="chat.copy" title="${t('chat.copy')}" aria-label="${t('chat.copy')}">
                 <svg class="copy-icon" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
                 <svg class="check-icon" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="#10b981" stroke-width="2.5" style="display:none;"><polyline points="20 6 9 17 4 12"></polyline></svg>
-                <span class="btn-text">${isEn ? 'Copy' : '复制'}</span>
+                <span class="btn-text" data-i18n="chat.copy">${t('chat.copy')}</span>
               </button>
             </div>
           </div>
@@ -4380,15 +4428,15 @@ document.addEventListener('DOMContentLoaded', async () => {
         stepsHtml = rnd.steps.map(s => {
           if (typeof s === 'string') return escapeHtml(s);
           if (s && s.html) return `<div class="${escapeHtml(s.className || 'assistant-step-badge completed')}">${sanitizeStepHtml(s.html)}</div>`;
-          const timeStr = s.cache_hit ? '⚡ 0ms' : (s.duration_ms ? `${Number(s.duration_ms) || 0}ms` : '');
+          const timeStr = nodeDuration(s);
           const roleLabel = isEn ? (s.role_name_en || getCompactRoleName(s.role_id, s.role_name)) : (s.role_name || '节点');
-          return `<div class="assistant-step-badge completed"><span class="step-check">✓</span> <span>${escapeHtml(roleLabel)} ${isEn ? 'Done' : '完成'}</span> ${timeStr ? `<span class="step-time">${escapeHtml(timeStr)}</span>` : ''}</div>`;
+          return `<div class="assistant-step-badge completed"><span class="step-check">✓</span> <span>${escapeHtml(roleLabel)} <span data-i18n="step.done">${t('step.done')}</span></span> ${timeStr ? `<span class="step-time">${escapeHtml(timeStr)}</span>` : ''}</div>`;
         }).join('');
       } else if (rnd.nodes && rnd.nodes.length > 0) {
         stepsHtml = rnd.nodes.map(n => {
-          const timeStr = n.cache_hit ? '⚡ 0ms' : (n.duration_ms ? `${Number(n.duration_ms) || 0}ms` : '');
+          const timeStr = nodeDuration(n);
           const roleLabel = isEn ? (n.name_en || getCompactRoleName(n.role_id, n.name_zh)) : (n.name_zh || '节点');
-          return `<div class="assistant-step-badge completed"><span class="step-check">✓</span> <span>${escapeHtml(roleLabel)} ${isEn ? 'Done' : '完成'}</span> ${timeStr ? `<span class="step-time">${escapeHtml(timeStr)}</span>` : ''}</div>`;
+          return `<div class="assistant-step-badge completed"><span class="step-check">✓</span> <span>${escapeHtml(roleLabel)} <span data-i18n="step.done">${t('step.done')}</span></span> ${timeStr ? `<span class="step-time">${escapeHtml(timeStr)}</span>` : ''}</div>`;
         }).join('');
       }
 
@@ -4396,59 +4444,8 @@ document.addEventListener('DOMContentLoaded', async () => {
       const isFirewallRun = (rnd.nodes && rnd.nodes.some(n => n.role_id === 'role_edge_firewall' || n.status === 'blocked'));
       const isUnreachableRun = (rnd.nodes && rnd.nodes.some(n => n.role_id === 'role_unreachable' || n.status === 'unreachable'));
 
-      if (isFirewallRun) {
-        parsedOutput = `
-          <div class="security-guardrail-banner">
-            <div class="guardrail-header">
-              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="#f59e0b" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
-                <line x1="12" y1="8" x2="12" y2="12"></line>
-                <line x1="12" y1="16" x2="12.01" y2="16"></line>
-              </svg>
-              <span>${isEn ? '⚠️ NanoMesh Safety & Compliance Guardrail' : '⚠️ NanoMesh 安全合规防护'}</span>
-            </div>
-            <div class="guardrail-body">
-              <p style="margin: 0 0 10px 0;">
-                ${isEn
-                  ? 'Sorry, your instruction was audited by the Edge Firewall and flagged for unauthorized system attacks, weaponized exploits, or intellectual property infringements. Execution has been terminated without consuming compute credits. Please refer to <a href="/terms" target="_blank" class="guardrail-link">NanoMesh Terms of Service</a>.'
-                  : '抱歉，您的指令经安全网关审计，涉及未授权系统攻击、入侵工具武器化或侵犯版权等违规行为。该请求已被终止执行，未扣除算力点数。请参阅 <a href="/terms" target="_blank" class="guardrail-link">NanoMesh 服务条款</a>。'
-                }
-              </p>
-              <p style="margin: 0; font-size: 0.85rem; color: var(--text-secondary); line-height: 1.5;">
-                ${isEn
-                  ? 'If this was intended for defensive security configurations or academic research, please adjust your phrasing. Continued violations may lead to account suspension.'
-                  : '如为您自建环境的防御性安全配置或学术分析，请调整表述明确防御上下文。如果您持续进行违规活动，您的账号可能被暂停。'
-                }
-              </p>
-            </div>
-          </div>
-        `;
-      } else if (isUnreachableRun) {
-        parsedOutput = `
-          <div class="capability-guardrail-banner">
-            <div class="guardrail-header">
-              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="#818cf8" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-                <circle cx="12" cy="12" r="10"></circle>
-                <line x1="4.93" y1="4.93" x2="19.07" y2="19.07"></line>
-              </svg>
-              <span>${isEn ? '∅ Intent Unreachable / Capability Boundary' : '∅ 意图不可达 / 能力边界熔断'}</span>
-            </div>
-            <div class="guardrail-body">
-              <p style="margin: 0 0 10px 0;">
-                ${isEn
-                  ? 'No workflow template in the current catalog matches your specific intent. NanoMesh is currently specialized in multimodal visual understanding, entity extraction, cross-lingual translation, and structured polishing. The system has fast-failed to protect your compute credits with 0 charges.'
-                  : '当前工作流库未检索到能够胜任该业务意图的编排链路。NanoMesh 目前专精于多模态图文解析、实体信息抽取、跨语言重构与结构化表达润色。系统已在极短时间内快速熔断本轮执行，未消耗您的任何算力点数。'
-                }
-              </p>
-              <p style="margin: 0; font-size: 0.85rem; color: var(--text-secondary); line-height: 1.5;">
-                ${isEn
-                  ? '*(Tip: Try uploading multimodal materials or refining your text analysis goals)*'
-                  : '*(建议：您可以尝试上传多模态图文材料，或细化您在文字润色、文档抽取方面的诉求)*'
-                }
-              </p>
-            </div>
-          </div>
-        `;
+      if (isFirewallRun || isUnreachableRun) {
+        parsedOutput = stoppedWorkflowBanner(isFirewallRun);
       } else if (rnd.assistantOutput) {
         const cleanOutput = sanitizePromptLeakage(rnd.assistantOutput);
         parsedOutput = safeRenderMarkdown(cleanOutput);
@@ -4469,10 +4466,10 @@ document.addEventListener('DOMContentLoaded', async () => {
               <div class="chat-response-text" id="response-text-${escapeHtml(assistantId)}">${parsedOutput}</div>
               <div class="history-generated-media"></div>
               <div class="chat-response-actions is-visible" id="actions-${escapeHtml(assistantId)}" ${actionsVisibility}>
-                <button class="chat-action-btn copy-btn" title="${isEn ? 'Copy' : '复制内容'}" aria-label="${isEn ? 'Copy' : '复制'}">
+                <button class="chat-action-btn copy-btn" data-i18n-title="chat.copy" data-i18n-aria-label="chat.copy" title="${t('chat.copy')}" aria-label="${t('chat.copy')}">
                   <svg class="copy-icon" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
                   <svg class="check-icon" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="#10b981" stroke-width="2.5" style="display:none;"><polyline points="20 6 9 17 4 12"></polyline></svg>
-                  <span class="btn-text">${isEn ? 'Copy' : '复制'}</span>
+                  <span class="btn-text" data-i18n="chat.copy">${t('chat.copy')}</span>
                 </button>
               </div>
             </div>
@@ -4773,31 +4770,39 @@ document.addEventListener('DOMContentLoaded', async () => {
         return (b.timestamp || 0) - (a.timestamp || 0);
       });
 
-      if (history.length === 0) {
-        listEl.innerHTML = '<div class="history-empty" data-i18n="history.empty">暂无历史记录</div>';
+      const status = historyListStatus?.accountId === window.historyAccountId ? historyListStatus?.key : null;
+      const notice = status ? '<div class="history-sync-status" role="status">' + t(status) +
+        (status === 'ui.page_error' ? ' <button type="button" class="retry-history-load">' + t('ui.retry_load') + '</button>' : '') + '</div>' : '';
+      if (!history.length && !status) {
+        listEl.innerHTML = '<div class="history-empty" data-i18n="history.empty">' + t('history.empty') + '</div>';
         return;
       }
 
-      listEl.innerHTML = history.map(item => {
+      listEl.innerHTML = notice + history.map(item => {
+        const update = historyUpdates.get(historyUpdateKey(window.historyAccountId, item.sessionId || item.id));
+        const title = escapeHtml(item.title || t('ui.untitled'));
         const isActive = (window.chatSessionId && item.sessionId === window.chatSessionId);
         return `
         <div class="history-trace-card ${item.pinned ? 'is-pinned' : ''} ${isActive ? 'is-active' : ''}" data-trace-id="${escapeHtml(item.id)}" data-session-id="${escapeHtml(item.sessionId || '')}">
           <div class="trace-dot ${item.cached ? 'amber' : 'green'}"></div>
           <div class="trace-body">
             <div class="trace-title-row">
-              <span class="trace-title" title="${escapeHtml(item.title || '多模态任务编排')}">${escapeHtml(item.title || '多模态任务编排')}</span>
-              ${item.pinned ? '<span class="trace-pin-icon" title="已固定置顶">📌</span>' : ''}
+              <span class="trace-title" title="${title}">${title}</span>
+              ${item.pinned ? `<span class="trace-pin-icon" title="${t('ui.pinned')}">📌</span>` : ''}
             </div>
             <div class="trace-meta">
-              <span class="cost">${escapeHtml(item.cost || '120')} ⚡</span>
+              <span class="cost">${escapeHtml(String(item.cost ?? '—'))} ⚡</span>
               <span>·</span>
-              <span>${escapeHtml(item.duration || '2.1s')}</span>
+              <span>${escapeHtml(item.duration || '—')}</span>
               <span>·</span>
-              <span>${item.nodesCount || 1} 节点</span>
+              <span>${escapeHtml(String(item.nodesCount ?? '—'))} ${item.nodesCount === 1 && getLocale() === 'en' ? 'node' : t('ui.nodes')}</span>
             </div>
+            ${update ? '<div class="history-sync-status" role="status">' + (update.failed
+              ? t('ui.not_saved') + ' <button type="button" class="retry-history-save">' + t('ui.retry_save') + '</button>'
+              : t('ui.saving')) + '</div>' : ''}
           </div>
           <div class="trace-actions" id="trace-actions-${escapeHtml(item.id)}">
-            <button class="trace-more-btn" title="更多操作" aria-label="更多操作" data-id="${escapeHtml(item.id)}">
+            <button class="trace-more-btn" title="${t('ui.more')}" aria-label="${t('ui.more')}" data-id="${escapeHtml(item.id)}">
               <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor">
                 <circle cx="12" cy="5" r="2.2"></circle>
                 <circle cx="12" cy="12" r="2.2"></circle>
@@ -4809,10 +4814,21 @@ document.addEventListener('DOMContentLoaded', async () => {
       `;
       }).join('');
 
+      listEl.querySelector('.retry-history-load')?.addEventListener('click', e => {
+        // A synchronous list refresh replaces this button before document click handlers run.
+        e.stopPropagation();
+        void fetchCloudHistory();
+      });
       // Bind actions & interactions for each trace card
       listEl.querySelectorAll('.history-trace-card').forEach(card => {
         const traceId = card.getAttribute('data-trace-id');
         const moreBtn = card.querySelector('.trace-more-btn');
+        card.querySelector('.retry-history-save')?.addEventListener('click', e => {
+          e.stopPropagation();
+          const id = card.dataset.sessionId || traceId;
+          const update = historyUpdates.get(historyUpdateKey(window.historyAccountId, id));
+          if (update?.failed) void syncHistoryItemUpdate(id, update.patch);
+        });
 
         // 3-dots button trigger: opens fixed portal popover menu to the right
         if (moreBtn) {
@@ -4989,7 +5005,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     if (isFirewall) {
       workNodesHtml = `
         <div class="dag-node-card dag-work-node is-firewall" id="${p}-node-role_edge_firewall" data-role-id="role_edge_firewall">
-          <span class="dag-blocked-stamp">🛑 BLOCKED</span>
+          <span class="dag-blocked-stamp">🛑 ${isEn ? 'Blocked' : '已拦截'}</span>
           <div class="node-card-header">
             <span class="node-card-title">
               <span class="status-dot"></span>
@@ -5008,19 +5024,19 @@ document.addEventListener('DOMContentLoaded', async () => {
     } else if (isUnreachable) {
       workNodesHtml = `
         <div class="dag-node-card dag-work-node is-unreachable" id="${p}-node-role_unreachable" data-role-id="role_unreachable">
-          <span class="dag-zero-cost-stamp">0 ⚡ 零消耗</span>
+          <span class="dag-zero-cost-stamp">0 ⚡</span>
           <div class="node-card-header">
             <span class="node-card-title">
               <span class="status-dot"></span>
-              ${isEn ? 'Capability Boundary' : '意图不可达'}
+              ${t('arb.unreachable')}
             </span>
-            <span class="node-card-meta" id="${metaIdPrefix}role_unreachable">0ms</span>
+            <span class="node-card-meta" id="${metaIdPrefix}role_unreachable">—</span>
           </div>
           <div class="dag-consumption-receipt font-mono">
-            ↳ ${isEn ? '0 Tokens Consumed · Fast-Failed' : '零消耗快速熔断 · 未扣除算力'}
+            ↳ ${isEn ? 'Workflow not started' : '工作流未启动'}
           </div>
           <div class="node-card-model" id="${modelLabelIdPrefix}role_unreachable">
-            ∅ ${isEn ? 'Capability Boundary' : '能力边界拦截'}
+            ∅ ${isEn ? 'No model selected' : '未选择模型'}
           </div>
         </div>
       `;
@@ -5060,7 +5076,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         let metaText = isNodeFailed
           ? (n.duration_ms ? `${n.duration_ms}ms · ${isEn ? 'Failed' : '失败'}` : (isEn ? 'Failed' : '执行失败'))
           : isCached
-            ? '⚡ 0ms'
+            ? nodeDuration({ ...n, cache_hit: true })
             : (n.duration_ms ? `${n.duration_ms}ms` : (isWaiting ? (isEn ? 'Waiting' : '等待资源') : (isEn ? 'Wait' : '待执行')));
 
         if (isPending) {
@@ -5226,6 +5242,11 @@ document.addEventListener('DOMContentLoaded', async () => {
     // Bind click on work nodes: live opens Node Inspector; history opens read-only Node Asset Drawer
     if (!isReadOnly) {
       nodesContainer.querySelectorAll('.dag-work-node').forEach(card => {
+        if (!['role_edge_firewall', 'role_unreachable', 'role_branch_clarification', 'role_evidence_reducer', 'role_doc_reader'].includes(card.dataset.roleId)) {
+          card.setAttribute('tabindex', '0');
+          card.setAttribute('role', 'button');
+          card.onkeydown = activateControl;
+        }
         card.onclick = (e) => {
           e.stopPropagation();
           if (window.isWorkflowExecuting || window.isAwaitingCommitResolution) return;
@@ -5239,6 +5260,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     } else {
       nodesContainer.querySelectorAll('.dag-work-node').forEach(card => {
         card.setAttribute('tabindex', '0');
+        card.setAttribute('role', 'button');
         const openReadOnlyNode = (e) => {
           e.stopPropagation();
           const nodeId = card.getAttribute('data-node-id');
@@ -6465,6 +6487,35 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
   }
 
+  // Only one copy per run is rendered in the stream. Keep conflict inspection
+  // separate so it cannot select a different copy or feed the next turn.
+  function inspectConflictMessage(candidate, assetId) {
+    const dialog = document.createElement('dialog');
+    dialog.className = 'history-copy-dialog';
+    const title = document.createElement('h3');
+    const label = candidate.isConflictLocal ? 'rev_conflict_local' : 'rev_conflict_cloud';
+    title.textContent = 'v' + candidate.revision + ' · ' + t('workspace.history_dag.' + label);
+    dialog.setAttribute('aria-label', title.textContent);
+    const body = document.createElement('pre');
+    body.textContent = [candidate.round.userPrompt, candidate.round.assistantOutput]
+      .filter(Boolean).join('\n\n') || t('workspace.history_dag.message_not_loaded');
+    const close = document.createElement('button');
+    close.type = 'button';
+    close.className = 'history-dag-action-btn';
+    close.textContent = t('ui.close');
+    close.onclick = () => dialog.close();
+    dialog.append(title, body);
+    if (assetId) {
+      const note = document.createElement('p');
+      note.textContent = t('ui.message_only');
+      dialog.appendChild(note);
+    }
+    dialog.appendChild(close);
+    dialog.onclose = () => dialog.remove();
+    document.body.appendChild(dialog);
+    dialog.showModal();
+  }
+
   async function locateCommitMessageInStream(commitRow, selectedRound = null, options = {}) {
     const commitId = commitRow?.commitId || commitRow?.commit_id || '';
     const explicitSelection = !!options?.explicitSelection;
@@ -6541,6 +6592,18 @@ document.addEventListener('DOMContentLoaded', async () => {
       }
     }
 
+    const resolved = cache && resolveCommitHistoryRuns(commitRow, cache);
+    const variant = options.candidateKey
+      ? resolved?.candidates.find(c => c.key === options.candidateKey)
+      : explicitRunId ? resolved?.candidates.find(c => c.runId === explicitRunId) : resolved?.defaultRun;
+    if (variant?.isConflictLocal || variant?.isConflictCloud) {
+      inspectConflictMessage(variant, options.assetId);
+      return true;
+    }
+    if (options.candidateKey && !variant) {
+      localToast(t('workspace.history_dag.message_not_loaded'), 'info');
+      return false;
+    }
     const rawTargetRev = Number(commitRow?.revision);
     const targetRevision = Number.isFinite(rawTargetRev) && rawTargetRev > 0 ? Math.floor(rawTargetRev) : 1;
 
@@ -6601,6 +6664,8 @@ document.addEventListener('DOMContentLoaded', async () => {
         }
       } catch {
         if (!isStillValid()) return false;
+        localToast(t('ui.page_error'), 'warning');
+        return false;
       }
       if (!isStillValid()) return false;
       if (pagesFetched > 0) {
@@ -6784,9 +6849,11 @@ document.addEventListener('DOMContentLoaded', async () => {
         if (historyDagPreviewState.paginationPaused) {
           notices.push(t('workspace.history_dag.pagination_paused'));
         }
-        if (resolution?.missingExactRevision) {
+        if (historyDagPreviewState.pageError && resolution?.missingExactRevision) {
+          notices.push(t('ui.page_error'));
+        } else if (resolution?.missingExactRevision && !historyDagPreviewState.paginationPaused) {
           notices.push(
-            t('workspace.history_dag.missing_exact_rev', {
+            t(_sessionHistoryCache?.nextBefore != null ? 'ui.rev_pending' : 'workspace.history_dag.missing_exact_rev', {
               revision: resolution?.targetRevision || commitRow?.revision || 1
             })
           );
@@ -6818,7 +6885,7 @@ document.addEventListener('DOMContentLoaded', async () => {
           const moreBtn = document.createElement('button');
           moreBtn.type = 'button';
           moreBtn.className = 'history-dag-action-btn';
-          moreBtn.textContent = t('workspace.history_dag.load_more');
+          moreBtn.textContent = t(historyDagPreviewState.pageError ? 'ui.retry_load' : 'workspace.history_dag.load_more');
           moreBtn.onclick = () => {
             void loadMoreHistoryPagesForPreview(commitRow, _historyDagRequestSeq);
           };
@@ -6867,18 +6934,12 @@ document.addEventListener('DOMContentLoaded', async () => {
       emptyEl.replaceChildren();
 
       const msgP = document.createElement('p');
-      if (historyDagPreviewState.loading) {
-        msgP.textContent = t('workspace.history_dag.loading');
-      } else if (selectedCandidate && !selectedCandidate.hasNodes) {
+      if (selectedCandidate && !selectedCandidate.hasNodes) {
         msgP.textContent = t('workspace.history_dag.summary_only');
-      } else if (resolution?.missingExactRevision && candidates.length > 0) {
-        msgP.textContent = t('workspace.history_dag.missing_exact_rev', {
-          revision: resolution?.targetRevision || commitRow?.revision || 1
-        });
-      } else {
+      } else if (!resolution?.missingExactRevision && !historyDagPreviewState.loading) {
         msgP.textContent = t('workspace.history_dag.unavailable');
       }
-      emptyEl.appendChild(msgP);
+      if (msgP.textContent) emptyEl.appendChild(msgP);
 
       const summaryText = selectedCandidate?.round?.assistantOutput || commitRow?.outputSummary || '';
       const promptPreview = selectedCandidate?.round?.userPrompt || commitRow?.prompt || '';
@@ -6918,6 +6979,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     historyDagPreviewState.loading = true;
     historyDagPreviewState.paginationPaused = false;
+    historyDagPreviewState.pageError = false;
     renderHistoryDagView(commitRow, historyDagPreviewState.lastResolution);
 
     let pagesFetched = 0;
@@ -6938,6 +7000,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       }
     } catch {
       if (!isStillValid()) return;
+      historyDagPreviewState.pageError = true;
     } finally {
       if (
         reqSeq === _historyDagRequestSeq &&
@@ -6972,6 +7035,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     _locateMessageRequestSeq++;
     historyDagPreviewState.commitId = commitRow.commitId;
     historyDagPreviewState.selectedCandidateKey = preferCandidateKey;
+    historyDagPreviewState.pageError = false;
     historyDagPreviewState.loading = false;
     historyDagPreviewState.paginationPaused = false;
 
@@ -7269,9 +7333,9 @@ document.addEventListener('DOMContentLoaded', async () => {
     return upload || generated || null;
   }
 
-  async function locateAssetInMessageStream(assetId, commitRow, { runId = null, preferUser = false } = {}) {
+  async function locateAssetInMessageStream(assetId, commitRow, { runId = null, candidateKey = null, preferUser = false } = {}) {
     return locateCommitMessageInStream(commitRow, runId ? { runId } : null, {
-      explicitSelection: Boolean(runId), assetId, preferUser
+      explicitSelection: Boolean(runId), candidateKey, assetId, preferUser
     });
   }
 
@@ -7739,6 +7803,7 @@ document.addEventListener('DOMContentLoaded', async () => {
           const preferUser = usage.roles.includes('introduced') && !usage.roles.includes('generated');
           void locateAssetInMessageStream(dossier.assetId, commitRow, {
             runId: usage.runId || null,
+            candidateKey: usage.candidateKey,
             preferUser
           });
         };
@@ -7990,6 +8055,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       historyDagPreviewState.lastResolution?.defaultRun ||
       null;
     void locateCommitMessageInStream(row, activeCand?.round || null, {
+      candidateKey: activeCand?.key,
       explicitSelection: Boolean(activeCand?.round?.runId || activeCand?.round?.historyLegacyKey)
     });
   });
@@ -8133,7 +8199,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         rerouteBtn.disabled = !retry;
         rerouteBtn.classList.toggle('active', retry);
         if (labelEl) labelEl.textContent = retry
-          ? (isEn ? 'Retry this run' : '按原配置重试')
+          ? (isEn ? 'Retry current settings' : '按当前配置重试')
           : (isEn ? 'Reroute' : '重新路由');
       }
       if (inputArea) {
@@ -8158,6 +8224,12 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
   }
 
+  function activateControl(event) {
+    if (event.target !== event.currentTarget || !['Enter', ' '].includes(event.key)) return;
+    event.preventDefault();
+    if (!event.repeat) event.currentTarget.click();
+  }
+
   function renderMacroRoute() {
     const isEn = getLocale() === 'en';
     const template = window.currentRunningTemplateObj;
@@ -8170,12 +8242,12 @@ document.addEventListener('DOMContentLoaded', async () => {
     const dropdown = document.getElementById('macro-dropdown');
 
     if (label) label.textContent = macroRouteSnapshot ? (isEn ? 'Snapshot:' : '快照:') : t('dag.route_label');
-    if (lockIcon) lockIcon.style.display = macroRouteSnapshot ? 'inline' : 'none';
+    if (lockIcon) lockIcon.style.display = macroRouteSnapshot && !currentCandidateTemplates.length ? 'inline' : 'none';
     if (route) {
       if (macroRouteStatus === 'blocked') {
-        route.textContent = isEn ? '🛡️ Edge Firewall (Blocked)' : '🛡️ 边界防御网关 (已拦截)';
+        route.textContent = t('arb.denied');
       } else if (macroRouteStatus === 'unreachable') {
-        route.textContent = isEn ? '∅ Unreachable (No Matching Pipeline)' : '∅ 意图不可达 (未匹配到流水线)';
+        route.textContent = t('arb.unreachable');
       } else if (macroRouteStatus === 'clarification') {
         route.textContent = isEn ? 'Confirm branch' : '待确认分支';
       } else {
@@ -8189,6 +8261,16 @@ document.addEventListener('DOMContentLoaded', async () => {
       candidates.unshift(template);
     }
     const canOpen = !macroRouteStatus && candidates.length > 0;
+    button.disabled = !canOpen;
+    button.setAttribute('aria-expanded', 'false');
+    dropdown.style.display = 'none';
+    dropdown.onkeydown = e => {
+      if (e.key === 'Escape') {
+        dropdown.style.display = 'none';
+        button.setAttribute('aria-expanded', 'false');
+        button.focus();
+      }
+    };
     button.style.pointerEvents = canOpen ? '' : 'none';
     button.style.opacity = canOpen ? '1' : '0.6';
     if (!canOpen) {
@@ -8202,22 +8284,26 @@ document.addEventListener('DOMContentLoaded', async () => {
       event.stopPropagation();
       if (isWorkflowExecuting || isAwaitingCommitResolution) return;
       dropdown.style.display = dropdown.style.display === 'none' ? 'block' : 'none';
+      button.setAttribute('aria-expanded', String(dropdown.style.display === 'block'));
+      if (event.detail === 0 && dropdown.style.display === 'block') dropdown.querySelector('button')?.focus();
     };
     dropdown.innerHTML = candidates.map((candidate, index) => {
       const id = candidate.template_id;
       const active = id === templateId;
       const title = templateName(active ? template : candidate);
-      return `<div class="macro-dropdown-item${active ? ' active' : ''}" data-tpl-id="${escapeHtml(id)}"${active ? ' aria-current="true"' : ''}>
+      return `<button type="button" class="macro-dropdown-item${active ? ' active' : ''}" data-tpl-id="${escapeHtml(id)}"${active ? ' aria-current="true"' : ''}>
         <div style="font-weight:600; font-size:0.85rem; color:var(--text-primary);">
           ${isEn ? 'Route' : '路线'} ${index + 1}: ${escapeHtml(title)}
+          <small style="display:block">${active ? (isEn ? 'Current template' : '当前模板') : t('ui.switch')}</small>
         </div>
-      </div>`;
+      </button>`;
     }).join('');
     dropdown.querySelectorAll('.macro-dropdown-item').forEach(item => {
       item.onclick = (event) => {
         event.stopPropagation();
         if (isWorkflowExecuting || isAwaitingCommitResolution) return;
         dropdown.style.display = 'none';
+        button.setAttribute('aria-expanded', 'false');
         triggerTemplateSwitch(item.getAttribute('data-tpl-id'), window.lastUserPrompt);
       };
     });
@@ -8862,7 +8948,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       if (result?.status === 'failed' || result?.status === 'not_found') {
         activeRunLookup = null;
         isAwaitingRunResult = false;
-        handleSSEMessage('dag_error', { error: isEn
+        handleSSEMessage('dag_error', { incomplete: true, error: isEn
           ? 'The response was incomplete. No partial text was saved. You can try again.'
           : '响应未完整结束，半截内容未保存。可以重试。' }, assistantId, userText);
         if (result.state?.commit_order?.length) hydrateGitStateFromServer(result.state);
@@ -8905,6 +8991,58 @@ document.addEventListener('DOMContentLoaded', async () => {
     activeRunLookup = { sessionId, accountId, runId: savedRunId, check, checkAfterCommit };
     retry.onclick = check;
     return check();
+  }
+
+  function setRouteLabel(element, status, latency) {
+    if (!element) return;
+    delete element.dataset.i18n;
+    element.dataset.arbStatus = status;
+    if (Number.isFinite(latency) && latency >= 0) element.dataset.measuredMs = String(latency);
+    else delete element.dataset.measuredMs;
+    element.textContent = getCompactArbitrationText(status === 'blocked', status === 'unreachable', latency);
+  }
+
+  function markRoutingFailed(runId) {
+    const pill = document.getElementById('arb-pill-' + runId);
+    const text = document.getElementById('arb-text-' + runId);
+    if (!text || pill?.classList.contains('locked')) return;
+    pill?.classList.add('locked');
+    text.dataset.i18n = 'ui.route_fail';
+    text.textContent = t('ui.route_fail');
+  }
+
+  function showRunFailure(container, key) {
+    if (!container) return;
+    const banner = document.createElement('div');
+    banner.className = 'dag-execution-error-banner';
+    banner.setAttribute('role', 'alert');
+    const heading = document.createElement('strong');
+    heading.dataset.i18n = 'ui.failed';
+    heading.textContent = t('ui.failed');
+    const reason = document.createElement('div');
+    reason.dataset.i18n = key;
+    reason.textContent = t(key);
+    banner.appendChild(heading);
+    banner.appendChild(reason);
+    container.replaceChildren(banner);
+    const tab = document.getElementById('tab-btn-stream');
+    if (window.innerWidth <= 1024 && tab && !tab.classList.contains('active') && !tab.querySelector('.run-alert')) {
+      const alert = document.createElement('span');
+      alert.className = 'run-alert';
+      alert.dataset.i18n = 'ui.unread';
+      alert.textContent = t('ui.unread');
+      tab.appendChild(alert);
+    }
+  }
+
+  function requestError(status, code) {
+    const key = code === 'browser_model_revision_required' ? 'ui.newer'
+      : code === 'insufficient_quota' ? 'error.insufficientCredits'
+      : code === 'payload_too_large' || code === 'too_many_assets' || status === 413 ? 'ui.too_large'
+      : status === 401 ? 'chat.loginRequired'
+      : status === 409 ? (isAwaitingCommitResolution ? 'ui.pending' : 'ui.busy')
+      : status >= 500 ? 'ui.unavailable' : 'ui.submit_error';
+    return Object.assign(new Error(key), { displayKey: key });
   }
 
   async function sendChatMessage(reRouteOptions = {}) {
@@ -8972,6 +9110,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
 
     const clientOpId = reRouteOptions.retryClientOpId || (typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : ('op-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8)));
+    document.querySelector('#tab-btn-stream .run-alert')?.remove();
     historyOpenRequest++;
     window._activeServerRunId = null;
     window._pendingClientTailCommit = null;
@@ -9143,11 +9282,11 @@ document.addEventListener('DOMContentLoaded', async () => {
           <!-- Inline Telemetry Metadata Bar: rendered directly above current user prompt bubble -->
           <div class="telemetry-meta-bar" id="telemetry-bar-${escapeHtml(runId)}">
             <div class="telemetry-pill arb-telemetry-pill" id="arb-pill-${escapeHtml(runId)}">
-              <span class="arb-text" id="arb-text-${escapeHtml(runId)}">${isEn ? '⌛ Routing...' : '⚡ 正在路由仲裁...'}</span>
+              <span class="arb-text" data-i18n="ui.routing" id="arb-text-${escapeHtml(runId)}">${t('ui.routing')}</span>
             </div>
             <div class="telemetry-pill intent-telemetry-pill" id="intent-pill-${escapeHtml(runId)}" style="display:none;"></div>
             <div class="telemetry-pill cache-telemetry-pill" id="cache-pill-${escapeHtml(runId)}" style="display:none;">
-              <span>${isEn ? '⚡ Cached · Fast-Pass' : '⚡ 节省算力: 命中直出'}</span>
+              <span data-i18n="arb.cache_hit">${t('arb.cache_hit')}</span>
             </div>
           </div>
           <!-- Ghost Surface User Bubble -->
@@ -9155,10 +9294,10 @@ document.addEventListener('DOMContentLoaded', async () => {
             ${attachmentsHtml}
             <div class="chat-user-text">${escapeHtml(userText)}</div>
             <div class="user-action-row">
-              <button class="chat-action-btn copy-btn" title="${isEn ? 'Copy' : '复制提问'}" aria-label="${isEn ? 'Copy' : '复制'}">
+              <button class="chat-action-btn copy-btn" data-i18n-title="chat.copy" data-i18n-aria-label="chat.copy" title="${t('chat.copy')}" aria-label="${t('chat.copy')}">
                 <svg class="copy-icon" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
                 <svg class="check-icon" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="#10b981" stroke-width="2.5" style="display:none;"><polyline points="20 6 9 17 4 12"></polyline></svg>
-                <span class="btn-text">${isEn ? 'Copy' : '复制'}</span>
+                <span class="btn-text" data-i18n="chat.copy">${t('chat.copy')}</span>
               </button>
             </div>
           </div>
@@ -9193,10 +9332,10 @@ document.addEventListener('DOMContentLoaded', async () => {
               <span style="color:var(--text-secondary); font-size:0.85rem; animation: pulseGlow 1.5s infinite;">⚡ ${isEn ? 'NanoMesh Orchestrating...' : 'NanoMesh 调度执行中...'}</span>
             </div>
             <div class="chat-response-actions" id="actions-${assistantId}">
-              <button class="chat-action-btn copy-btn" title="${isEn ? 'Copy' : '复制内容'}" aria-label="${isEn ? 'Copy' : '复制'}">
+              <button class="chat-action-btn copy-btn" data-i18n-title="chat.copy" data-i18n-aria-label="chat.copy" title="${t('chat.copy')}" aria-label="${t('chat.copy')}">
                 <svg class="copy-icon" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
                 <svg class="check-icon" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="#10b981" stroke-width="2.5" style="display:none;"><polyline points="20 6 9 17 4 12"></polyline></svg>
-                <span class="btn-text">${isEn ? 'Copy' : '复制'}</span>
+                <span class="btn-text" data-i18n="chat.copy">${t('chat.copy')}</span>
               </button>
             </div>
           </div>
@@ -9502,6 +9641,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       };
 
       responseReceived = true;
+      if (!res.ok && !reRouteOptions.isSwitch) markRoutingFailed(runId);
       if (res.status === 403) {
         rollbackTurnToPreFlight({ assistantId, restoreFrozenInput: true });
         window.showZeroBalanceModal();
@@ -9515,9 +9655,9 @@ document.addEventListener('DOMContentLoaded', async () => {
         const rateLimitData = await res.json().catch(() => ({}));
         const retryAfter = rateLimitData.retry_after || 5;
         if (typeof window.showRateLimitModal === 'function') {
-          window.showRateLimitModal(retryAfter, rateLimitData.message);
+          window.showRateLimitModal(retryAfter, t('ui.rate', { seconds: retryAfter }));
         } else {
-          alert(rateLimitData.message || `请求过于频繁，请稍候 ${retryAfter} 秒后再试`);
+          localToast(t('ui.rate', { seconds: retryAfter }), 'warning');
         }
         // Restore user prompt in chat input so input text is not lost
         const inputEl = document.getElementById('chat-input');
@@ -9548,13 +9688,13 @@ document.addEventListener('DOMContentLoaded', async () => {
             can_retry_commit: true
           });
         }
-        throw new Error(errJson.message || (res.status === 409 ? '请求存在并发冲突，请刷新状态后重试' : '状态存储暂不可用，请稍后重试'));
+        throw requestError(res.status, errJson.error);
       }
 
       if (!res.ok) {
         rollbackStagedCanvasDraft();
         const errJson = await res.json().catch(() => ({}));
-        throw new Error(errJson.message || '调度失败');
+        throw requestError(res.status, errJson.error);
       }
 
       // Idempotent first-submit replay: server already completed this client_op_id
@@ -9628,8 +9768,12 @@ document.addEventListener('DOMContentLoaded', async () => {
       if (err.name === 'AbortError') return;
       console.error('Chat stream error:', err);
       const respEl = document.getElementById('response-text-' + assistantId);
-      if (respEl) {
-        respEl.innerHTML = `<span style="color:var(--error-color)">❌ 任务调度失败: ${escapeHtml(err.message)}</span>`;
+      if (currentActiveAssistantId === assistantId) {
+        showRunFailure(respEl, err.displayKey || 'ui.submit_error');
+        if (!reRouteOptions.isSwitch && !isAwaitingCommitResolution && !chatInput?.value && chatInput && err.displayKey) {
+          chatInput.value = userText;
+          updateEstimation();
+        }
       }
     } finally {
       if (!reRouteOptions.isSwitch && currentActiveRunId === runId) {
@@ -9926,9 +10070,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       const currentArbText = (currentActiveRunId && document.getElementById('arb-text-' + currentActiveRunId)) || arbText;
       if (currentArbPill) currentArbPill.classList.add('locked');
       const latency = data.reasoning_trace?.duration_ms;
-      if (currentArbText) {
-        currentArbText.textContent = getCompactArbitrationText(isFirewall, isUnreachable, latency, isEn);
-      }
+      setRouteLabel(currentArbText, isFirewall ? 'blocked' : isUnreachable ? 'unreachable' : 'selected', latency);
 
       // 2. Intent Tracking: stash pending trace (NEVER flip activeBranchId before commitTurnTransaction!)
       const currentIntentPill = (currentActiveRunId && document.getElementById('intent-pill-' + currentActiveRunId)) || document.getElementById('intent-pill');
@@ -9955,20 +10097,9 @@ document.addEventListener('DOMContentLoaded', async () => {
             intentState === 'REBIND_ROOT' ? 'state-b' :
             intentState === 'CROSS_FUSION' ? 'state-d' :
             intentState === 'SWITCH_BRANCH' ? 'state-e' : 'state-c';
-          const titleText = isEn 
-            ? (intentState === 'ANCHOR_TAIL' ? 'State A: Stripped raw media, inheriting prior turn text context' :
-               intentState === 'REBIND_ROOT' ? 'State B: Reset asset pointer, re-exploring raw media assets' :
-               intentState === 'CROSS_FUSION' ? 'State D: Cross-turn asset fusion and comparison' :
-               intentState === 'SWITCH_BRANCH' ? 'State E: Switched context to recalled historical task branch' :
-               'State C: Detached historical context, independent clean orchestration')
-            : (intentState === 'ANCHOR_TAIL' ? '状态 A：已剥离原始媒体资产，装载上轮产物，精简重组文本润色图' :
-               intentState === 'REBIND_ROOT' ? '状态 B：重置资产指针，全链路重新探索原始素材' :
-               intentState === 'CROSS_FUSION' ? '状态 D：多源融合与跨轮对比，继承历史资产并结合新输入' :
-               intentState === 'SWITCH_BRANCH' ? '状态 E：已切回关联的历史任务分支，挂载该分支产物为基底' :
-               '状态 C：断离历史上下文，全新任务独立编排');
+          currentIntentPill.dataset.intent = intentState;
           currentIntentPill.className = `telemetry-pill intent-telemetry-pill ${stateClass}`;
           currentIntentPill.textContent = compactIntent;
-          currentIntentPill.title = titleText;
         }
       }
 
@@ -10467,9 +10598,12 @@ document.addEventListener('DOMContentLoaded', async () => {
             }
             console.error('[LocalRunner] Worker thread error:', err);
             const meta = document.getElementById('node-meta-' + targetNodeId);
-            if (meta) meta.textContent = '❌ 本地推理异常';
+            if (meta) meta.textContent = t('ui.local_error');
             const workerDiag = document.getElementById('diag-worker-status-' + currentActiveAssistantId);
-            if (workerDiag) workerDiag.textContent = `❌ ${escapeHtml(err.message || 'Worker thread execution error')}`;
+            if (workerDiag) {
+              workerDiag.dataset.i18n = 'ui.local_error';
+              workerDiag.textContent = t('ui.local_error');
+            }
             if (data.continuation_token) {
               (async () => {
                 try {
@@ -10569,7 +10703,7 @@ document.addEventListener('DOMContentLoaded', async () => {
               resetWatchdog();
               const devName = msg.device === 'webgpu' ? 'WebGPU' : 'Wasm CPU';
               if (meta) {
-                meta.textContent = `⚙️ 正在编译 ${devName} 管线... (${msg.duration_ms || 32}ms)`;
+                meta.textContent = `⚙️ ${isEn ? `Compiling ${devName}…` : `正在编译 ${devName}…`}${nodeDuration(msg) ? ` (${nodeDuration(msg)})` : ''}`;
               }
               const pBar = nodeCard?.querySelector('.dag-card-progress-bar');
               if (pBar) {
@@ -10577,7 +10711,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                 pBar.style.width = '100%';
               }
               if (workerDiag) {
-                workerDiag.textContent = `⚙️ ${isEn ? `Compiling ${devName} Pipeline...` : `正在编译 ${devName} 计算管线...`} (${msg.duration_ms || 32}ms)`;
+                workerDiag.textContent = `⚙️ ${isEn ? `Compiling ${devName}…` : `正在编译 ${devName}…`}${nodeDuration(msg) ? ` (${nodeDuration(msg)})` : ''}`;
               }
             } else if (msg.type === 'TEXT_CHUNK') {
               hideCancelDownload();
@@ -10710,21 +10844,20 @@ document.addEventListener('DOMContentLoaded', async () => {
                 nodeCard.classList.remove('is-downloading', 'running');
                 nodeCard.classList.add('completed');
               }
-              if (meta) {
-                meta.textContent = `⚡ 本地 ${msg.duration_ms}ms`;
-              }
+              const localDuration = nodeDuration(msg);
+              if (meta) meta.textContent = `⚡ ${isEn ? 'Local' : '本地'} ${localDuration}`.trim();
 
               // Step badge completed
               if (stepsContainer) {
                 let stepBadge = document.getElementById('step-badge-' + currentActiveAssistantId + '-' + targetNodeId);
                 if (stepBadge) {
                   stepBadge.className = 'assistant-step-badge completed';
-                  stepBadge.innerHTML = `<span class="step-check">✓</span> <span>${escapeHtml(modelName)} ${isEn ? 'Done' : '完成'}</span> <span class="step-time">⚡ 0点 · ${msg.duration_ms}ms</span>`;
+                  stepBadge.innerHTML = `<span class="step-check">✓</span> <span>${escapeHtml(modelName)} <span data-i18n="step.done">${t('step.done')}</span></span> <span class="step-time">⚡ 0${localDuration ? ' · ' + localDuration : ''}</span>`;
                 }
               }
 
               if (workerDiag) {
-                workerDiag.textContent = `✓ ${isEn ? 'Local Inference Completed' : '本地端侧推理完成'} (${msg.duration_ms}ms · ⚡ 0点)`;
+                workerDiag.textContent = `✓ ${isEn ? 'Local inference complete' : '本地推理完成'}${localDuration ? ' · ' + localDuration : ''} · ⚡ 0`;
               }
 
               if (!isTailNode) {
@@ -10776,7 +10909,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                     console.error('[Handover] Continuation failed:', contErr);
                     window._isCurrentTurnRolledBack = true;
                     if (respEl) {
-                      respEl.innerHTML = `<span style="color:var(--color-danger, #ef4444);font-size:13px;">❌ 接力调度失败: ${escapeHtml(contErr.message)}</span>`;
+                      showRunFailure(respEl, 'ui.handover_error');
                     }
                     setWorkflowExecutionLocked(false);
                     const sendBtn = document.getElementById('send-btn');
@@ -10897,7 +11030,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                         })
                       });
                     };
-                    const showTailRetryAbandonBanner = (rawMsg, allowAbandon) => {
+                    const showTailRetryAbandonBanner = (allowAbandon) => {
                       window._isCurrentTurnRolledBack = true;
                       setAwaitingCommitResolutionState(true, {
                         run_id: serverRunId,
@@ -10911,14 +11044,15 @@ document.addEventListener('DOMContentLoaded', async () => {
                         const banner = document.createElement('div');
                         banner.className = 'dag-execution-error-banner';
                         banner.style.cssText = 'color:#f59e0b; background:rgba(245,158,11,0.1); border:1px solid rgba(245,158,11,0.35); padding:10px 14px; border-radius:8px; margin-top:10px; font-size:0.86rem;';
-                        banner.innerHTML = `<div>⚠️ 状态暂存冲突或存储暂时繁忙（本地状态未提交）：${escapeHtml(rawMsg || (allowAbandon ? '请点击重试保存或放弃此结果' : '请点击重试保存'))}</div>`;
+                        banner.innerHTML = `<span data-i18n="ui.result_waiting">${t('ui.result_waiting')}</span>`;
                         const btnRow = document.createElement('div');
                         btnRow.style.cssText = 'display:flex; gap:8px; margin-top:8px; flex-wrap:wrap;';
                         const retryBtn = document.createElement('button');
                         retryBtn.type = 'button';
                         retryBtn.className = 'chat-action-btn';
                         retryBtn.style.cssText = 'padding:4px 10px;';
-                        retryBtn.textContent = isEn ? 'Retry Commit' : '重试提交状态';
+                        retryBtn.dataset.i18n = 'ui.retry_commit';
+                        retryBtn.textContent = t('ui.retry_commit');
 
                         let abandonBtn = null;
                         if (allowAbandon) {
@@ -10926,7 +11060,8 @@ document.addEventListener('DOMContentLoaded', async () => {
                           abandonBtn.type = 'button';
                           abandonBtn.className = 'chat-action-btn';
                           abandonBtn.style.cssText = 'padding:4px 10px; color:#ef4444;';
-                          abandonBtn.textContent = isEn ? 'Abandon Result' : '放弃此结果';
+                          abandonBtn.dataset.i18n = 'ui.discard';
+                          abandonBtn.textContent = t('ui.discard');
                           abandonBtn.onclick = async () => {
                             retryBtn.disabled = true;
                             if (abandonBtn) abandonBtn.disabled = true;
@@ -10934,7 +11069,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                             if (abRes?.ok) {
                               banner.remove();
                               if (!abRes.alreadyCommitted && respEl) {
-                                respEl.innerHTML = `<div class="dag-execution-error-banner" style="color:#6b7280; background:rgba(107,114,128,0.1); border:1px solid rgba(107,114,128,0.3); padding:10px 14px; border-radius:8px; margin-top:8px; font-size:0.86rem;">ℹ️ ${isEn ? 'Pending result abandoned. Restored to previous saved commit.' : '已放弃未保存结果，已回滚至上一成功基线。'}</div>`;
+                                respEl.innerHTML = `<div class="dag-execution-error-banner"><span data-i18n="ui.result_abandoned">${t('ui.result_abandoned')}</span></div>`;
                               }
                             } else {
                               retryBtn.disabled = false;
@@ -10957,13 +11092,13 @@ document.addEventListener('DOMContentLoaded', async () => {
                             } else {
                               const e2 = await r2.json().catch(() => ({}));
                               if (r2.status >= 500 || r2.status === 408 || r2.status === 429 || e2.can_retry_commit || e2.awaiting_commit) {
-                                showTailRetryAbandonBanner(e2.message, e2.awaiting_commit === true);
+                                showTailRetryAbandonBanner(e2.awaiting_commit === true);
                               } else {
                                 banner.remove();
                                 setAwaitingCommitResolutionState(false);
                                 rollbackTurnToPreFlight();
                                 if (respEl) {
-                                  respEl.innerHTML = `<div class="dag-execution-error-banner" style="color:#ef4444; background:rgba(239,68,68,0.1); border:1px solid rgba(239,68,68,0.3); padding:10px 14px; border-radius:8px; margin-top:8px; font-size:0.88rem;">⚠️ ${escapeHtml(e2.message || '服务端状态已变更或已被接管，当前端侧结果未提交。')}</div>`;
+                                  respEl.innerHTML = `<div class="dag-execution-error-banner"><span data-i18n="ui.result_rejected">${t('ui.result_rejected')}</span></div>`;
                                 }
                                 const sendBtn = document.getElementById('send-btn');
                                 if (sendBtn) sendBtn.disabled = false;
@@ -10993,24 +11128,21 @@ document.addEventListener('DOMContentLoaded', async () => {
                       const errJson = await commitRes.json().catch(() => ({}));
                       const isRetryableStatus = commitRes.status >= 500 || commitRes.status === 408 || commitRes.status === 429;
                       if ((errJson.can_retry_commit || isRetryableStatus) && tailCreds.clientCommitToken) {
-                        showTailRetryAbandonBanner(errJson.message, errJson.awaiting_commit === true);
+                        showTailRetryAbandonBanner(errJson.awaiting_commit === true);
                         resolve('');
                         return;
                       }
                       setAwaitingCommitResolutionState(false);
                       rollbackTurnToPreFlight();
                       if (respEl) {
-                        respEl.innerHTML = `<div class="dag-execution-error-banner" style="color:#ef4444; background:rgba(239,68,68,0.1); border:1px solid rgba(239,68,68,0.3); padding:10px 14px; border-radius:8px; margin-top:8px; font-size:0.88rem;">⚠️ ${escapeHtml(errJson.message || '服务端状态已变更或已被接管，当前端侧结果未提交。')}</div>`;
+                        respEl.innerHTML = `<div class="dag-execution-error-banner"><span data-i18n="ui.result_rejected">${t('ui.result_rejected')}</span></div>`;
                       }
                       const sendBtn = document.getElementById('send-btn');
                       if (sendBtn) sendBtn.disabled = false;
                       resolve('');
                     } catch (commitErr) {
                       if (tailCreds.clientCommitToken) {
-                        showTailRetryAbandonBanner(
-                          commitErr?.message || (isEn ? 'Network error during save. Please retry committing.' : '网络连接中断或断线，请点击重试保存状态'),
-                          false
-                        );
+                        showTailRetryAbandonBanner(false);
                         resolve('');
                         return;
                       }
@@ -11033,8 +11165,11 @@ document.addEventListener('DOMContentLoaded', async () => {
               if (window._localWorker === worker) window._localWorker = null;
               if (watchdogTimer) { clearTimeout(watchdogTimer); watchdogTimer = null; }
               if (nodeCard) nodeCard.classList.remove('is-downloading', 'running');
-              if (meta) meta.textContent = '❌ 本地推理异常';
-              if (workerDiag) workerDiag.textContent = `❌ ${escapeHtml(msg.error)}`;
+              if (meta) meta.textContent = t('ui.local_error');
+              if (workerDiag) {
+                workerDiag.dataset.i18n = 'ui.local_error';
+                workerDiag.textContent = t('ui.local_error');
+              }
 
               if (data.continuation_token) {
                 (async () => {
@@ -11075,7 +11210,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                 // Clear partially streamed text buffer if error occurred during generation
                 if (respEl) {
                   streamingTextBuffers.delete(assistantId);
-                  respEl.innerHTML = `<span style="color:var(--color-danger, #ef4444);font-size:13px;">❌ ${escapeHtml(msg.error)}</span>`;
+                  showRunFailure(respEl, 'ui.local_help');
                 }
                 setWorkflowExecutionLocked(false);
                 const sendBtn = document.getElementById('send-btn');
@@ -11308,7 +11443,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         }
       }
       if (meta) {
-        meta.textContent = data.cache_hit ? '⚡ 0ms' : `${data.duration_ms}ms`;
+        meta.textContent = nodeDuration(data);
       }
       refreshEvidencePrepGroupSummary();
 
@@ -11364,14 +11499,14 @@ document.addEventListener('DOMContentLoaded', async () => {
         const roleName = isEn 
           ? (data.role_name_en || getCompactRoleName(data.role_id, data.role_name)) 
           : (data.role_name || completedNode?.name_zh || '节点');
-        const timeStr = data.cache_hit ? '⚡ 0ms' : `${data.duration_ms}ms`;
+        const timeStr = nodeDuration(data);
         if (!stepBadge) {
           stepBadge = document.createElement('div');
           stepBadge.id = 'step-badge-' + currentActiveAssistantId + '-' + targetNodeId;
           stepsContainer.appendChild(stepBadge);
         }
         stepBadge.className = 'assistant-step-badge completed';
-        stepBadge.innerHTML = `<span class="step-check">✓</span> <span>${escapeHtml(roleName)} ${isEn ? 'Done' : '完成'}</span> <span class="step-time">${timeStr}</span>`;
+        stepBadge.innerHTML = `<span class="step-check">✓</span> <span>${escapeHtml(roleName)} <span data-i18n="step.done">${t('step.done')}</span></span> <span class="step-time">${timeStr}</span>`;
       }
     } else if (event === 'node_failover') {
       if (!isMatchingActiveRunEvent(data, assistantId)) return;
@@ -11437,10 +11572,11 @@ document.addEventListener('DOMContentLoaded', async () => {
         failoverBadge.className = 'assistant-step-badge warning';
         const fromLabel = data.failed_model || data.failed_model_id || '';
         const toLabel = data.fallback_model;
-        failoverBadge.innerHTML = `<span>⚠️</span> <span>${escapeHtml(fromLabel ? `${fromLabel} → ${toLabel}` : toLabel)}</span>`;
+        failoverBadge.setAttribute('role', 'status');
+        failoverBadge.innerHTML = `<span data-i18n="ui.switching">${t('ui.switching')}</span> <span>${escapeHtml(fromLabel ? `${fromLabel} → ${toLabel}` : toLabel)}</span>`;
         failoverStepsContainer.appendChild(failoverBadge);
       }
-      localToast(isEn ? (data.reason_en || 'Failover to standby node') : (data.reason_zh || '故障转移至备选节点'), 'warning');
+
     } else if (event === 'security_blocked') {
       if (streamingRafMap.has(assistantId)) {
         cancelAnimationFrame(streamingRafMap.get(assistantId));
@@ -11458,10 +11594,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         currentArbPill.style.borderColor = '#f59e0b';
         currentArbPill.style.color = '#f59e0b';
       }
-      if (currentArbText) {
-        const status = isEn ? '🛑 Request blocked' : '🛑 请求已拦截';
-        currentArbText.textContent = measuredDuration ? `${status} (${measuredDuration})` : status;
-      }
+      setRouteLabel(currentArbText, 'blocked', data.duration_ms);
 
       const stepsContainer = document.getElementById('assistant-steps-' + currentActiveAssistantId);
       if (stepsContainer) {
@@ -11474,37 +11607,10 @@ document.addEventListener('DOMContentLoaded', async () => {
         stepBadge.className = 'assistant-step-badge completed';
         stepBadge.style.borderColor = 'rgba(245, 158, 11, 0.4)';
         stepBadge.style.color = '#f59e0b';
-        stepBadge.innerHTML = `<span style="color:#ef4444;">🛑</span> <span>${isEn ? 'Edge Firewall Policy Intercepted' : '安全合规网关介入拦截'}</span> ${measuredDuration ? `<span class="step-time">${measuredDuration}</span>` : ''}`;
+        stepBadge.innerHTML = `<span style="color:#ef4444;">🛑</span> <span data-i18n="arb.denied">${t('arb.denied')}</span> ${measuredDuration ? `<span class="step-time">${measuredDuration}</span>` : ''}`;
       }
 
-      if (respEl) {
-        respEl.innerHTML = `
-          <div class="security-guardrail-banner">
-            <div class="guardrail-header">
-              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="#f59e0b" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
-                <line x1="12" y1="8" x2="12" y2="12"></line>
-                <line x1="12" y1="16" x2="12.01" y2="16"></line>
-              </svg>
-              <span>${isEn ? '⚠️ NanoMesh Safety & Compliance Guardrail' : '⚠️ NanoMesh 安全合规防护'}</span>
-            </div>
-            <div class="guardrail-body">
-              <p style="margin: 0 0 10px 0;">
-                ${isEn
-                  ? 'Sorry, your instruction was audited by the Edge Firewall and flagged for unauthorized system attacks, weaponized exploits, or intellectual property infringements. Execution has been terminated without consuming compute credits. Please refer to <a href="/terms" target="_blank" class="guardrail-link">NanoMesh Terms of Service</a>.'
-                  : '抱歉，您的指令经安全网关审计，涉及未授权系统攻击、入侵工具武器化或侵犯版权等违规行为。该请求已被终止执行，未扣除算力点数。请参阅 <a href="/terms" target="_blank" class="guardrail-link">NanoMesh 服务条款</a>。'
-                }
-              </p>
-              <p style="margin: 0; font-size: 0.85rem; color: var(--text-secondary); line-height: 1.5;">
-                ${isEn
-                  ? 'If this was intended for defensive security configurations or academic research, please adjust your phrasing. Continued violations may lead to account suspension.'
-                  : '如为您自建环境的防御性安全配置或学术分析，请调整表述明确防御上下文。如果您持续进行违规活动，您的账号可能被暂停。'
-                }
-              </p>
-            </div>
-          </div>
-        `;
-      }
+      if (respEl) respEl.innerHTML = stoppedWorkflowBanner(true);
 
       const actionsEl = document.getElementById('actions-' + assistantId);
       if (actionsEl) actionsEl.style.display = 'none';
@@ -11527,10 +11633,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         currentArbPill.style.borderColor = 'rgba(161, 161, 170, 0.4)';
         currentArbPill.style.color = '#a1a1aa';
       }
-      if (currentArbText) {
-        const status = isEn ? '∅ No eligible route' : '∅ 无可用路由';
-        currentArbText.textContent = measuredDuration ? `${status} (${measuredDuration})` : status;
-      }
+      setRouteLabel(currentArbText, 'unreachable', data.duration_ms);
 
       const stepsContainer = document.getElementById('assistant-steps-' + currentActiveAssistantId);
       if (stepsContainer) {
@@ -11543,36 +11646,10 @@ document.addEventListener('DOMContentLoaded', async () => {
         stepBadge.className = 'assistant-step-badge completed';
         stepBadge.style.borderColor = 'rgba(161, 161, 170, 0.3)';
         stepBadge.style.color = '#a1a1aa';
-        stepBadge.innerHTML = `<span style="color:#71717a;">∅</span> <span>${isEn ? 'Catalog Capability Out of Bounds (Fast-Failed)' : '候选模板胜任度未达标 (Fast-Failed)'}</span> ${measuredDuration ? `<span class="step-time">${measuredDuration}</span>` : ''}`;
+        stepBadge.innerHTML = `<span style="color:#71717a;">∅</span> <span data-i18n="arb.unreachable">${t('arb.unreachable')}</span> ${measuredDuration ? `<span class="step-time">${measuredDuration}</span>` : ''}`;
       }
 
-      if (respEl) {
-        respEl.innerHTML = `
-          <div class="capability-guardrail-banner">
-            <div class="guardrail-header">
-              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="#818cf8" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-                <circle cx="12" cy="12" r="10"></circle>
-                <line x1="4.93" y1="4.93" x2="19.07" y2="19.07"></line>
-              </svg>
-              <span>${isEn ? '∅ Intent Unreachable / Capability Boundary' : '∅ 意图不可达 / 能力边界熔断'}</span>
-            </div>
-            <div class="guardrail-body">
-              <p style="margin: 0 0 10px 0;">
-                ${isEn
-                  ? 'No workflow template in the current catalog matches your specific intent. NanoMesh is currently specialized in multimodal visual understanding, entity extraction, cross-lingual translation, and structured polishing. The system has fast-failed to protect your compute credits with 0 charges.'
-                  : '当前工作流库未检索到能够胜任该业务意图的编排链路。NanoMesh 目前专精于多模态图文解析、实体信息抽取、跨语言重构与结构化表达润色。系统已在极短时间内快速熔断本轮执行，未消耗您的任何算力点数。'
-                }
-              </p>
-              <p style="margin: 0; font-size: 0.85rem; color: var(--text-secondary); line-height: 1.5;">
-                ${isEn
-                  ? '*(Tip: Try uploading multimodal materials or refining your text analysis goals)*'
-                  : '*(建议：您可以尝试上传多模态图文材料，或细化您在文字润色、文档抽取方面的诉求)*'
-                }
-              </p>
-            </div>
-          </div>
-        `;
-      }
+      if (respEl) respEl.innerHTML = stoppedWorkflowBanner(false);
 
       const actionsEl = document.getElementById('actions-' + assistantId);
       if (actionsEl) actionsEl.style.display = 'none';
@@ -11663,8 +11740,8 @@ document.addEventListener('DOMContentLoaded', async () => {
 
       const totalNodes = activeDagNodes.length || 1;
       const anyCached = activeDagNodes.some(n => n.cache_hit);
-      const costStr = isFastFailed ? '0' : (data.total_cost !== undefined ? String(data.total_cost) : (anyCached ? '35' : '120'));
-      const durStr = data.total_duration_ms ? (data.total_duration_ms / 1000).toFixed(1) + 's' : '2.8s';
+      const costStr = isFastFailed ? '0' : (data.total_cost != null ? String(data.total_cost) : '—');
+      const durStr = Number.isFinite(data.total_duration_ms) ? (data.total_duration_ms / 1000).toFixed(1) + 's' : '—';
       const promptText = window.lastUserPrompt || userPrompt || '';
 
       const stepsList = [];
@@ -11690,7 +11767,8 @@ document.addEventListener('DOMContentLoaded', async () => {
         const banner = document.createElement('div');
         banner.className = 'dag-execution-error-banner';
         banner.style.cssText = 'color:#f59e0b; background:rgba(245,158,11,0.1); border:1px solid rgba(245,158,11,0.35); padding:10px 14px; border-radius:8px; margin-top:10px; font-size:0.86rem;';
-        banner.innerHTML = `<div>⚠️ ${escapeHtml(data.commit_error || (isEn ? 'Execution completed, but session state could not be saved.' : '计算已完成，但状态持久化失败（未提交到本地会话树）。'))}</div>`;
+        const resultKey = data.can_retry_commit && data.run_id && window.chatSessionId ? 'ui.result_waiting' : 'ui.result_rejected';
+        banner.innerHTML = `<div data-i18n="${resultKey}">${t(resultKey)}</div>`;
         if (data.can_retry_commit && data.run_id && window.chatSessionId) {
           const btnRow = document.createElement('div');
           btnRow.style.cssText = 'display:flex; gap:8px; margin-top:8px; flex-wrap:wrap;';
@@ -11698,12 +11776,14 @@ document.addEventListener('DOMContentLoaded', async () => {
           retryBtn.type = 'button';
           retryBtn.className = 'chat-action-btn';
           retryBtn.style.cssText = 'padding:4px 10px;';
-          retryBtn.textContent = isEn ? 'Retry Save' : '重试提交状态';
+          retryBtn.dataset.i18n = 'ui.retry_commit';
+          retryBtn.textContent = t('ui.retry_commit');
           const abandonBtn = document.createElement('button');
           abandonBtn.type = 'button';
           abandonBtn.className = 'chat-action-btn';
           abandonBtn.style.cssText = 'padding:4px 10px; color:#ef4444;';
-          abandonBtn.textContent = isEn ? 'Abandon Result' : '放弃此结果';
+          abandonBtn.dataset.i18n = 'ui.discard';
+          abandonBtn.textContent = t('ui.discard');
           retryBtn.onclick = async () => {
             retryBtn.disabled = true;
             abandonBtn.disabled = true;
@@ -11790,7 +11870,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             if (abRes?.ok) {
               banner.remove();
               if (!abRes.alreadyCommitted && respEl) {
-                respEl.innerHTML = `<div class="dag-execution-error-banner" style="color:#6b7280; background:rgba(107,114,128,0.1); border:1px solid rgba(107,114,128,0.3); padding:10px 14px; border-radius:8px; margin-top:8px; font-size:0.86rem;">ℹ️ ${isEn ? 'Pending result abandoned. Restored to previous saved commit.' : '已放弃未保存结果，已回滚至上一成功基线。'}</div>`;
+                respEl.innerHTML = `<div class="dag-execution-error-banner"><span data-i18n="ui.result_abandoned">${t('ui.result_abandoned')}</span></div>`;
               }
             } else {
               retryBtn.disabled = false;
@@ -11894,13 +11974,14 @@ document.addEventListener('DOMContentLoaded', async () => {
       streamingTextBuffers.delete(assistantId);
 
       const isEn = (typeof getLocale === 'function' ? getLocale() : 'zh') === 'en';
-      const errText = data.error || (isEn ? 'Workflow execution interrupted' : '工作流执行异常中断');
-      if (respEl) {
-        respEl.innerHTML = `<div class="dag-execution-error-banner" style="color:#ef4444; background:rgba(239,68,68,0.1); border:1px solid rgba(239,68,68,0.3); padding:10px 14px; border-radius:8px; margin-top:8px; font-size:0.88rem;">
-          <div style="font-weight:600; margin-bottom:4px;">⚠️ ${isEn ? 'Task Interrupted' : '任务执行中断'}</div>
-          <div>${escapeHtml(errText)}</div>
-        </div>`;
-      }
+      markRoutingFailed(currentActiveRunId);
+      const publicError = String(data.error || '');
+      const detailKey = data.incomplete === true ? 'ui.incomplete'
+        : publicError === '会话执行占用已失效，请重试。' ? 'ui.expired'
+        : publicError.includes('在流式输出中途连接中断') ? 'ui.stream'
+        : publicError.includes('未能取得有效结果。候选模型') ? 'ui.pool'
+        : canRetryFailedCanvas() ? 'ui.resume' : 'ui.unavailable';
+      showRunFailure(respEl, detailKey);
       // Remove running spinner from any active node card and mark as error
       document.querySelectorAll('.dag-node-card.running, .dag-node-card.is-parallel-running').forEach(card => {
         card.classList.remove('running', 'is-parallel-running');
@@ -11915,7 +11996,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         const runningBadge = stepsContainer.querySelector('.assistant-step-badge.running');
         if (runningBadge) {
           runningBadge.className = 'assistant-step-badge error';
-          runningBadge.innerHTML = `<span style="color:#ef4444">⚠️</span> <span style="color:#ef4444">${isEn ? 'Aborted' : '执行中断'}</span>`;
+          runningBadge.innerHTML = `<span style="color:#ef4444">⚠️</span> <span style="color:#ef4444" data-i18n="ui.aborted">${t('ui.aborted')}</span>`;
         }
       }
     }
@@ -11933,6 +12014,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     const macroDropdown = document.getElementById('macro-dropdown');
     if (macroDropdown && !e.target.closest('#macro-capsule-btn') && !e.target.closest('#macro-dropdown')) {
       macroDropdown.style.display = 'none';
+      document.getElementById('macro-capsule-btn')?.setAttribute('aria-expanded', 'false');
     }
     const inspector = document.getElementById('node-inspector-popover');
     if (inspector && !e.target.closest('#node-inspector-popover') && !e.target.closest('.dag-node-card')) {
@@ -12070,6 +12152,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       }, 200);
     };
     tabBtnStream.onclick = () => {
+      tabBtnStream.querySelector('.run-alert')?.remove();
       tabBtnStream.classList.add('active');
       tabBtnCanvas.classList.remove('active');
       streamPane?.classList.add('tab-active');
@@ -12127,7 +12210,24 @@ document.addEventListener('DOMContentLoaded', async () => {
     updateLangDisplay(savedLang);
     updateStyleDisplay(savedStyle);
 
-    // Toggle popover visibility
+    const positionMenu = () => {
+      if (settingsMenu.style.display !== 'flex') return;
+      const right = popoverWrapper.getBoundingClientRect().right;
+      const offset = Math.max(0, settingsMenu.offsetWidth + 10 - right);
+      settingsMenu.style.setProperty('--prefs-right', -offset + 'px');
+    };
+    window.addEventListener('resize', positionMenu);
+    settingsMenu.querySelectorAll('.select-trigger,.select-option').forEach(control => {
+      control.setAttribute('role', 'button');
+      control.tabIndex = 0;
+      control.onkeydown = activateControl;
+    });
+    popoverWrapper.addEventListener('keydown', event => {
+      if (event.key !== 'Escape') return;
+      settingsMenu.style.display = 'none';
+      settingsBtn.classList.remove('active');
+      settingsBtn.focus();
+    });
     settingsBtn.addEventListener('click', (e) => {
       e.stopPropagation();
       const isVisible = settingsMenu.style.display !== 'none';
@@ -12136,6 +12236,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         settingsBtn.classList.remove('active');
       } else {
         settingsMenu.style.display = 'flex';
+        positionMenu();
         settingsBtn.classList.add('active');
       }
       if (langOptions) langOptions.style.display = 'none';
@@ -12209,6 +12310,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     const btn = document.getElementById('local-inference-toggle-btn');
     if (!btn) return;
     const isEn = (typeof getLocale === 'function' ? getLocale() : 'zh') === 'en';
+    btn.setAttribute('aria-pressed', String(!window.disableLocalInference));
     const enabledSvg = btn.querySelector('.icon-local-enabled');
     const disabledSvg = btn.querySelector('.icon-local-disabled');
 
@@ -12273,20 +12375,25 @@ document.addEventListener('DOMContentLoaded', async () => {
 
       if (!targetText || targetText.startsWith('⚡ NanoMesh 调度执行中') || targetText.startsWith('⚡ NanoMesh Orchestrating')) return;
 
-      const isEn = getLocale() === 'en';
+      const setCopyLabel = key => {
+        const label = copyBtn.querySelector('.btn-text');
+        if (label) {
+          label.dataset.i18n = key;
+          label.textContent = t(key);
+        }
+      };
       const onCopied = () => {
         const copyIcon = copyBtn.querySelector('.copy-icon');
         const checkIcon = copyBtn.querySelector('.check-icon');
-        const btnText = copyBtn.querySelector('.btn-text');
         if (copyIcon && checkIcon) {
           copyIcon.style.display = 'none';
           checkIcon.style.display = 'block';
-          if (btnText) btnText.textContent = isEn ? 'Copied' : '已复制';
+          setCopyLabel('chat.copied');
           copyBtn.classList.add('copied');
           setTimeout(() => {
             copyIcon.style.display = 'block';
             checkIcon.style.display = 'none';
-            if (btnText) btnText.textContent = isEn ? 'Copy' : '复制';
+            setCopyLabel('chat.copy');
             copyBtn.classList.remove('copied');
           }, 1500);
         }
@@ -12312,12 +12419,13 @@ document.addEventListener('DOMContentLoaded', async () => {
     ta.focus();
     ta.select();
     try {
-      document.execCommand('copy');
-      if (cb) cb();
-    } catch (err) {
-      console.error('Fallback copy failed', err);
+      if (document.execCommand('copy')) cb();
+      else localToast(t('chat.copy_failed'));
+    } catch {
+      localToast(t('chat.copy_failed'));
+    } finally {
+      ta.remove();
     }
-    document.body.removeChild(ta);
   }
 
   // Bind Send button & Enter key (with Button Morphing operational closure)
@@ -12396,9 +12504,17 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   // The language button is usable while the login check is still pending.
   refreshWorkflowLocale = () => {
+    document.querySelectorAll('.arb-text[data-arb-status]').forEach(el => {
+      setRouteLabel(el, el.dataset.arbStatus, Number(el.dataset.measuredMs));
+    });
+    document.querySelectorAll('.intent-telemetry-pill[data-intent]').forEach(el => {
+      el.textContent = getCompactIntentName(el.dataset.intent, getLocale() === 'en');
+    });
     workspaceView.sync(window.historyAccountId ? window.gitState : null, getWorkspaceSyncOptions());
     updateRerouteButtonState();
     renderMacroRoute();
+    if (window.historyAccountId) renderHistoryList();
+    if (selectedFiles.length) renderFileChips();
     if (window.lastDagNodesToRender) {
       renderDagNodesWithAnchors(window.lastDagNodesToRender, window.lastDagOptions || {});
     } else {

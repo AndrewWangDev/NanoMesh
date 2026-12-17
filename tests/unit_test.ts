@@ -4042,6 +4042,16 @@ async function runUnitTests() {
 
   const windowListeners = new Map<string, () => void>();
   let testLocale = "zh";
+  const uiTranslations = vm.runInNewContext(
+    fs.readFileSync(path.resolve("public/i18n.js"), "utf8").replace(/^export /gm, "") +
+      "\ntranslations;",
+    { window: {} }
+  ) as Record<string, Record<string, string>>;
+  assert.deepEqual(Object.keys(uiTranslations.zh).sort(), Object.keys(uiTranslations.en).sort());
+  for (const [key, message] of Object.entries(uiTranslations.zh)) {
+    const placeholders = (value: string) => (value.match(/\{\w+\}/g) || []).sort();
+    assert.deepEqual(placeholders(message), placeholders(uiTranslations.en[key]), key);
+  }
   const changeTestLocale = (locale: string) => {
     testLocale = locale;
     windowListeners.get("nanomesh-locale-changed")!();
@@ -4114,6 +4124,7 @@ async function runUnitTests() {
     cancelAnimationFrame: () => {},
     escapeHtml: (s: string) => String(s || ""),
     t: (k: string, args?: { n: number }) => {
+      if (k.startsWith("ui.")) return uiTranslations[testLocale][k] ?? k;
       if (k === "dag.route_label") return testLocale === "en" ? "Route:" : "当前路由:";
       if (k === "chat.estCost") return `${testLocale === "en" ? "Est" : "预估"}: ~${args?.n} ⚡`;
       return k;
@@ -5945,6 +5956,7 @@ async function runUnitTests() {
   const tailButtons: string[] = [];
   const tailElements: any[] = [];
   const tailElement = () => ({
+    dataset: {},
     style: {},
     textContent: "",
     appendChild(child: { textContent?: string }) {
@@ -5953,11 +5965,12 @@ async function runUnitTests() {
     querySelector: () => null
   });
   const tailResponses = [
-    { status: 503, body: {} },
+    { status: 503, body: { message: "internal_save_error" } },
     { status: 503, body: { awaiting_commit: true, can_retry_commit: true } }
   ];
   await vm.runInNewContext(tailCommitScript, {
     window: { chatSessionId: "tail-session" },
+    t: (key: string) => uiTranslations.en[key],
     fetch: async () => {
       const response = tailResponses.shift()!;
       return { ok: false, status: response.status, json: async () => response.body };
@@ -5979,6 +5992,9 @@ async function runUnitTests() {
     escapeHtml: (value: string) => value,
     resolve: () => {}
   });
+  const pendingBanner = tailElements.find((el) => el.className === "dag-execution-error-banner");
+  assert.ok(pendingBanner.innerHTML.includes(uiTranslations.en["ui.result_waiting"]));
+  assert.ok(!pendingBanner.innerHTML.includes("internal_save_error"));
   assert.ok(tailButtons.includes("Retry Commit"));
   assert.ok(!tailButtons.includes("Abandon Result"));
   await tailElements.find((el) => el.textContent === "Retry Commit").onclick();
