@@ -210,8 +210,12 @@ export async function handleSaveHistory(request: Request, env: Env): Promise<Res
     const legacyMatch =
       " FROM json_each(CASE WHEN json_valid(s.rounds_json) THEN s.rounds_json ELSE '[]' END) legacy" +
       " WHERE json_extract(CASE WHEN legacy.type = 'object' THEN legacy.value END, '$.runId') = ?3";
+    // Legacy display records may have no plan. A known run can only be saved to its own session.
+    const matchesSession = (param: "?3" | "?9") =>
+      `NOT EXISTS (SELECT 1 FROM dag_run_plans WHERE user_id = ?1 AND run_id = ${param} AND session_id <> ?2)`;
     const result = await env.DB.batch<{
       deleted: number;
+      matches_session: number;
       present: number;
       content_hash: string | null;
       legacy_round: string | null;
@@ -220,14 +224,18 @@ export async function handleSaveHistory(request: Request, env: Env): Promise<Res
         "INSERT INTO user_chat_sessions (user_id, session_id, trace_id, title, cost, duration, nodes_count, cached, rounds_json)" +
           " SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, '[]' WHERE " +
           live +
+          " AND " +
+          matchesSession("?9") +
           " AND (SELECT COUNT(*) FROM user_chat_sessions WHERE user_id = ?1) < 200" +
           " ON CONFLICT(user_id, session_id) DO NOTHING"
-      ).bind(userId, sessionId, traceId, title, cost, duration, nodesCount, cached),
+      ).bind(userId, sessionId, traceId, title, cost, duration, nodesCount, cached, runId),
       env.DB.prepare(
         "INSERT INTO user_chat_history_runs (user_id, session_id, run_id, round_json, content_hash, round_index, revision)" +
           " SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7 FROM user_chat_sessions s" +
           " WHERE s.user_id = ?1 AND s.session_id = ?2 AND " +
           live +
+          " AND " +
+          matchesSession("?3") +
           " AND NOT EXISTS (SELECT 1" +
           legacyMatch +
           ")" +
@@ -248,6 +256,8 @@ export async function handleSaveHistory(request: Request, env: Env): Promise<Res
       env.DB.prepare(
         "SELECT EXISTS(SELECT 1 FROM chat_session_states WHERE user_id = ?1 AND session_id = ?2 AND deleted_at IS NOT NULL) AS deleted," +
           " EXISTS(SELECT 1 FROM user_chat_sessions WHERE user_id = ?1 AND session_id = ?2) AS present," +
+          matchesSession("?3") +
+          " AS matches_session," +
           " (SELECT content_hash FROM user_chat_history_runs WHERE user_id = ?1 AND session_id = ?2 AND run_id = ?3) AS content_hash," +
           " (SELECT (SELECT legacy.value" +
           legacyMatch +
@@ -258,6 +268,8 @@ export async function handleSaveHistory(request: Request, env: Env): Promise<Res
     const outcome = result[3].results?.[0];
     if (!outcome) throw new Error("Missing history write outcome");
     if (outcome.deleted) return historyResponse({ error: "session_deleted" }, 410);
+    if (!outcome.matches_session)
+      return historyResponse({ error: "history_run_conflict", sessionId, runId }, 409);
     if (!outcome.present) return historyResponse({ error: "history_session_limit_exceeded" }, 429);
     const savedHash =
       outcome.content_hash ??

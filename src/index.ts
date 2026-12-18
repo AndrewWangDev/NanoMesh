@@ -16,6 +16,7 @@ import {
 } from "./api/auth";
 import { getSession } from "./auth/middleware";
 import { retryPendingBillingSettlements, sweepPendingR2Cleanups } from "./api/session";
+import { HANDOVER_KEY_MEDIA } from "./orchestration/slicing";
 import { isExactJsonContentType, safeDecodeURIComponent } from "./lib/utils";
 
 function getCorsHeaders(env: Env) {
@@ -729,7 +730,29 @@ export default {
                    SELECT 1 FROM chat_session_states s
                    WHERE s.user_id = a.user_id AND s.session_id = a.session_id
                      AND s.deleted_at IS NULL AND s.occupancy_phase IS NOT NULL
-                     AND (s.lock_expires_at IS NULL OR datetime(s.lock_expires_at) > datetime('now'))
+                     AND (s.lock_expires_at IS NULL OR datetime(s.lock_expires_at) > datetime('now')
+                       OR (s.occupancy_phase = 'AWAITING_COMMIT' AND EXISTS (
+                         SELECT 1 FROM dag_run_plans p
+                         WHERE p.user_id = s.user_id AND p.session_id = s.session_id
+                           AND p.run_id = s.active_run_id AND p.commit_state = 'PENDING'
+                           AND (
+                             a.browser_run_id = p.run_id
+                             OR EXISTS (
+                               SELECT 1 FROM json_each(p.resolved_envelope_json, '$.assets_manifest') f
+                               WHERE json_extract(f.value, '$.asset_id') = a.asset_id
+                             )
+                             OR EXISTS (
+                               SELECT 1 FROM json_each(p.tail_result_json, '$.generatedMedia') m
+                               WHERE json_extract(m.value, '$.asset_id') = a.asset_id
+                                 AND json_extract(m.value, '$.r2_key') = a.r2_key
+                             )
+                             OR EXISTS (
+                               SELECT 1 FROM json_each(json_extract(p.step_outputs_json, '$.${HANDOVER_KEY_MEDIA}')) m
+                               WHERE json_extract(m.value, '$.asset_id') = a.asset_id
+                                 AND json_extract(m.value, '$.r2_key') = a.r2_key
+                             )
+                           )
+                       )))
                  )))`
             )
               .bind(...keys, ...keys)

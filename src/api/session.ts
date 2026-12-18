@@ -105,6 +105,7 @@ export type CommitTurnResult =
         | "session_deleted"
         | "already_taken_over"
         | "conflicting_payload"
+        | "asset_unavailable"
         | "invalid_credentials"
         | "storage_error";
       retryable: boolean;
@@ -895,7 +896,8 @@ export async function ensureActiveSessionState(
 export async function loadAuthoritativeSessionState(
   env: Env,
   userId: string,
-  sessionId: string
+  sessionId: string,
+  lookupPendingRunId?: string
 ): Promise<AuthoritativeSessionSnapshot> {
   if (!env?.DB || !sessionId || !userId) {
     throw new StorageUnavailableError();
@@ -921,8 +923,14 @@ export async function loadAuthoritativeSessionState(
   const activeBranchId = stateRow?.active_branch_id || "main";
   const version = Number(stateRow?.version || 1);
   const lockActive = isOccupancyLockActive(stateRow?.occupancy_phase, stateRow?.lock_expires_at);
+  // Only the exact result lookup may see an expired, still committable run.
+  // Ordinary state reads and lock acquisition retain the original lease semantics.
+  const lateCommit =
+    !!lookupPendingRunId &&
+    stateRow?.active_run_id === lookupPendingRunId &&
+    stateRow.occupancy_phase === "AWAITING_COMMIT";
   const occupancyPhase: "EXECUTING" | "AWAITING_COMMIT" | null =
-    lockActive &&
+    (lockActive || lateCommit) &&
     (stateRow?.occupancy_phase === "EXECUTING" || stateRow?.occupancy_phase === "AWAITING_COMMIT")
       ? stateRow.occupancy_phase
       : null;
@@ -2674,6 +2682,7 @@ export async function commitAuthoritativeSessionTurn(
     generatedMedia: MediaArtifact[];
     perceptualCacheUpdates: PerceptualCacheEntry[];
     authMode: "cloud" | "browser_tail";
+    verifyStagedMedia?: boolean;
     clientCommitToken?: string;
     serverTrustedGeneratedMedia?: MediaArtifact[];
     serverTrustedPerceptualUpdates?: PerceptualCacheEntry[];
@@ -2734,7 +2743,7 @@ export async function commitAuthoritativeSessionTurn(
     }
 
     const planRow = await env.DB.prepare(
-      `SELECT commit_state, exec_owner, client_commit_nonce_hash, tail_result_hash,
+      `SELECT commit_state, status, exec_owner, client_commit_nonce_hash, tail_result_hash,
               is_rerun, base_commit_id, expected_parent_commit_id, expected_base_revision
        FROM dag_run_plans
        WHERE user_id = ? AND run_id = ? AND session_id = ?`
@@ -2804,6 +2813,27 @@ export async function commitAuthoritativeSessionTurn(
       params.authMode === "cloud"
         ? params.generatedMedia || []
         : params.serverTrustedGeneratedMedia || [];
+    // A late retry can outlive an object. Read only one byte before promoting any assets.
+    // R2 exceptions take the existing retryable storage_error path.
+    if (params.verifyStagedMedia || planRow.status === "AWAITING_COMMIT") {
+      for (const media of generatedMedia) {
+        const object = media.r2_key
+          ? await env.R2.get(media.r2_key, { range: { offset: 0, length: 1 } })
+          : null;
+        if (
+          !object ||
+          !(await object.arrayBuffer()).byteLength ||
+          (media.file_size > 0 && object.size !== media.file_size)
+        ) {
+          return {
+            ok: false,
+            code: "asset_unavailable",
+            retryable: false,
+            message: "生成的媒体文件已不可用，无法保存本次结果。"
+          };
+        }
+      }
+    }
     const tailPayloadJson = JSON.stringify({
       finalOutput,
       generatedMedia: params.generatedMedia || [],
@@ -3820,7 +3850,12 @@ export async function handleGetSessionRunResult(
         handover_media: string | null;
       }>();
     let run = await readRun();
-    let snapshot = await loadAuthoritativeSessionState(env, session.userId, cleanId);
+    let snapshot = await loadAuthoritativeSessionState(
+      env,
+      session.userId,
+      cleanId,
+      run?.commit_state === "PENDING" ? run.run_id : undefined
+    );
     if ((!run || run.commit_state === "PENDING") && !snapshot.active_run_id) {
       // The lease can disappear between the two reads when the run commits.
       run = await readRun();
@@ -4236,6 +4271,7 @@ export async function handleCommitRetrySessionTurn(
       envelope: plan.resolvedEnvelope,
       dag: plan.dag,
       finalOutput: String(plan.tailResultJson.finalOutput || ""),
+      verifyStagedMedia: true,
       generatedMedia: Array.isArray(plan.tailResultJson.generatedMedia)
         ? plan.tailResultJson.generatedMedia
         : [],

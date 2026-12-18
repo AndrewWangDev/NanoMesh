@@ -1061,6 +1061,8 @@ document.addEventListener('DOMContentLoaded', async () => {
   const initialLocale = getLocale();
   let refreshWorkflowLocale;
   let historyFetchSeq = 0;
+  const firstRunChecks = new Map();
+  let firstRunLoginEntries = [];
   let historyListStatus = null;
   const historyUpdates = new Map();
   const historyUpdateKey = (account, session) => JSON.stringify([account, session]);
@@ -1225,6 +1227,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       }
 
       // Restore persistent chat history from cloud D1 and trigger immediate notification fetch
+      firstRunLoginEntries = firstRuns(user.user_id);
       if (typeof fetchCloudHistory === 'function') {
         fetchCloudHistory();
       }
@@ -2268,7 +2271,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     syncLegacyGlobalsFromGitState();
   }
 
-  function hydrateGitStateFromServer(serverSnap) {
+  function hydrateGitStateFromServer(serverSnap, { preserveCanvasRevision = false } = {}) {
     if (!serverSnap || typeof serverSnap !== 'object') return false;
     const hasData =
       (serverSnap.commit_order && serverSnap.commit_order.length > 0) ||
@@ -2343,11 +2346,19 @@ document.addEventListener('DOMContentLoaded', async () => {
     } else if (serverSnap.occupancy_phase !== 'AWAITING_COMMIT' && serverSnap.occupancy_phase !== 'EXECUTING') {
       window.chatRoundIndex = 0;
     }
-    if (window._currentRoundFrozenInput && activeHeadCommit) {
-      window._currentRoundFrozenInput.baseRunId = activeHeadId;
-      window._currentRoundFrozenInput.committedRevision = Number(activeHeadCommit.revision || 1);
-      window._currentRoundFrozenInput.revision = window._currentRoundFrozenInput.committedRevision;
-      window._currentRoundFrozenInput.candidateRevision = null;
+    const input = window._currentRoundFrozenInput;
+    // A failed new question can be retried as a new run. It has no committed base to refresh.
+    const frozen = input?.failedAssistantId && !input.baseRunId ? null : input;
+    if (frozen && activeHeadCommit && (frozen.baseRunId !== activeHeadId ||
+        (preserveCanvasRevision && Number(frozen.committedRevision) !== Number(activeHeadCommit.revision || 1)))) {
+      // A newer branch head supplies follow-up context, never the identity of another canvas.
+      frozen.readOnly = true;
+      window.pendingModifiedRoleIds?.clear();
+      renderMacroRoute();
+    } else if (frozen && activeHeadCommit) {
+      frozen.committedRevision = Number(activeHeadCommit.revision || 1);
+      frozen.revision = frozen.committedRevision;
+      frozen.candidateRevision = null;
       const headRound = Number(activeHeadCommit.round_index);
       if (Number.isFinite(headRound) && headRound > 0) {
         window._currentRoundFrozenInput.roundIndex = Math.floor(headRound);
@@ -2358,18 +2369,19 @@ document.addEventListener('DOMContentLoaded', async () => {
       if (typeof document !== 'undefined') {
         const flowEl = document.getElementById('messages-flow');
         if (flowEl && !flowEl.querySelector('.dag-awaiting-commit-recovery-banner')) {
-          const isEn = (typeof getLocale === 'function' ? getLocale() : 'zh') === 'en';
           const banner = document.createElement('div');
           banner.className = 'dag-execution-error-banner dag-awaiting-commit-recovery-banner';
           banner.style.cssText = 'color:#f59e0b; background:rgba(245,158,11,0.1); border:1px solid rgba(245,158,11,0.35); padding:10px 14px; border-radius:8px; margin-top:10px; font-size:0.86rem;';
-          banner.innerHTML = `<div>⚠️ ${isEn ? 'This session has a pending un-saved result from a previous run. Retry save or abandon before continuing.' : '检测到上一轮有未保存完成的待确认结果，请先重试提交状态或点击放弃后再继续对话。'}</div>`;
+          const messageKey = serverSnap.awaiting_commit.can_retry_commit ? 'ui.result_waiting' :
+            (serverSnap.awaiting_commit.exec_owner === 'BROWSER_TAIL' ? 'ui.pending_browser' : 'ui.pending_unavailable');
+          banner.innerHTML = `<div data-i18n="${messageKey}">${t(messageKey)}</div>`;
           const btnRow = document.createElement('div');
           btnRow.style.cssText = 'display:flex; gap:8px; margin-top:8px; flex-wrap:wrap;';
           const pendingRunId = serverSnap.awaiting_commit.run_id;
           banner.dataset.runId = pendingRunId;
           const sessionId = window.chatSessionId;
           const accountId = window.historyAccountId;
-          const matchesSession = () => window.chatSessionId === sessionId && window.historyAccountId === accountId;
+          const matchesSession = captureCommitScope().current;
           if (serverSnap.awaiting_commit.can_retry_commit && window.chatSessionId) {
             const retryBtn = document.createElement('button');
             retryBtn.type = 'button';
@@ -2387,7 +2399,14 @@ document.addEventListener('DOMContentLoaded', async () => {
                   headers: { 'Content-Type': 'application/json' },
                   body: JSON.stringify({ run_id: pendingRunId })
                 });
-                if (!r.ok || !matchesSession() || window._awaitingCommitMeta?.run_id !== pendingRunId) return;
+                if (!matchesSession() || window._awaitingCommitMeta?.run_id !== pendingRunId) return;
+                if (!r.ok) {
+                  const error = await r.json().catch(() => null);
+                  if (!matchesSession() || window._awaitingCommitMeta?.run_id !== pendingRunId) return;
+                  if (error?.error === 'asset_unavailable') rejectUnavailableMedia(banner, pendingRunId);
+                  else localToast(t('ui.check_pending_failed'), 'warning');
+                  return;
+                }
                 isAwaitingRunResult = true;
                 setAwaitingCommitResolutionState(false);
                 banner.remove();
@@ -2556,7 +2575,34 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
   }
 
+  function rejectUnavailableMedia(banner, runId) {
+    if (!runId || window._awaitingCommitMeta?.run_id !== runId) return;
+    if (activeRunLookup?.runId === runId) {
+      activeRunLookup = null;
+      isAwaitingRunResult = false;
+      document.getElementById('response-text-' + currentActiveAssistantId)?.replaceChildren();
+    }
+    rollbackTurnToPreFlight({ restoreFrozenInput: true });
+    setAwaitingCommitResolutionState(false);
+    clearFirstRun(window.historyAccountId, window.chatSessionId, runId);
+    banner.classList.remove('dag-awaiting-commit-recovery-banner');
+    banner.dataset.i18n = 'ui.asset_unavailable';
+    banner.textContent = t('ui.asset_unavailable');
+  }
+
+  function captureCommitScope() {
+    const accountId = window.historyAccountId;
+    const sessionId = window.chatSessionId;
+    const generation = historyOpenRequest;
+    return {
+      accountId, sessionId,
+      current: () => accountId === window.historyAccountId && sessionId === window.chatSessionId &&
+        generation === historyOpenRequest
+    };
+  }
+
   async function abandonPendingCommit(runId) {
+    const scope = captureCommitScope();
     const isEn = (typeof getLocale === 'function' ? getLocale() : 'zh') === 'en';
     const targetRunId = runId || window._awaitingCommitMeta?.run_id || window._activeServerRunId || '';
     if (!window.chatSessionId || !targetRunId) {
@@ -2570,6 +2616,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       body: JSON.stringify({ run_id: targetRunId })
     });
     const body = await res.json().catch(() => ({}));
+    if (!scope.current()) return { ok: false };
     if (res.status === 409 && body.error === 'already_committed' && body.authoritative_git_state) {
       setAwaitingCommitResolutionState(false);
       window._isCurrentTurnRolledBack = false;
@@ -2589,6 +2636,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       hydrateGitStateFromServer(body.authoritative_git_state);
     }
     localToast(isEn ? 'Pending result abandoned and restored to last saved revision.' : '已放弃未保存结果，并恢复到上一成功基线。', 'info');
+    clearFirstRun(scope.accountId, scope.sessionId, targetRunId);
     return { ok: true };
   }
 
@@ -2714,6 +2762,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     // 10. Reset runtime session states for a fresh round
     window.chatSessionId = crypto.randomUUID();
+    window._currentRoundFrozenInput = null;
     window.chatRoundIndex = 0;
     window._activeRequestRoundIndex = null;
     window.lastRoundSummary = '';
@@ -2866,6 +2915,54 @@ document.addEventListener('DOMContentLoaded', async () => {
     return keys;
   }
 
+  // Only identifiers survive a reload. The authenticated result endpoint supplies the content.
+  function firstRunPrefix(accountId, sessionId = '') {
+    return 'nanomesh_first_run:' + encodeURIComponent(accountId) + ':' +
+      (sessionId ? encodeURIComponent(sessionId) + ':' : '');
+  }
+
+  function firstRuns(accountId, sessionId) {
+    if (!accountId || accountId !== window.historyAccountId) return [];
+    try {
+      return historyRunKeys(firstRunPrefix(accountId, sessionId)).flatMap(key => {
+        try {
+          const raw = localStorage.getItem(key);
+          const entry = JSON.parse(raw);
+          if (typeof entry?.sessionId !== 'string' || !entry.sessionId ||
+              typeof entry.clientOpId !== 'string' || !entry.clientOpId ||
+              (entry.runId !== undefined && typeof entry.runId !== 'string') ||
+              key !== firstRunPrefix(accountId, entry.sessionId) + encodeURIComponent(entry.clientOpId)) return [];
+          return [{ ...entry, key, raw, accountId }];
+        } catch { return []; }
+      });
+    } catch { return []; }
+  }
+
+  function trackFirstRun({ accountId, sessionId, clientOpId }, runId) {
+    if (!accountId || accountId !== window.historyAccountId || !sessionId || !clientOpId) return;
+    const key = firstRunPrefix(accountId, sessionId) + encodeURIComponent(clientOpId);
+    try {
+      if (runId && !localStorage.getItem(key)) return;
+      localStorage.setItem(key, JSON.stringify({ sessionId, clientOpId, runId }));
+    } catch {
+      if (!runId) localToast(t('history.recovery_storage'), 'warning');
+    }
+  }
+
+  function clearFirstRun(accountId, sessionId, runId, clientOpId) {
+    if (!sessionId || (!runId && !clientOpId)) return;
+    for (const item of firstRuns(accountId, sessionId)) {
+      if (runId ? item.runId !== runId : item.clientOpId !== clientOpId) continue;
+      try {
+        if (localStorage.getItem(item.key) === item.raw) {
+          localStorage.removeItem(item.key);
+          firstRunChecks.delete(item.key);
+          if (document.querySelector('.first-run-recovery')) renderHistoryList();
+        }
+      } catch { /* The next authenticated lookup can reconcile this entry. */ }
+    }
+  }
+
   function readPendingHistoryRuns(accountId, sessionId) {
     if (!accountId) return [];
     const prefix = historyRunPrefix(accountId, sessionId);
@@ -2920,6 +3017,21 @@ document.addEventListener('DOMContentLoaded', async () => {
     }));
   }
 
+  function historyHead(snapshot) {
+    const id = snapshot?.branches?.[snapshot.active_branch_id]?.head_commit_id ||
+      snapshot?.commit_order?.at(-1);
+    if (!id) return null;
+    const commit = snapshot.commits?.[id];
+    return { id, commit, revision: Number(commit?.revision || 1) };
+  }
+
+  function matchesHistoryHead(round, head) {
+    return !!head?.commit && !!round.runId && !round.legacyDisplayOnly &&
+      (round.baseRunId || round.runId) === head.id &&
+      Number(round.revision || 1) === head.revision &&
+      (head.revision === 1 ? round.runId === head.id : round.runId !== head.id);
+  }
+
   async function openHistoryConversation(record) {
     if (window.isWorkflowExecuting) return;
     const accountId = window.historyAccountId;
@@ -2936,7 +3048,26 @@ document.addEventListener('DOMContentLoaded', async () => {
     const pending = readPendingHistoryRuns(accountId, sessionId);
     const cachedCloud = pending.filter(item => item.conflictingCloudRound).map(item => item.conflictingCloudRound);
     const cloudRounds = [...(Array.isArray(page?.rounds) ? page.rounds : []), ...cachedCloud];
-    const rounds = mergeHistoryRounds(page?.rounds, [...cachedCloud, ...(record.rounds || []), ...pending.map(item => item.round)]);
+    let rounds = mergeHistoryRounds(page?.rounds, [...cachedCloud, ...(record.rounds || []), ...pending.map(item => item.round)]);
+    const head = historyHead(snapshot);
+    // Only revision 1 has a known run ID when its display record is missing.
+    if (head?.revision === 1 && !rounds.some(r => r.runId === head.id)) {
+      const result = await fetch('/api/session/' + encodeURIComponent(sessionId) +
+        '/run-result?runId=' + encodeURIComponent(head.id))
+        .then(res => res.ok ? res.json() : null).catch(() => null);
+      if (requestId !== historyOpenRequest || accountId !== window.historyAccountId ||
+          previousSessionId !== window.chatSessionId || window.isWorkflowExecuting) return;
+      if (result?.status === 'committed' && result.run_id === head.id &&
+          result.base_run_id === head.id && result.revision === 1 && typeof result.final_output === 'string') {
+        rounds = mergeHistoryRounds(rounds, [{
+          runId: result.run_id, baseRunId: head.id, revision: 1, roundIndex: result.round_index,
+          userPrompt: result.user_prompt ?? head.commit?.user_prompt ?? '',
+          assistantOutput: sanitizePromptLeakage(result.final_output),
+          generatedImageIds: (result.generated_media || []).filter(a => a.modality === 'image').map(a => a.asset_id),
+          nodes: []
+        }]);
+      }
+    }
     restoreConversationFromHistory({ ...record, rounds }, snapshot, page ? page.nextBefore : false, pending, cloudRounds);
     for (const item of pending.filter(entry => entry.historyConflict)) {
       const button = document.createElement('button');
@@ -3066,6 +3197,79 @@ document.addEventListener('DOMContentLoaded', async () => {
     };
   }
 
+  async function recoverFirstRuns(accountId, entries = firstRuns(accountId)) {
+    for (const entry of entries) {
+      if (accountId !== window.historyAccountId) break;
+      await checkFirstRun(entry);
+    }
+  }
+
+  async function checkFirstRun(entry, open = false) {
+    const { accountId, sessionId, clientOpId, runId, key, raw } = entry;
+    const scope = captureCommitScope();
+    const current = () => firstRuns(accountId, sessionId).some(item => item.key === key && item.raw === raw);
+    if (firstRunChecks.get(key) === 'loading' || !current()) return;
+    if (open && window.isWorkflowExecuting) {
+      localToast(t('ui.deleting_busy'), 'info');
+      return;
+    }
+    firstRunChecks.set(key, 'loading');
+    let status = 'check';
+    try {
+      const query = new URLSearchParams(runId ? { runId } : { clientOpId });
+      const res = await fetch('/api/session/' + encodeURIComponent(sessionId) + '/run-result?' + query);
+      const result = res.status === 410 ? { status: 'failed' } : res.ok ? await res.json() : null;
+      if (!current() || !result || (result.state?.session_id && result.state.session_id !== sessionId) ||
+          (runId && result.run_id && result.run_id !== runId)) return;
+      if (result.status === 'failed') {
+        clearFirstRun(accountId, sessionId, null, clientOpId);
+        return;
+      }
+      if (!result.run_id || !result.state) return;
+      const canOpen = () => open && scope.current() && !window.isWorkflowExecuting;
+      if (result.status === 'pending') {
+        if (result.state.occupancy_phase === 'AWAITING_COMMIT' &&
+            result.state.awaiting_commit?.run_id === result.run_id) {
+          status = 'pending';
+          if (canOpen()) {
+            historyOpenRequest++;
+            restoreConversationFromHistory({ sessionId, id: sessionId, rounds: [] }, result.state, null, [], []);
+          }
+        }
+      } else if (result.status === 'committed' && typeof result.final_output === 'string' &&
+          result.base_run_id === result.run_id && Number(result.revision) === 1) {
+        const commit = result.state.commits?.[result.run_id];
+        if (!commit) return;
+        const local = readPendingHistoryRuns(accountId, sessionId).find(item => item.round.runId === result.run_id);
+        const round = local?.round || {
+          runId: result.run_id, baseRunId: result.run_id, revision: 1, roundIndex: result.round_index,
+          userPrompt: result.user_prompt || '', assistantOutput: sanitizePromptLeakage(result.final_output),
+          assets: restoredRunAssets(result.state, commit),
+          generatedImageIds: (result.generated_media || []).filter(a => a.modality === 'image').map(a => a.asset_id),
+          branchId: commit.branch_id, nodes: [], candidateTemplates: []
+        };
+        const record = { sessionId, title: round.userPrompt.slice(0, 30) || t('ui.untitled'), round };
+        trackFirstRun(entry, result.run_id);
+        saveTraceToHistory(record);
+        if (canOpen()) await openHistoryConversation({ ...record, rounds: [round] });
+      }
+      if (result.status === 'pending' && !runId && current()) trackFirstRun(entry, result.run_id);
+    } catch {
+      status = 'check';
+    } finally {
+      if (firstRuns(accountId, sessionId).some(item => item.key === key)) {
+        firstRunChecks.set(key, status);
+        if (open && scope.current() && status === 'check') localToast(t('ui.check_pending_failed'), 'warning');
+      } else firstRunChecks.delete(key);
+      if (accountId === window.historyAccountId) renderHistoryList();
+    }
+  }
+
+  function restoredRunAssets(state, commit) {
+    return (state?.session_asset_ledger || []).filter(a => commit?.introduced_asset_ids?.includes(a.asset_id))
+      .map(a => ({ id: a.asset_id, name: a.filename, type: a.mime_type, r2Key: a.r2_key, modality: a.modality }));
+  }
+
   async function fetchCloudHistory() {
     const accountId = window.historyAccountId;
     if (!accountId) return;
@@ -3108,6 +3312,12 @@ document.addEventListener('DOMContentLoaded', async () => {
       historyListStatus = { accountId, key: 'ui.page_error' };
       renderHistoryList();
       console.warn('Failed to sync cloud history:', e);
+    } finally {
+      if (current() && firstRunLoginEntries.length) {
+        const entries = firstRunLoginEntries;
+        firstRunLoginEntries = [];
+        void recoverFirstRuns(accountId, entries);
+      }
     }
   }
 
@@ -3183,10 +3393,12 @@ document.addEventListener('DOMContentLoaded', async () => {
           headers: { ...historyHeaders(accountId), 'Content-Type': 'application/json' },
           body: pending
         });
+        if (historySavesInFlight.get(pendingKey) !== save) return false;
         if (res.status === 413 && accountId === window.historyAccountId) {
           const marked413 = { ...queued, syncState: 'permanent_413' };
           let stored413 = false;
           try {
+            if (savedOnDevice && localStorage.getItem(pendingKey) !== pending) return false;
             localStorage.setItem(pendingKey, JSON.stringify(marked413));
             stored413 = true;
           } catch (quotaErr) {
@@ -3218,6 +3430,7 @@ document.addEventListener('DOMContentLoaded', async () => {
           }
         }
         if (ack?.success === true && ack.sessionId === sessionId && ack.runId === round.runId) {
+          clearFirstRun(accountId, sessionId, round.runId);
           if (savedOnDevice && localStorage.getItem(pendingKey) === pending) localStorage.removeItem(pendingKey);
           return true;
         }
@@ -3235,7 +3448,9 @@ document.addEventListener('DOMContentLoaded', async () => {
     })();
     historySavesInFlight.set(pendingKey, save);
     try { return await save; }
-    finally { historySavesInFlight.delete(pendingKey); }
+    finally {
+      if (historySavesInFlight.get(pendingKey) === save) historySavesInFlight.delete(pendingKey);
+    }
   }
 
   async function fetchHistoryPage(accountId, sessionId, before = null) {
@@ -3319,6 +3534,10 @@ document.addEventListener('DOMContentLoaded', async () => {
       if (accountId !== window.historyAccountId) return { ok: false, status: 409 };
       if (res.ok || res.status === 404) {
         const prefix = historyRunPrefix(accountId, sessionId);
+        for (const entry of firstRuns(accountId, sessionId)) localStorage.removeItem(entry.key);
+        for (const key of historySavesInFlight.keys()) {
+          if (key.startsWith(prefix)) historySavesInFlight.delete(key);
+        }
         for (const key of historyRunKeys(prefix)) localStorage.removeItem(key);
         return { ok: true, status: res.status };
       }
@@ -3988,19 +4207,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         : []
     );
     if (confirmedSet.size === 0) return;
-    for (const node of nodes) {
-      if (!node || !Array.isArray(node.actual_outputs)) continue;
-      for (const out of node.actual_outputs) {
-        if (
-          out &&
-          (out.kind === 'image' || out.kind === 'audio') &&
-          out.asset_id &&
-          confirmedSet.has(out.asset_id)
-        ) {
-          out.status = 'committed';
-        }
-      }
-    }
+    markCommittedNodeMedia(nodes, confirmedSet);
     if (Array.isArray(window._currentRoundGeneratedAssets)) {
       for (const item of window._currentRoundGeneratedAssets) {
         const aid = item?.assetId || item?.id;
@@ -4088,6 +4295,9 @@ document.addEventListener('DOMContentLoaded', async () => {
     void syncSaveHistoryToCloud({ ...item, round: finalRound }, accountId);
     try {
       writeLocalHistory([item, ...history.filter(entry => entry.sessionId !== sessionId)], accountId);
+      if (localStorage.getItem(historyRunPrefix(accountId, sessionId) + encodeURIComponent(finalRound.runId))) {
+        clearFirstRun(accountId, sessionId, finalRound.runId);
+      }
       renderHistoryList();
     } catch (e) {
       console.warn('Failed to save history metadata:', e);
@@ -4531,22 +4741,30 @@ document.addEventListener('DOMContentLoaded', async () => {
     const lastGroup = allGroups[allGroups.length - 1] || [];
     const lastSuccessfulInGroup = [...lastGroup].reverse().find(r => !isRoundFailed(r));
     const lastSuccessfulOverall = [...rawRounds].reverse().find(r => !isRoundFailed(r));
-    const lastRound = lastSuccessfulInGroup || lastSuccessfulOverall || lastGroup[lastGroup.length - 1] || {};
+    const head = historyHead(snapshot);
+    const matching = head ? rawRounds.filter(r => matchesHistoryHead(r, head) && !isRoundFailed(r)) : [];
+    const lastRound = head
+      ? (matching.length === 1 ? matching[0] : {})
+      : (lastSuccessfulInGroup || lastSuccessfulOverall || lastGroup[lastGroup.length - 1] || {});
+    const readOnly = (cloudRounds !== null && !head) || !!(head &&
+      (matching.length !== 1 || !lastRound.nodes?.length ||
+       pendingEntries?.some(item => item.historyConflict && item.round.runId === lastRound.runId &&
+         !cloudRounds?.some(r => r.runId === lastRound.runId))));
     const targetGroup = allGroups.find(g => g.includes(lastRound)) || lastGroup;
-    const firstOfLastGroup = targetGroup[0] || lastRound;
+    const firstOfLastGroup = head ? lastRound : (targetGroup[0] || lastRound);
     // Never borrow another run's record.nodes when this round lacks trusted node records.
     const nodesToRender = Array.isArray(lastRound.nodes) ? lastRound.nodes : [];
     activeDagNodes = JSON.parse(JSON.stringify(nodesToRender));
 
     window.activeRoundPayload = {
-      prompt: lastRound.userPrompt || record.title || '',
+      prompt: lastRound.userPrompt || (head ? head.commit?.user_prompt : record.title) || '',
       files: lastRound.assets || []
     };
     window.currentRoundIntentState = lastRound.intentState || null;
 
     if (nodesToRender.length > 0) {
       renderDagNodesWithAnchors(nodesToRender, {
-        prompt: lastRound.userPrompt || record.title || '',
+        prompt: window.activeRoundPayload.prompt,
         assets: lastRound.assets || [],
         intentState: lastRound.intentState || null,
         isFirewall: nodesToRender.some(n => n.role_id === 'role_edge_firewall'),
@@ -4579,8 +4797,6 @@ document.addEventListener('DOMContentLoaded', async () => {
     macroRouteStatus = lastRound.isFastFailed
       ? (nodesToRender.some(n => n.role_id === 'role_edge_firewall' || n.status === 'blocked') ? 'blocked' : 'unreachable')
       : null;
-    renderMacroRoute();
-
     // 11. Restore session parameters & full Git tree topology for next follow-up round
     const successfulGroupsCount = allGroups.filter(g => g.some(r => !isRoundFailed(r))).length;
     const latestRoundIndex = Number(lastRound.roundIndex) || 0;
@@ -4640,7 +4856,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     window._activeRequestRoundIndex = null;
     window.lastRoundSummary = lastRound.assistantOutput ? lastRound.assistantOutput.slice(0, 4000) : '';
     window.currentDagBaseSummary = window.lastRoundSummary;
-    window.lastUserPrompt = lastRound.userPrompt || record.title || '';
+    window.lastUserPrompt = window.activeRoundPayload.prompt;
     window._currentPreFlightSnapshot = null;
     window._currentStagedNewFiles = [];
     window._currentRoundGeneratedAssets = [];
@@ -4684,6 +4900,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     renderHistoryMedia(historyMediaEntries, Object.values(window.gitState.assetVault || {}), window.gitState.commits || {});
     // Reconstitute frozen input baseline from last successful round group
     window._currentRoundFrozenInput = {
+      readOnly,
       userText: firstOfLastGroup.userPrompt || window.lastUserPrompt || '',
       selectedFiles: JSON.parse(JSON.stringify(firstOfLastGroup.assets || [])),
       frozenAssets: JSON.parse(JSON.stringify(firstOfLastGroup.assets || [])),
@@ -4696,6 +4913,14 @@ document.addEventListener('DOMContentLoaded', async () => {
       committedRevision: lastRound.revision || 1,
       frozenResolvedPlan: lastRound.resolvedPlan || null
     };
+    renderMacroRoute();
+    if (readOnly && snapshot?.occupancy_phase !== 'AWAITING_COMMIT') {
+      const notice = document.createElement('div');
+      notice.className = 'history-sync-status';
+      notice.dataset.i18n = 'history.read_only_canvas';
+      notice.textContent = t('history.read_only_canvas');
+      messagesFlow.appendChild(notice);
+    }
 
     if (snapshot?.commit_order?.length || snapshot?.occupancy_phase) {
       hydrateGitStateFromServer(snapshot);
@@ -4723,7 +4948,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     updateRerouteButtonState();
 
     const sendBtn = document.getElementById('send-btn');
-    if (sendBtn) sendBtn.disabled = false;
+    if (sendBtn) sendBtn.disabled = !!window.isWorkflowExecuting;
 
     // 12. Re-render drawer list to mark active card
     renderHistoryList();
@@ -4758,7 +4983,8 @@ document.addEventListener('DOMContentLoaded', async () => {
       const status = historyListStatus?.accountId === window.historyAccountId ? historyListStatus?.key : null;
       const notice = status ? '<div class="history-sync-status" role="status">' + t(status) +
         (status === 'ui.page_error' ? ' <button type="button" class="retry-history-load">' + t('ui.retry_load') + '</button>' : '') + '</div>' : '';
-      if (!history.length && !status) {
+      const recoveries = firstRuns(window.historyAccountId);
+      if (!history.length && !status && !recoveries.length) {
         listEl.innerHTML = '<div class="history-empty" data-i18n="history.empty">' + t('history.empty') + '</div>';
         return;
       }
@@ -4799,6 +5025,17 @@ document.addEventListener('DOMContentLoaded', async () => {
       `;
       }).join('');
 
+      for (const entry of recoveries) {
+        const button = document.createElement('button');
+        const phase = firstRunChecks.get(entry.key);
+        button.type = 'button';
+        button.className = 'top-action-btn first-run-recovery';
+        button.disabled = phase === 'loading';
+        button.dataset.i18n = phase === 'pending' ? 'history.recovery_pending' : 'history.recovery_check';
+        button.textContent = t(button.dataset.i18n);
+        button.onclick = () => checkFirstRun(entry, true);
+        listEl.prepend(button);
+      }
       listEl.querySelector('.retry-history-load')?.addEventListener('click', e => {
         // A synchronous list refresh replaces this button before document click handlers run.
         e.stopPropagation();
@@ -8227,7 +8464,8 @@ document.addEventListener('DOMContentLoaded', async () => {
     const dropdown = document.getElementById('macro-dropdown');
 
     if (label) label.textContent = macroRouteSnapshot ? (isEn ? 'Snapshot:' : '快照:') : t('dag.route_label');
-    if (lockIcon) lockIcon.style.display = macroRouteSnapshot && !currentCandidateTemplates.length ? 'inline' : 'none';
+    if (lockIcon) lockIcon.style.display = window._currentRoundFrozenInput?.readOnly ||
+      (macroRouteSnapshot && !currentCandidateTemplates.length) ? 'inline' : 'none';
     if (route) {
       if (macroRouteStatus === 'blocked') {
         route.textContent = t('arb.denied');
@@ -8245,7 +8483,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     if (templateId && candidates.length && !candidates.some(candidate => candidate.template_id === templateId)) {
       candidates.unshift(template);
     }
-    const canOpen = !macroRouteStatus && candidates.length > 0;
+    const canOpen = !window._currentRoundFrozenInput?.readOnly && !macroRouteStatus && candidates.length > 0;
     button.disabled = !canOpen;
     button.setAttribute('aria-expanded', 'false');
     dropdown.style.display = 'none';
@@ -8408,6 +8646,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   }
 
   function triggerTemplateSwitch(chosenId, promptFallback) {
+    if (window._currentRoundFrozenInput?.readOnly) return;
     if (isWorkflowExecuting || isAwaitingCommitResolution || !chosenId || chosenId === window.currentRunningTemplateId) return;
     if (window.pendingModifiedRoleIds && window.pendingModifiedRoleIds.size > 0) {
       const isEn = (typeof getLocale === 'function' ? getLocale() : 'zh') === 'en';
@@ -8434,12 +8673,13 @@ document.addEventListener('DOMContentLoaded', async () => {
   }
 
   function canRetryFailedCanvas() {
-    return !!(currentActiveAssistantId && window.currentRunningTemplateId &&
+    return !!(!window._currentRoundFrozenInput?.readOnly && currentActiveAssistantId && window.currentRunningTemplateId &&
       window._currentRoundFrozenInput?.failedAssistantId === currentActiveAssistantId &&
       !isWorkflowExecuting && !isAwaitingCommitResolution);
   }
 
   function applyPendingCanvasChanges() {
+    if (window._currentRoundFrozenInput?.readOnly) return;
     if (isWorkflowExecuting || isAwaitingCommitResolution ||
         (!window.pendingModifiedRoleIds?.size && !canRetryFailedCanvas())) return;
 
@@ -8477,6 +8717,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   // Stage 3: Node Inspector Popover (Lightweight Properties Panel with Auto-save)
   function openNodeInspector(cardEl, nodeData) {
+    if (window._currentRoundFrozenInput?.readOnly) return;
     if (isWorkflowExecuting || isAwaitingCommitResolution) return;
     closeDagEdgePopover();
     closeAssetDetailDrawer(false);
@@ -8779,6 +9020,39 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
   }
 
+  function markCommittedNodeMedia(nodes, confirmed) {
+    for (const node of nodes || []) {
+      for (const out of node?.actual_outputs || []) {
+        if ((out?.kind === 'image' || out?.kind === 'audio') && out.asset_id && confirmed.has(out.asset_id)) {
+          out.status = 'committed';
+        }
+      }
+    }
+  }
+
+  // A successful response can outlive its canvas. Only the original account may save this copy.
+  function captureCommitHistory(round, title) {
+    const scope = captureCommitScope();
+    const copy = JSON.parse(JSON.stringify(round));
+    return {
+      ...scope,
+      saveIfDetached(snap) {
+        if (scope.current()) return false;
+        if (scope.accountId && scope.accountId === window.historyAccountId && scope.sessionId) {
+          const confirmed = new Set(snap?.committed_generated_asset_ids || copy.generatedImageIds);
+          markCommittedNodeMedia(copy.nodes, confirmed);
+          copy.generatedImageIds = copy.generatedImageIds.filter(id => confirmed.has(id));
+          for (const asset of copy.assets) asset.isNew = false;
+          saveTraceToHistory({
+            sessionId: scope.sessionId, title, cost: copy.cost, duration: copy.duration,
+            nodesCount: copy.nodes.length, cached: copy.cached, round: copy
+          });
+        }
+        return true;
+      }
+    };
+  }
+
   function buildHistoryRound(data) {
     const frozen = window._currentRoundFrozenInput;
     const constraints = window._lastChatEnvelope?.constraint_context;
@@ -8849,6 +9123,8 @@ document.addEventListener('DOMContentLoaded', async () => {
       }
       if (!isCurrent()) return '';
 
+      if (clientOpId && result?.run_id && !savedRunId) trackFirstRun(context, result.run_id);
+      if (result?.status === 'failed') clearFirstRun(accountId, sessionId, savedRunId, clientOpId);
       if (result?.status === 'committed' || result?.status === 'failed' || result?.status === 'not_found') {
         const banner = document.querySelector('.dag-awaiting-commit-recovery-banner');
         if (banner?.dataset.runId === savedRunId) banner.remove();
@@ -8857,8 +9133,8 @@ document.addEventListener('DOMContentLoaded', async () => {
       if (result?.status === 'committed') {
         window._activeServerRunId = result.run_id;
         window._isCurrentTurnRolledBack = false;
-        const runIsLatest = result.state?.commit_order?.at(-1) === result.base_run_id &&
-          Number(result.state.commits?.[result.base_run_id]?.revision || 1) === result.revision;
+        const head = historyHead(result.state);
+        const runIsLatest = head?.id === result.base_run_id && head?.revision === result.revision;
         if (runIsLatest) commitStagedCanvasDraft(activeDagNodes);
         else rollbackStagedCanvasDraft();
         const output = sanitizePromptLeakage(result.final_output);
@@ -8880,10 +9156,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         });
         if (context.restored) {
           const commit = result.state?.commits?.[result.base_run_id];
-          round.assets = (result.state?.session_asset_ledger || []).filter(a =>
-            commit?.introduced_asset_ids?.includes(a.asset_id)).map(a => ({
-            id: a.asset_id, name: a.filename, type: a.mime_type, r2Key: a.r2_key, modality: a.modality
-          }));
+          round.assets = restoredRunAssets(result.state, commit);
           round.template = null;
           round.nodes = [];
           round.candidateTemplates = [];
@@ -8924,7 +9197,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         isAwaitingRunResult = false;
         window._currentPreFlightSnapshot = null;
         window._activeRequestRoundIndex = null;
-        hydrateGitStateFromServer(result.state);
+        hydrateGitStateFromServer(result.state, { preserveCanvasRevision: !useActiveNodes });
         setWorkflowExecutionLocked(false);
         document.getElementById('dag-sink-anchor')?.classList.add('completed');
         return output;
@@ -8936,7 +9209,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         handleSSEMessage('dag_error', { incomplete: true, error: isEn
           ? 'The response was incomplete. No partial text was saved. You can try again.'
           : '响应未完整结束，半截内容未保存。可以重试。' }, assistantId, userText);
-        if (result.state?.commit_order?.length) hydrateGitStateFromServer(result.state);
+        if (result.state?.commit_order?.length) hydrateGitStateFromServer(result.state, { preserveCanvasRevision: true });
         if (!isSwitch) {
           const input = document.getElementById('chat-input');
           if (input && !input.value) input.value = userText;
@@ -8996,6 +9269,41 @@ document.addEventListener('DOMContentLoaded', async () => {
     text.textContent = t('ui.route_fail');
   }
 
+  async function checkBusySession(scope, expectedRunId, target) {
+    if (!scope.current()) return;
+    const flow = document.getElementById('messages-flow');
+    const existing = flow?.querySelector('.dag-awaiting-commit-recovery-banner');
+    existing?.remove();
+    setAwaitingCommitResolutionState(true, { run_id: expectedRunId, can_retry_commit: false });
+    const state = await fetch('/api/session/' + encodeURIComponent(scope.sessionId) + '/state')
+      .then(r => r.ok ? r.json() : null).catch(() => null);
+    if (!scope.current() || window._awaitingCommitMeta?.run_id !== expectedRunId) return;
+    const pending = state?.occupancy_phase === 'AWAITING_COMMIT' && state.awaiting_commit;
+    const valid = pending && pending.run_id === expectedRunId && state.active_run_id === expectedRunId;
+    const finished = state && state.occupancy_phase === null;
+    if (finished || valid) hydrateGitStateFromServer(state, { preserveCanvasRevision: true });
+    if (finished || (state?.active_run_id && state.active_run_id !== expectedRunId) ||
+        state?.occupancy_phase === 'EXECUTING') {
+      setAwaitingCommitResolutionState(false);
+      showRunFailure(target, 'ui.busy');
+      return;
+    }
+    const banner = valid ? flow?.querySelector('.dag-awaiting-commit-recovery-banner') : null;
+    showRunFailure(target, banner ? 'ui.pending_other_tab' : 'ui.check_pending_failed');
+    const check = document.createElement('button');
+    check.type = 'button';
+    check.className = 'chat-action-btn';
+    check.dataset.i18n = 'ui.check_pending';
+    check.textContent = t('ui.check_pending');
+    check.onclick = () => {
+      if (!scope.current() || window._awaitingCommitMeta?.run_id !== expectedRunId) return;
+      if (banner?.querySelector('button:disabled')) return;
+      check.disabled = true;
+      return checkBusySession(scope, expectedRunId, target);
+    };
+    (banner || target || flow)?.appendChild(check);
+  }
+
   function showRunFailure(container, key) {
     if (!container) return;
     const banner = document.createElement('div');
@@ -9031,6 +9339,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   }
 
   async function sendChatMessage(reRouteOptions = {}) {
+    if (reRouteOptions.isSwitch && window._currentRoundFrozenInput?.readOnly) return;
     const isEn = (typeof getLocale === 'function' ? getLocale() : 'zh') === 'en';
     if (!user) {
       if (reRouteOptions.isSwitch) rollbackStagedCanvasDraft();
@@ -9557,6 +9866,10 @@ document.addEventListener('DOMContentLoaded', async () => {
       isSwitch: !!reRouteOptions.isSwitch
     };
 
+    const requestScope = captureCommitScope();
+    const isCurrentRequest = () => requestScope.current() && currentActiveRunId === runId;
+    const firstRun = requestRoundIdx === 1 && !effectiveSwitchIsReRun;
+    if (firstRun) trackFirstRun(runRecoveryContext);
     let responseReceived = false;
     try {
       const res = await fetch('/api/chat', {
@@ -9601,6 +9914,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         })
       });
 
+      if (!isCurrentRequest()) return;
       // Cache snapshot for potential multi-step WebGPU continuation
       window._lastChatEnvelope = envelope;
       window._lastOrchestrationOptions = {
@@ -9626,6 +9940,9 @@ document.addEventListener('DOMContentLoaded', async () => {
       };
 
       responseReceived = true;
+      if (firstRun && res.status >= 400 && res.status < 500) {
+        clearFirstRun(requestScope.accountId, requestScope.sessionId, null, clientOpId);
+      }
       if (!res.ok && !reRouteOptions.isSwitch) markRoutingFailed(runId);
       if (res.status === 403) {
         rollbackTurnToPreFlight({ assistantId, restoreFrozenInput: true });
@@ -9667,11 +9984,13 @@ document.addEventListener('DOMContentLoaded', async () => {
       if (res.status === 409 || res.status === 503) {
         rollbackStagedCanvasDraft();
         const errJson = await res.json().catch(() => ({}));
+        if (!isCurrentRequest()) return;
         if (errJson.error === 'session_busy' && errJson.awaiting_commit && errJson.active_run_id) {
-          setAwaitingCommitResolutionState(true, {
-            run_id: errJson.active_run_id,
-            can_retry_commit: true
-          });
+          rollbackTurnToPreFlight({ assistantId, restoreFrozenInput: true });
+          if (!reRouteOptions.isSwitch && chatInput && !chatInput.value) chatInput.value = userText;
+          const target = document.getElementById('response-text-' + assistantId);
+          await checkBusySession(requestScope, errJson.active_run_id, target);
+          return;
         }
         throw requestError(res.status, errJson.error);
       }
@@ -9686,8 +10005,10 @@ document.addEventListener('DOMContentLoaded', async () => {
       const respContentType = (res.headers.get('content-type') || '').toLowerCase();
       if (respContentType.includes('application/json')) {
         const jsonRes = await res.json().catch(() => ({}));
+        if (!isCurrentRequest()) return;
         if (jsonRes && jsonRes.already_completed) {
           window._activeServerRunId = jsonRes.run_id || null;
+          if (firstRun && jsonRes.run_id) trackFirstRun(runRecoveryContext, jsonRes.run_id);
           runRecoveryContext.replayed = true;
         }
         await resolveInterruptedRun(runRecoveryContext);
@@ -9696,14 +10017,22 @@ document.addEventListener('DOMContentLoaded', async () => {
 
       async function pumpSSEStream(stream, targetAssistantId, targetUserText, streamOptions = {}) {
         if (!stream) return resolveInterruptedRun(runRecoveryContext);
-        const segment = await readChatSSESegment(stream, (event, data) =>
-          handleSSEMessage(
+        const segment = await readChatSSESegment(stream, (event, data) => {
+          if (!isCurrentRequest()) return;
+          if (firstRun && data?.run_id && event === 'dag_plan') trackFirstRun(runRecoveryContext, data.run_id);
+          if (firstRun && (event === 'dag_error' || event === 'clarification_required' || (event === 'dag_complete' &&
+              (data.is_security_violation || data.is_unreachable || data.is_clarification_required ||
+               (data.state_committed === false && !data.can_retry_commit &&
+               !data.has_client_exec && !data.tail_requires_client_commit))))) {
+            clearFirstRun(requestScope.accountId, requestScope.sessionId, null, clientOpId);
+          }
+          return handleSSEMessage(
             event === 'error' ? 'dag_error' : event,
             event === 'error' ? { error: data.message } : data,
             targetAssistantId, targetUserText, pumpSSEStream, streamOptions
-          )
-        );
-        if (segment.hasEndEvent) return segment.output;
+          );
+        });
+        if (!isCurrentRequest() || segment.hasEndEvent) return segment.output;
         if (runRecoveryContext.signal.aborted) throw new DOMException('Aborted', 'AbortError');
         return resolveInterruptedRun(runRecoveryContext);
       }
@@ -9712,13 +10041,13 @@ document.addEventListener('DOMContentLoaded', async () => {
 
       // The first segment may end at a browser handover. The browser and every
       // continuation have their own completion path.
-      while (window._activeLocalRunnerPromise) {
+      while (isCurrentRequest() && window._activeLocalRunnerPromise) {
         const currentRunner = window._activeLocalRunnerPromise;
         try {
           await currentRunner;
         } catch (clientErr) {
           console.error('Local runner execution error:', clientErr);
-          if (!isAwaitingRunResult) rollbackTurnToPreFlight();
+          if (isCurrentRequest() && !isAwaitingRunResult) rollbackTurnToPreFlight();
         } finally {
           if (window._activeLocalRunnerPromise === currentRunner) {
             window._activeLocalRunnerPromise = null;
@@ -9727,6 +10056,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       }
 
 
+      if (!isCurrentRequest()) return;
       if (window._stagedCanvasDraft && !isAwaitingRunResult) {
         rollbackStagedCanvasDraft();
       }
@@ -9736,6 +10066,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       });
 
     } catch (err) {
+      if (!isCurrentRequest()) return;
       if (!responseReceived && err.name !== 'AbortError') {
         await resolveInterruptedRun(runRecoveryContext);
         return;
@@ -9761,14 +10092,16 @@ document.addEventListener('DOMContentLoaded', async () => {
         }
       }
     } finally {
-      if (!reRouteOptions.isSwitch && currentActiveRunId === runId) {
-        workspaceView.finishFollowup(window.historyAccountId ? window.gitState : null, getWorkspaceSyncOptions());
+      if (isCurrentRequest()) {
+        if (!reRouteOptions.isSwitch) {
+          workspaceView.finishFollowup(window.historyAccountId ? window.gitState : null, getWorkspaceSyncOptions());
+        }
+        if (!isAwaitingCommitResolution && !isAwaitingRunResult) {
+          sendBtn.disabled = false;
+        }
+        setWorkflowExecutionLocked(false);
+        if (typeof fetchUserData === 'function') fetchUserData();
       }
-      if (!isAwaitingCommitResolution && !isAwaitingRunResult) {
-        sendBtn.disabled = false;
-      }
-      setWorkflowExecutionLocked(false);
-      if (typeof fetchUserData === 'function') fetchUserData();
     }
   }
 
@@ -10391,6 +10724,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       // 4. Dedicated Web Worker Execution
       const leaseRunId = data.run_id || window._activeServerRunId;
       const leaseSessionId = window.chatSessionId;
+      const leaseScope = captureCommitScope();
       const leaseSignal = window.activeChatAbortController?.signal;
       const attachmentAbort = new AbortController();
       const abortAttachment = () => attachmentAbort.abort();
@@ -10634,6 +10968,7 @@ document.addEventListener('DOMContentLoaded', async () => {
           };
 
           worker.onmessage = async (e) => {
+            if (!leaseScope.current()) return resolve('');
             const msg = e.data || {};
             const workerDiag = document.getElementById('diag-worker-status-' + currentActiveAssistantId);
 
@@ -10929,8 +11264,19 @@ document.addEventListener('DOMContentLoaded', async () => {
                 const candidateRev = (window._currentRoundFrozenInput?.candidateRevision || window._currentRoundFrozenInput?.committedRevision || window._currentRoundFrozenInput?.revision || 1);
                 const isReRun = Boolean(candidateRev > 1);
                 const baseRunId = window._currentRoundFrozenInput?.baseRunId || serverRunId;
+                if (!leaseScope.current()) {
+                  resolve('');
+                  return;
+                }
+                const commitHistory = captureCommitHistory(buildHistoryRound({
+                  runId: serverRunId, baseRunId, revision: candidateRev, userPrompt: promptText,
+                  finalOutput: sanitizePromptLeakage(fullText),
+                  generatedImageIds: getRunScopedGeneratedAssetIds(serverRunId, 'image'),
+                  cost: '0', duration: msg.duration_ms ? (msg.duration_ms / 1000).toFixed(1) + 's' : '1.2s'
+                }), promptText.slice(0, 30) || '端侧 WebGPU 任务');
 
                 const finalizeCommittedClientTail = (serverSnap) => {
+                  if (commitHistory.saveIfDetached(serverSnap)) return;
                   const confirmedIds = Array.isArray(serverSnap?.committed_generated_asset_ids)
                     ? serverSnap.committed_generated_asset_ids
                     : Array.from(new Set([
@@ -10960,7 +11306,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                   }
                   commitStagedCanvasDraft(activeDagNodes);
                   window._currentPreFlightSnapshot = null;
-                  const hydrated = serverSnap ? hydrateGitStateFromServer(serverSnap) : false;
+                  const hydrated = serverSnap ? hydrateGitStateFromServer(serverSnap, { preserveCanvasRevision: true }) : false;
                   if (!hydrated) {
                     if (isReRun) {
                       recordCanvasRevisionUpdate({ baseRunId, revision: committedRev, finalOutput: fullText });
@@ -11004,7 +11350,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                 if (window.chatSessionId && typeof fetch === 'function') {
                   (async () => {
                     const attemptClientTailCommit = async () => {
-                      return fetch('/api/session/' + encodeURIComponent(window.chatSessionId) + '/commit', {
+                      return fetch('/api/session/' + encodeURIComponent(commitHistory.sessionId) + '/commit', {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
                         body: JSON.stringify({
@@ -11016,6 +11362,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                       });
                     };
                     const showTailRetryAbandonBanner = (allowAbandon) => {
+                      if (!commitHistory.current()) return;
                       window._isCurrentTurnRolledBack = true;
                       setAwaitingCommitResolutionState(true, {
                         run_id: serverRunId,
@@ -11048,6 +11395,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                           abandonBtn.dataset.i18n = 'ui.discard';
                           abandonBtn.textContent = t('ui.discard');
                           abandonBtn.onclick = async () => {
+                            if (!commitHistory.current() || window._awaitingCommitMeta?.run_id !== serverRunId) return;
                             retryBtn.disabled = true;
                             if (abandonBtn) abandonBtn.disabled = true;
                             const abRes = await abandonPendingCommit(serverRunId);
@@ -11064,18 +11412,22 @@ document.addEventListener('DOMContentLoaded', async () => {
                         }
 
                         retryBtn.onclick = async () => {
+                          if (!commitHistory.current() || window._awaitingCommitMeta?.run_id !== serverRunId) return;
                           retryBtn.disabled = true;
                           if (abandonBtn) abandonBtn.disabled = true;
                           try {
                             const r2 = await attemptClientTailCommit();
                             if (r2.ok) {
                               const s2 = await r2.json().catch(() => null);
+                              if (commitHistory.saveIfDetached(s2)) return;
                               banner.remove();
                               window._isCurrentTurnRolledBack = false;
                               setAwaitingCommitResolutionState(false);
                               finalizeCommittedClientTail(s2);
                             } else {
                               const e2 = await r2.json().catch(() => ({}));
+                              if (!commitHistory.current()) return;
+                              if (e2.error === 'asset_unavailable') return rejectUnavailableMedia(banner, serverRunId);
                               if (r2.status >= 500 || r2.status === 408 || r2.status === 429 || e2.can_retry_commit || e2.awaiting_commit) {
                                 showTailRetryAbandonBanner(e2.awaiting_commit === true);
                               } else {
@@ -11111,6 +11463,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                         return;
                       }
                       const errJson = await commitRes.json().catch(() => ({}));
+                      if (!commitHistory.current()) return resolve('');
                       const isRetryableStatus = commitRes.status >= 500 || commitRes.status === 408 || commitRes.status === 429;
                       if ((errJson.can_retry_commit || isRetryableStatus) && tailCreds.clientCommitToken) {
                         showTailRetryAbandonBanner(errJson.awaiting_commit === true);
@@ -11126,6 +11479,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                       if (sendBtn) sendBtn.disabled = false;
                       resolve('');
                     } catch (commitErr) {
+                      if (!commitHistory.current()) return resolve('');
                       if (tailCreds.clientCommitToken) {
                         showTailRetryAbandonBanner(false);
                         resolve('');
@@ -11652,6 +12006,8 @@ document.addEventListener('DOMContentLoaded', async () => {
       const isFastFailed = !!(data.is_security_violation || data.is_unreachable);
       const commitFailed = !isFastFailed && data.state_committed === false;
       const awaitsRetryResolution = commitFailed && !!data.can_retry_commit;
+      const retryInput = awaitsRetryResolution ? { ...window._currentRoundFrozenInput } : null;
+      const retryRevision = retryInput?.candidateRevision || retryInput?.committedRevision || 1;
       const generatedImageIds = currentGeneratedImageIds();
       const retryCanvas = awaitsRetryResolution && window._stagedCanvasDraft ? {
         template: window.currentRunningTemplateObj,
@@ -11755,6 +12111,14 @@ document.addEventListener('DOMContentLoaded', async () => {
         const resultKey = data.can_retry_commit && data.run_id && window.chatSessionId ? 'ui.result_waiting' : 'ui.result_rejected';
         banner.innerHTML = `<div data-i18n="${resultKey}">${t(resultKey)}</div>`;
         if (data.can_retry_commit && data.run_id && window.chatSessionId) {
+          const retryRound = buildRoundRecord(retryRevision, data.run_id, retryInput?.baseRunId || data.run_id);
+          if (retryCanvas) {
+            retryRound.nodes = retryCanvas.nodes;
+            retryRound.template = retryCanvas.template;
+            retryRound.candidateTemplates = retryCanvas.candidates;
+            retryRound.intentState = retryCanvas.intentState;
+          }
+          const commitHistory = captureCommitHistory(retryRound, promptText.slice(0, 30) || '多模态任务编排');
           const btnRow = document.createElement('div');
           btnRow.style.cssText = 'display:flex; gap:8px; margin-top:8px; flex-wrap:wrap;';
           const retryBtn = document.createElement('button');
@@ -11770,25 +12134,28 @@ document.addEventListener('DOMContentLoaded', async () => {
           abandonBtn.dataset.i18n = 'ui.discard';
           abandonBtn.textContent = t('ui.discard');
           retryBtn.onclick = async () => {
+            if (!commitHistory.current() || window._awaitingCommitMeta?.run_id !== data.run_id) return;
             retryBtn.disabled = true;
             abandonBtn.disabled = true;
             try {
-              const r = await fetch('/api/session/' + encodeURIComponent(window.chatSessionId) + '/commit-retry', {
+              const r = await fetch('/api/session/' + encodeURIComponent(commitHistory.sessionId) + '/commit-retry', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ run_id: data.run_id })
               });
               if (r.ok) {
                 const snap = await r.json().catch(() => null);
+                if (commitHistory.saveIfDetached(snap)) return;
                 banner.remove();
                 window._isCurrentTurnRolledBack = false;
                 setAwaitingCommitResolutionState(false);
-                if (window._currentRoundFrozenInput?.candidateRevision) {
-                  window._currentRoundFrozenInput.committedRevision = window._currentRoundFrozenInput.candidateRevision;
-                  window._currentRoundFrozenInput.revision = window._currentRoundFrozenInput.committedRevision;
-                  window._currentRoundFrozenInput.candidateRevision = null;
+                if (window._currentRoundFrozenInput) {
+                  Object.assign(window._currentRoundFrozenInput, {
+                    baseRunId: retryRound.baseRunId, frozenResolvedPlan: retryInput?.frozenResolvedPlan,
+                    committedRevision: retryRevision, revision: retryRevision, candidateRevision: null
+                  });
                 }
-                if (snap) hydrateGitStateFromServer(snap);
+                if (snap) hydrateGitStateFromServer(snap, { preserveCanvasRevision: true });
                 window._currentPreFlightSnapshot = null;
                 window._activeRequestRoundIndex = null;
                 if (retryCanvas) {
@@ -11838,6 +12205,8 @@ document.addEventListener('DOMContentLoaded', async () => {
                 });
               } else {
                 const retryError = await r.json().catch(() => ({}));
+                if (!commitHistory.current()) return;
+                if (retryError.error === 'asset_unavailable') return rejectUnavailableMedia(banner, data.run_id);
                 retryBtn.disabled = false;
                 abandonBtn.disabled = false;
                 if (retryError.awaiting_commit === true) banner.appendChild(abandonBtn);
@@ -11849,6 +12218,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             }
           };
           abandonBtn.onclick = async () => {
+            if (!commitHistory.current() || window._awaitingCommitMeta?.run_id !== data.run_id) return;
             retryBtn.disabled = true;
             abandonBtn.disabled = true;
             const abRes = await abandonPendingCommit(data.run_id);
@@ -11903,7 +12273,7 @@ document.addEventListener('DOMContentLoaded', async () => {
           window._currentRoundFrozenInput.frozenAssets.forEach(a => { a.isNew = false; });
         }
         if (data.authoritative_git_state) {
-          hydrateGitStateFromServer(data.authoritative_git_state);
+          hydrateGitStateFromServer(data.authoritative_git_state, { preserveCanvasRevision: true });
           window._currentPreFlightSnapshot = null;
           window._activeRequestRoundIndex = null;
         } else if (isReRun) {

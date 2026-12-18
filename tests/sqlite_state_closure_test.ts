@@ -1789,6 +1789,35 @@ async function runRealSqliteClosureSuite() {
   assert.equal(foreignPayload.run_id, undefined);
   assert.equal(foreignPayload.final_output, undefined);
   assert.equal((await getRunResult(idempSess, "runId=x&clientOpId=y")).status, 400);
+  const saveOwnedRun = (sessionId: string, runId: string) =>
+    handleSaveHistory(
+      new Request("https://nanomesh.local/api/history", {
+        method: "POST",
+        headers: {
+          "X-History-Account": userRev02,
+          "X-History-Version": "2",
+          Cookie: `session=${tokenRev02}`,
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({ sessionId, round: { runId, roundIndex: 1, assistantOutput: "ok" } })
+      }),
+      env
+    );
+  const wrongSession = "history-wrong-session";
+  assert.equal((await saveOwnedRun(wrongSession, confirmed.run_id)).status, 409);
+  assert.equal(
+    db.prepare("SELECT 1 FROM user_chat_sessions WHERE session_id = ?").get(wrongSession),
+    undefined
+  );
+  assert.equal((await saveOwnedRun(wrongSession, "legacy-no-plan")).status, 200);
+  assert.equal((await saveOwnedRun(wrongSession, confirmed.run_id)).status, 409);
+  assert.equal(
+    db
+      .prepare("SELECT 1 FROM user_chat_history_runs WHERE session_id = ? AND run_id = ?")
+      .get(wrongSession, confirmed.run_id),
+    undefined
+  );
+  assert.equal((await saveOwnedRun(idempSess, confirmed.run_id)).status, 200);
   console.log(
     "  ✓ NM-R01 read-only run result by run or operation ID, authorized to the owning account: PASSED"
   );
@@ -8126,6 +8155,56 @@ async function verifyBatch3RuntimeClosureRegressions(
     perceptualCacheUpdates: []
   });
   await markSessionAwaitingCommit(env, b3User, sessRetryCommit, runRetryCommit);
+  const expireCommit = (session: string) =>
+    db
+      .prepare(
+        "UPDATE chat_session_states SET lock_expires_at=datetime('now','-25 hours') WHERE user_id=? AND session_id=?"
+      )
+      .run(b3User, session);
+  const resultFor = async (session: string, query: string) => {
+    const response = await handleGetSessionRunResult(
+      new Request(`https://nanomesh.local/api/session/${session}/run-result?${query}`, {
+        headers: { Cookie: `session=${b3Token}` }
+      }),
+      env,
+      session
+    );
+    assert.equal(response.status, 200);
+    return (await response.json()) as any;
+  };
+  expireCommit(sessRetryCommit);
+  const pendingResult = await resultFor(sessRetryCommit, "clientOpId=op_b3_retry_commit");
+  assert.equal(pendingResult.status, "pending");
+  assert.equal(pendingResult.state.awaiting_commit.run_id, runRetryCommit);
+  assert.equal(pendingResult.state.awaiting_commit.can_retry_commit, true);
+  const unrelated = makeMedia("expired-unrelated-staging");
+  await registerStagingGeneratedAsset(env, {
+    userId: b3User,
+    sessionId: sessRetryCommit,
+    assetId: unrelated.asset_id,
+    modality: "image",
+    mimeType: "image/png",
+    r2Key: unrelated.r2_key
+  });
+  const maintenance = async (keys: string[]) =>
+    worker.scheduled(
+      { cron: "0 3 * * *" } as ScheduledEvent,
+      {
+        ...env,
+        R2: {
+          ...r2,
+          list: async () => ({
+            objects: keys.map((key) => ({ key, uploaded: new Date(Date.now() - 26 * 3600_000) })),
+            truncated: false
+          })
+        } as unknown as R2Bucket
+      },
+      {} as ExecutionContext
+    );
+  await maintenance([retryImg.r2_key, unrelated.r2_key]);
+  assert.ok(r2.objects.has(retryImg.r2_key));
+  assert.equal(r2.objects.has(unrelated.r2_key), false);
+  assert.equal((await resultFor(sessRetryCommit, "runId=" + runRetryCommit)).status, "pending");
   const retryApiRes = await handleCommitRetrySessionTurn(
     new Request(`https://nanomesh.local/api/session/${sessRetryCommit}/commit-retry`, {
       method: "POST",
@@ -8143,6 +8222,124 @@ async function verifyBatch3RuntimeClosureRegressions(
   const retryApiJson = (await retryApiRes.json()) as any;
   assert.equal(retryApiJson.committed_run_id, runRetryCommit);
   assert.deepEqual(retryApiJson.committed_generated_asset_ids, ["img_b3_retry_only"]);
+  const retryMedia = (session: string, run: string, target = env) =>
+    handleCommitRetrySessionTurn(
+      new Request(`https://nanomesh.local/api/session/${session}/commit-retry`, {
+        method: "POST",
+        headers: {
+          Cookie: `session=${b3Token}`,
+          Origin: "https://nanomesh.local",
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({ run_id: run })
+      }),
+      target,
+      session
+    );
+  assert.equal((await retryMedia(sessRetryCommit, runRetryCommit)).status, 200);
+  const recovered = await resultFor(sessRetryCommit, "clientOpId=op_b3_retry_commit");
+  assert.equal(recovered.status, "committed");
+  assert.equal(recovered.generated_media[0].asset_id, retryImg.asset_id);
+  assert.ok(r2.objects.has(retryImg.r2_key));
+  for (const fault of ["gone", "empty", "outage", "takeover"]) {
+    const sid = "pending-media-" + fault;
+    const rid = "run-" + sid;
+    const envelope = buildB3Env(sid, "Recover media");
+    const pendingMedia = makeMedia("media-" + fault);
+    await acquireSessionExecutionLock(env, {
+      userId: b3User,
+      sessionId: sid,
+      runId: rid,
+      clientOpId: rid
+    });
+    await registerAndFreezeDagRunPlan(env, {
+      runId: rid,
+      userId: b3User,
+      sessionId: sid,
+      clientOpId: rid,
+      requestDigest: rid,
+      planHash: await computePlanHash(retryDag, envelope),
+      dag: retryDag,
+      originalEnvelope: envelope,
+      resolvedEnvelope: envelope,
+      isReRun: false,
+      expectedParentCommitId: null,
+      expectedBaseRevision: null
+    });
+    await registerStagingGeneratedAsset(env, {
+      userId: b3User,
+      sessionId: sid,
+      assetId: pendingMedia.asset_id,
+      modality: "image",
+      mimeType: "image/png",
+      r2Key: pendingMedia.r2_key
+    });
+    await saveCloudTailResult(env, {
+      userId: b3User,
+      sessionId: sid,
+      runId: rid,
+      finalOutput: "Recovery",
+      generatedMedia: [pendingMedia],
+      perceptualCacheUpdates: []
+    });
+    assert.equal(await markSessionAwaitingCommit(env, b3User, sid, rid), true);
+    expireCommit(sid);
+    if (fault === "takeover") {
+      assert.equal(
+        (
+          await acquireSessionExecutionLock(env, {
+            userId: b3User,
+            sessionId: sid,
+            runId: rid + "-new",
+            clientOpId: rid + "-new"
+          })
+        ).ok,
+        true
+      );
+      assert.equal((await resultFor(sid, "runId=" + rid)).status, "failed");
+      assert.equal((await retryMedia(sid, rid)).status, 409);
+      continue;
+    }
+    if (fault === "gone") r2.objects.delete(pendingMedia.r2_key);
+    if (fault === "empty") await env.R2.put(pendingMedia.r2_key, new Uint8Array());
+    const retryResponse = await retryMedia(
+      sid,
+      rid,
+      fault === "outage"
+        ? {
+            ...env,
+            R2: {
+              ...r2,
+              get: async () => {
+                throw new Error("temporary R2 outage");
+              }
+            } as unknown as R2Bucket
+          }
+        : env
+    );
+    const details = (await retryResponse.json()) as any;
+    assert.equal(retryResponse.status, fault === "outage" ? 503 : 409);
+    assert.equal(details.error, fault === "outage" ? "storage_error" : "asset_unavailable");
+    assert.equal(details.can_retry_commit, fault === "outage");
+    assert.equal(
+      db
+        .prepare("SELECT status FROM session_assets WHERE user_id=? AND asset_id=?")
+        .get(b3User, pendingMedia.asset_id)?.status,
+      "STAGING"
+    );
+    assert.equal(
+      db.prepare("SELECT 1 FROM session_commits WHERE user_id=? AND session_id=?").get(b3User, sid),
+      undefined
+    );
+    assert.equal(
+      (await resultFor(sid, "runId=" + rid)).status,
+      fault === "outage" ? "pending" : "failed"
+    );
+    if (fault === "outage") assert.equal((await retryMedia(sid, rid)).status, 200);
+  }
+  console.log(
+    "  [PASS] Late media recovery: cleanup, operation lookup, retry, missing media, outage and takeover"
+  );
 
   // -------------------------------------------------------------------------
   // 2. Browser standby failover receipt: cloud_1_fail -> cloud_2_fail -> browser_1_mid (success)

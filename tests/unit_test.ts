@@ -3871,6 +3871,7 @@ async function runUnitTests() {
       `    window._testApi = {
       getState: () => ({ gitState: window.gitState, lastRoundSummary: window.lastRoundSummary, currentDagBaseSummary: window.currentDagBaseSummary, chatRoundIndex: window.chatRoundIndex, frozen: window._currentRoundFrozenInput, isWorkflowExecuting, pendingModifiedRoleIds: window.pendingModifiedRoleIds, stagedDraft: window._stagedCanvasDraft }),
       hydrateGitStateFromServer,
+      firstRuns, recoverFirstRuns, trackFirstRun, checkFirstRun,
       syncSaveHistoryToCloud,
       fetchCloudHistory,
       rollbackTurnToPreFlight,
@@ -4184,7 +4185,7 @@ async function runUnitTests() {
     revision: 1,
     frozenAssets: []
   };
-  const hydratedOk = vmApi.hydrateGitStateFromServer({
+  const serverHead = {
     active_branch_id: "main",
     branches: {
       main: {
@@ -4209,7 +4210,17 @@ async function runUnitTests() {
     commit_order: ["cmt_srv_1"],
     session_asset_ledger: [],
     perceptual_cache: {}
-  });
+  };
+  assert.equal(vmApi.hydrateGitStateFromServer(serverHead), true);
+  assert.equal(vmApi.getState().frozen.baseRunId, "old");
+  assert.equal(vmApi.getState().frozen.committedRevision, 1);
+  assert.equal(vmApi.getState().frozen.readOnly, true);
+  vmSandbox.window._currentRoundFrozenInput = {
+    ...vmSandbox.window._currentRoundFrozenInput,
+    baseRunId: "cmt_srv_1",
+    readOnly: false
+  };
+  const hydratedOk = vmApi.hydrateGitStateFromServer(serverHead);
   assert.equal(hydratedOk, true);
   assert.equal(vmApi.getState().lastRoundSummary, "服务端摘要甲");
   assert.equal(vmApi.getState().currentDagBaseSummary, "服务端摘要甲");
@@ -4771,6 +4782,8 @@ async function runUnitTests() {
       )
     ].map((match) => match[1]);
   vmApi.setWorkflowExecutionLocked(false);
+  // Direct dag_plan injection skips the new input snapshot created by sendChatMessage.
+  vmSandbox.window._currentRoundFrozenInput = { userText: "Draw a cat", frozenAssets: [] };
   renderPlan(drawTemplate, [chatTemplate, drawTemplate]);
   assert.equal(routeTitle.textContent, "文生图创作流水线");
   assert.deepEqual(activeRouteIds(), [drawTemplate.template_id]);
@@ -4821,6 +4834,30 @@ async function runUnitTests() {
       }
     ]
   };
+  for (const rows of [
+    routeHistory.rounds,
+    [{ ...routeHistory.rounds[0], runId: "cmt_srv_1", revision: 1 }]
+  ]) {
+    vmApi.restoreConversationFromHistory({ ...routeHistory, rounds: rows }, serverHead);
+    assert.equal(vmApi.getState().frozen.readOnly, true);
+    assert.equal(vmApi.getState().lastRoundSummary, "服务端摘要甲");
+    assert.equal(vmSandbox.window.currentRunningTemplateId, null);
+    assert.equal(sandboxDocument.getElementById("macro-capsule-btn").onclick, null);
+  }
+  const matchingRevision = {
+    ...routeHistory.rounds[1],
+    baseRunId: "cmt_srv_1",
+    revision: 2,
+    userPrompt: "current input"
+  };
+  vmApi.restoreConversationFromHistory(
+    { ...routeHistory, rounds: [matchingRevision, ...routeHistory.rounds.slice(0, 1)] },
+    serverHead
+  );
+  assert.equal(vmApi.getState().frozen.readOnly, false);
+  assert.equal(vmApi.getState().frozen.userText, "current input");
+  assert.equal(vmApi.getState().frozen.baseRunId, "cmt_srv_1");
+  assert.equal(vmApi.getState().frozen.committedRevision, 2);
   vmApi.restoreConversationFromHistory(routeHistory);
   assert.equal(routeLabel.textContent, "快照:");
   assert.equal(routeTitle.textContent, "全能直答");
@@ -4841,6 +4878,180 @@ async function runUnitTests() {
   console.log("  [PASS] Actual template route label, rollback, snapshots and locale");
 
   vmSandbox.window.historyAccountId = "u_vm";
+  {
+    const before = customFetchHandler;
+    const lastAction = (key: string) =>
+      [...mockElements.values()].filter((el) => el.dataset.i18n === key && el.onclick).at(-1);
+    let checks = 0;
+    let chats = 0;
+    const pendingRun = "pending-other-tab";
+    customFetchHandler = async (url) => {
+      if (url === "/api/chat") {
+        chats++;
+        return Response.json(
+          { error: "session_busy", awaiting_commit: true, active_run_id: pendingRun },
+          { status: 409 }
+        );
+      }
+      if (url.endsWith("/state")) {
+        checks++;
+        if (checks === 1) return Response.json({}, { status: 503 });
+        if (checks === 2)
+          return Response.json({
+            ...serverHead,
+            occupancy_phase: "AWAITING_COMMIT",
+            active_run_id: pendingRun,
+            awaiting_commit: {
+              run_id: pendingRun,
+              exec_owner: "BROWSER_TAIL",
+              can_retry_commit: false
+            }
+          });
+        return Response.json({ ...serverHead, occupancy_phase: null });
+      }
+      return Response.json({});
+    };
+    const originalRetry = lastAction("ui.retry_commit");
+    mockElements.get("chat-input").value = "keep this question";
+    await vmApi.sendChatMessage();
+    assert.equal(baseWindow.isAwaitingCommitResolution, true);
+    assert.equal(mockElements.get("chat-input").value, "keep this question");
+    await lastAction("ui.check_pending").onclick();
+    assert.equal(baseWindow._awaitingCommitMeta.run_id, pendingRun);
+    assert.equal(baseWindow._awaitingCommitMeta.can_retry_commit, false);
+    assert.equal(lastAction("ui.retry_commit"), originalRetry);
+    await lastAction("ui.check_pending").onclick();
+    assert.equal(baseWindow.isWorkflowExecuting, false);
+    assert.equal(vmApi.getState().lastRoundSummary, "服务端摘要甲");
+    assert.equal(chats, 1);
+    assert.equal(checks, 3);
+
+    let finish!: (value: Response) => void;
+    const saved: any[] = [];
+    customFetchHandler = async (url, init) => {
+      if (url === "/api/chat")
+        return makeSseResponse([
+          event("dag_plan", { run_id: "r-origin", template: chatTemplate, nodes: [drawerNode] }),
+          event("dag_complete", {
+            run_id: "r-origin",
+            final_output: "origin response",
+            state_committed: false,
+            can_retry_commit: true
+          })
+        ]);
+      if (url.endsWith("/commit-retry")) return new Promise<Response>((r) => (finish = r));
+      if (url === "/api/history" && init?.method === "POST") {
+        const body = JSON.parse(init.body);
+        saved.push(body);
+        return Response.json({ success: true, sessionId: body.sessionId, runId: body.round.runId });
+      }
+      return Response.json({});
+    };
+    baseWindow.chatSessionId = "origin";
+    mockElements.get("chat-input").value = "origin prompt";
+    await vmApi.sendChatMessage();
+    const waiting = lastAction("ui.retry_commit").onclick();
+    vmApi.resetToRootInterface();
+    baseWindow.chatSessionId = "elsewhere";
+    baseWindow.lastRoundSummary = "unrelated";
+    vmApi.setWorkflowExecutionLocked(true);
+    finish(Response.json(serverHead));
+    await waiting;
+    assert.equal(baseWindow.isWorkflowExecuting, true);
+    assert.equal(baseWindow.lastRoundSummary, "unrelated");
+    assert.equal(saved.length, 1);
+    assert.equal(saved[0].sessionId, "origin");
+    assert.equal(saved[0].round.runId, "r-origin");
+    assert.equal(saved[0].round.userPrompt, "origin prompt");
+    assert.equal(saved[0].round.assistantOutput, "origin response");
+    vmApi.setWorkflowExecutionLocked(false);
+    customFetchHandler = before;
+  }
+  {
+    const before = customFetchHandler;
+    const accountId = "u_vm";
+    const sessionId = "fresh-first";
+    vmApi.resetToRootInterface();
+    baseWindow.chatSessionId = sessionId;
+    const saved: any[] = [];
+    const queries: string[] = [];
+    let atSend: any;
+    let expectedOp: string;
+    const state = {
+      session_id: sessionId,
+      commits: { first: { branch_id: "main", introduced_asset_ids: ["upload"] } },
+      session_asset_ledger: [{ asset_id: "upload", filename: "source.png", modality: "image" }]
+    };
+    customFetchHandler = async (url, init) => {
+      if (url === "/api/chat") {
+        expectedOp = JSON.parse(init.body).clientOpId;
+        atSend = vmApi.firstRuns(accountId, sessionId)[0]?.raw;
+        return makeSseResponse([
+          event("dag_plan", { run_id: "first", template: chatTemplate, nodes: [drawerNode] }),
+          event("dag_complete", { run_id: "first", state_committed: false, can_retry_commit: true })
+        ]);
+      }
+      if (url.includes("/run-result?")) {
+        queries.push(url);
+        if (queries.length === 1) return Response.json({}, { status: 503 });
+        return Response.json({
+          status: "committed",
+          run_id: "first",
+          base_run_id: "first",
+          revision: 1,
+          round_index: 1,
+          user_prompt: "original",
+          final_output: "official",
+          generated_media: [{ modality: "image", asset_id: "result" }],
+          state
+        });
+      }
+      if (url === "/api/history" && init?.method === "POST") {
+        const body = JSON.parse(init.body);
+        saved.push(body);
+        return Response.json({ success: true, sessionId, runId: body.round.runId });
+      }
+      return Response.json({});
+    };
+    mockElements.get("chat-input").value = "original";
+    await vmApi.sendChatMessage();
+    assert.deepEqual(JSON.parse(atSend), { sessionId, clientOpId: expectedOp! });
+    const entries = () => vmApi.firstRuns(accountId, sessionId);
+    assert.deepEqual(JSON.parse(entries()[0].raw), {
+      sessionId,
+      clientOpId: expectedOp!,
+      runId: "first"
+    });
+    vmApi.resetToRootInterface();
+    baseWindow.historyAccountId = "other";
+    await vmApi.recoverFirstRuns(accountId);
+    assert.equal(queries.length, 0);
+    baseWindow.historyAccountId = accountId;
+    await vmApi.checkFirstRun(entries()[0]);
+    assert.equal(entries().length, 1);
+    assert.equal(saved.length, 0);
+    await vmApi.checkFirstRun(entries()[0]);
+    assert.equal(queries[1], "/api/session/fresh-first/run-result?runId=first");
+    assert.equal(entries().length, 0);
+    assert.equal(saved.length, 1);
+    assert.equal(saved[0].sessionId, sessionId);
+    assert.equal(saved[0].round.assistantOutput, "official");
+    assert.equal(saved[0].round.assets[0].id, "upload");
+    assert.deepEqual(saved[0].round.generatedImageIds, ["result"]);
+    vmApi.trackFirstRun({ accountId, sessionId, clientOpId: "early" });
+    customFetchHandler = async (url) => {
+      queries.push(url);
+      return Response.json({ status: "failed" });
+    };
+    await vmApi.checkFirstRun(entries()[0]);
+    assert.equal(queries.at(-1), "/api/session/fresh-first/run-result?clientOpId=early");
+    assert.equal(entries().length, 0);
+    assert.equal(saved.length, 1);
+    customFetchHandler = before;
+    console.log(
+      "  [PASS] First run recovery before and after the plan, account isolation and retry"
+    );
+  }
   // Legacy multi-round history with branch catalog only (no gitStateSnapshot, no server commit_order):
   // switcher must stay reachable as a read-only branch catalog without fabricating parent edges.
   vmApi.restoreConversationFromHistory({
@@ -5969,7 +6180,8 @@ async function runUnitTests() {
     { status: 503, body: { awaiting_commit: true, can_retry_commit: true } }
   ];
   await vm.runInNewContext(tailCommitScript, {
-    window: { chatSessionId: "tail-session" },
+    window: { chatSessionId: "tail-session", _awaitingCommitMeta: { run_id: "tail-run" } },
+    commitHistory: { sessionId: "tail-session", current: () => true },
     t: (key: string) => uiTranslations.en[key],
     fetch: async () => {
       const response = tailResponses.shift()!;
@@ -8010,6 +8222,24 @@ async function runUnitTests() {
   }
   assert.equal(lsStore.get(runKey), storedRaw);
   assert.equal(histPostCount, 1);
+
+  for (const replacement of [null, "a newer pending copy"]) {
+    let release!: () => void;
+    histVm.fetch = () =>
+      new Promise((resolve) => {
+        release = () => resolve({ ok: false, status: 413 });
+      });
+    lsStore.delete(runKey);
+    const count = histToasts.length;
+    const late = histVm.syncSaveHistoryToCloud(bigRecord, "acct_413");
+    assert.ok(lsStore.has(runKey));
+    if (replacement) lsStore.set(runKey, replacement);
+    else lsStore.delete(runKey);
+    release();
+    assert.equal(await late, false);
+    assert.equal(lsStore.get(runKey) ?? null, replacement);
+    assert.equal(histToasts.length, count);
+  }
 
   // 30.3 Copy selector, browser failure lock release, MIME alignment, notification trigger, and DAG card selector
   assert.ok(
