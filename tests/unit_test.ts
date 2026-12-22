@@ -3896,6 +3896,7 @@ async function runUnitTests() {
       restoreConversationFromHistory,
       renderHistoryMedia,
       sendChatMessage,
+      typewriteIntoInput,
       handleSSEMessage,
       setWorkflowExecutionLocked,
       findActiveDagNode,
@@ -4162,6 +4163,7 @@ async function runUnitTests() {
   };
 
   let browserLeaseTick: (() => Promise<void>) | undefined;
+  let promptTick: (() => void) | undefined;
   class MockWorker {
     onmessage: any = null;
     onerror: any = null;
@@ -4188,10 +4190,12 @@ async function runUnitTests() {
     clearTimeout: globalThis.clearTimeout,
     setInterval: (tick: () => Promise<void>, delay: number) => {
       if (delay === 25000) browserLeaseTick = tick;
+      if (delay === 12) promptTick = tick;
       return delay;
     },
     clearInterval: (timer: number) => {
       if (timer === 25000) browserLeaseTick = undefined;
+      if (timer === 12) promptTick = undefined;
     },
     alert: () => {},
     requestAnimationFrame: (cb: () => void) => cb(),
@@ -5710,8 +5714,14 @@ async function runUnitTests() {
   // Immediately send follow-up in input box & verify actual payload sent to /api/chat carries "乙"
   capturedFetches.length = 0;
   postChatMode = "followup_ok";
-  sandboxDocument.getElementById("chat-input").value = "继续扩展乙版方案";
+  const visiblePrompt = "继续扩展乙版方案";
+  vmApi.typewriteIntoInput(visiblePrompt + "，再给出示例");
+  assert.ok(promptTick);
+  for (const _char of visiblePrompt) promptTick();
+  assert.equal(sandboxDocument.getElementById("chat-input").value, visiblePrompt);
   const sendingFollowup = vmApi.sendChatMessage({ isSwitch: false });
+  assert.equal(promptTick, undefined, "Sending mid-animation stops further prompt insertion");
+  assert.equal(sandboxDocument.getElementById("chat-input").value, "");
   assert.equal(viewSwitch.hidden, false);
   viewTree.onclick();
   assert.equal(treePanel.hidden, false);
@@ -5725,6 +5735,7 @@ async function runUnitTests() {
   const followChatReq = capturedFetches.find((f) => f.url === "/api/chat");
   assert.ok(followChatReq && followChatReq.body.clientOpId);
   assert.equal(followChatReq.body.isReRun, false);
+  assert.equal(followChatReq.body.envelope.instruction_payload, visiblePrompt);
   assert.equal(followChatReq.body.activeBranchSummary, "乙");
   assert.equal(followChatReq.body.previousRoundSummary, "乙");
   const requestsWithPendingCanvas = countChatRequests();

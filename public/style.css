@@ -586,6 +586,7 @@ button.top-pill {
   opacity: 1;
 }
 .input-area {
+  container: composer / inline-size;
   width: 100%;
   max-width: 820px;
   background: var(--glass-bg);
@@ -930,6 +931,7 @@ button.top-pill {
 
 .chat-input {
   flex: 1;
+  min-width: 0;
   background: transparent;
   border: none;
   color: var(--text-primary);
@@ -941,8 +943,30 @@ button.top-pill {
   margin: 0;
   line-height: 20px;
   height: 20px;
-  overflow-y: hidden;
+  overflow-y: auto;
   align-self: center;
+}
+/* The desktop split pane can be as narrow as a phone. */
+@container composer (max-width: 24rem) {
+  .input-row {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+  }
+  .chat-input {
+    grid-column: 1 / -1;
+    grid-row: 1;
+    width: 100%;
+  }
+  .input-actions-right {
+    margin-left: 0;
+    gap: 0.5rem;
+  }
+  .est-cost {
+    margin-left: auto;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    text-align: right;
+  }
 }
 .chat-input:focus {
   outline: none;
@@ -2624,6 +2648,26 @@ button.legal-nav-link {
 .chat-response-text p {
   margin-bottom: 0.75rem;
 }
+.chat-response-text pre {
+  max-width: 100%;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--text-secondary) transparent;
+}
+.chat-response-text pre:has(> code) {
+  margin-block: 0.875rem;
+  padding: 0.875rem 1rem;
+  border: 1px solid var(--border-color);
+  border-radius: 12px;
+  background: var(--surface-color);
+  font-size: 0.875rem;
+  line-height: 1.6;
+}
+.chat-response-text pre > code {
+  font-family: var(--font-mono, 'JetBrains Mono', ui-monospace, monospace);
+  white-space: pre;
+}
 .chat-response-text table {
   width: 100%;
   border-collapse: collapse;
@@ -3456,16 +3500,9 @@ button.legal-nav-link {
   flex-direction: column;
   min-height: 0;
 }
-.workspace-viewport.workflow-active .stream-terminal-pane .chat-area {
-  padding-bottom: 145px;
-}
-
-/* Resident Input Area flight target */
+/* Keep the composer in the flex layout as the draft and attachments grow. */
 .workspace-viewport.workflow-active .input-area-wrapper {
-  position: absolute;
-  bottom: 0;
-  left: 0;
-  right: 0;
+  position: relative;
   background: rgba(15, 17, 27, 0.92);
   backdrop-filter: blur(16px);
   -webkit-backdrop-filter: blur(16px);

@@ -3123,10 +3123,7 @@ document.addEventListener('DOMContentLoaded', () => {
     if (typeof updateEstimation === 'function') updateEstimation();
 
     // 8. Cancel any active typewriter timer
-    if (typewriterTimer) {
-      clearInterval(typewriterTimer);
-      typewriterTimer = null;
-    }
+    stopPromptTyping();
 
     // 9. Re-enable send button
     const sendBtn = document.getElementById('send-btn');
@@ -11415,6 +11412,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     if (!reRouteOptions.isSwitch) {
       if (pending) window._pendingClarificationContext = null;
+      stopPromptTyping();
       input.value = '';
       input.style.height = 'auto';
       selectedFiles = [];
@@ -14156,16 +14154,19 @@ document.addEventListener('DOMContentLoaded', () => {
   // Typewriter effect for card prompt injection
   let typewriterTimer = null;
 
+  function stopPromptTyping() {
+    if (typewriterTimer === null) return;
+    clearInterval(typewriterTimer);
+    typewriterTimer = null;
+  }
+
   function typewriteIntoInput(text) {
     const input = document.getElementById('chat-input');
     if (!input || !text) return;
 
-    if (typewriterTimer) {
-      clearInterval(typewriterTimer);
-      typewriterTimer = null;
-    }
-
+    stopPromptTyping();
     input.value = '';
+    input.style.height = 'auto';
     input.focus();
     let idx = 0;
     // Smooth, snappy typing speed (~12ms per char)
@@ -14179,8 +14180,7 @@ document.addEventListener('DOMContentLoaded', () => {
         input.style.height = Math.min(input.scrollHeight, 180) + 'px';
         if (typeof updateEstimation === 'function') updateEstimation();
       } else {
-        clearInterval(typewriterTimer);
-        typewriterTimer = null;
+        stopPromptTyping();
         input.focus();
         input.selectionStart = input.selectionEnd = input.value.length;
       }
@@ -14188,12 +14188,7 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   // Clear typewriter if user starts manual typing
-  document.getElementById('chat-input')?.addEventListener('input', () => {
-    if (typewriterTimer) {
-      clearInterval(typewriterTimer);
-      typewriterTimer = null;
-    }
-  });
+  document.getElementById('chat-input')?.addEventListener('input', stopPromptTyping);
 
   // Stage 1: Bind Suggested Prompt Cards Click Handler (Typewriter fill only, submit enters console)
   document.querySelectorAll('.suggested-prompts-grid .prompt-card').forEach(card => {
@@ -14309,7 +14304,8 @@ document.addEventListener('DOMContentLoaded', () => {
     const positionMenu = () => {
       if (settingsMenu.style.display !== 'flex') return;
       const right = popoverWrapper.getBoundingClientRect().right;
-      const offset = Math.max(0, settingsMenu.offsetWidth + 10 - right);
+      const paneLeft = popoverWrapper.closest('.stream-terminal-pane')?.getBoundingClientRect().left ?? 0;
+      const offset = Math.max(0, paneLeft + 10 + settingsMenu.offsetWidth - right);
       settingsMenu.style.setProperty('--prefs-right', -offset + 'px');
     };
     window.addEventListener('resize', positionMenu);
