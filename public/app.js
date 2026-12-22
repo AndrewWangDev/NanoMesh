@@ -4756,21 +4756,74 @@ document.addEventListener('DOMContentLoaded', () => {
 
   let activeHistoryPointer = null;
   let deferredHistoryListRender = false;
-  let deferredHistoryRenderTimer = null;
 
-  function clearActiveHistoryPointer(flushDeferred = true) {
-    activeHistoryPointer = null;
-    if (flushDeferred && deferredHistoryListRender) {
-      if (deferredHistoryRenderTimer) clearTimeout(deferredHistoryRenderTimer);
-      // Run on the next macrotask so any pending native click dispatches on the untouched target first.
-      deferredHistoryRenderTimer = setTimeout(() => {
-        deferredHistoryRenderTimer = null;
-        if (!activeHistoryPointer && deferredHistoryListRender) {
-          deferredHistoryListRender = false;
-          renderHistoryList();
-        }
-      }, 0);
+  function finishHistoryPointer(cancelled = false) {
+    // An invalidated press must not click a replacement row. Don't retain the old account or DOM.
+    activeHistoryPointer = cancelled ? { cancelled: true } : null;
+    if (deferredHistoryListRender) {
+      deferredHistoryListRender = false;
+      renderHistoryList();
     }
+  }
+
+  function historyPointerAction(target, card) {
+    return target?.closest?.('button') || card;
+  }
+
+  function beginHistoryPointer(e) {
+    if (e.isPrimary === false || e.button !== 0) return;
+    const card = e.target?.closest?.('.history-trace-card');
+    const action = historyPointerAction(e.target, card);
+    if (!card || action.disabled) {
+      finishHistoryPointer();
+      return;
+    }
+    activeHistoryPointer = {
+      pointerId: e.pointerId,
+      action,
+      cardKey: card.dataset.cardKey,
+      accountId: window.historyAccountId,
+      sessionId: card.dataset.sessionId
+    };
+  }
+
+  function matchesHistoryPress(target, press) {
+    const card = target?.closest?.('.history-trace-card');
+    return !press.cancelled && press.accountId === window.historyAccountId &&
+      card?.dataset.cardKey === press.cardKey && card?.dataset.sessionId === press.sessionId &&
+      historyPointerAction(target, card) === press.action && !press.action.disabled;
+  }
+
+  function releaseHistoryPointer(e) {
+    const press = activeHistoryPointer;
+    if (!press || press.cancelled || press.pointerId !== e.pointerId) return;
+    // A touch click may be hit-tested after pointerup. Keep the list still through dispatch.
+    if (e.type === 'pointercancel') finishHistoryPointer();
+    else if (!matchesHistoryPress(e.target, press)) cancelHistoryPress();
+  }
+
+  function cancelHistoryPress() {
+    if (activeHistoryPointer) finishHistoryPointer(true);
+  }
+
+  function guardHistoryClick(e) {
+    const press = activeHistoryPointer;
+    if (!press || e.detail === 0) return;
+    if (!matchesHistoryPress(e.target, press)) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      finishHistoryPointer();
+    }
+  }
+
+  function bindHistoryClick(element, handler) {
+    element.addEventListener('click', (e) => {
+      try {
+        handler(e);
+      } finally {
+        finishHistoryPointer();
+      }
+    });
   }
 
   function initHistoryDrawer() {
@@ -4806,31 +4859,12 @@ document.addEventListener('DOMContentLoaded', () => {
       closeHistoryDrawer(true);
     });
 
-    // Pointer-safe interaction guard: defer non-destructive list reconciles while a card press is active.
-    listEl?.addEventListener('pointerdown', (e) => {
-      if (e.pointerType === 'mouse' && e.button !== 0) return;
-      const card = e.target?.closest?.('.history-trace-card');
-      if (!card) return;
-      activeHistoryPointer = {
-        pointerId: e.pointerId,
-        cardKey: card.dataset.cardKey || '',
-        accountId: window.historyAccountId || null,
-        sessionId: card.dataset.sessionId || ''
-      };
-    });
-    window.addEventListener('pointerup', (e) => {
-      if (activeHistoryPointer && (activeHistoryPointer.pointerId === undefined || activeHistoryPointer.pointerId === e.pointerId)) {
-        clearActiveHistoryPointer(true);
-      }
-    });
-    window.addEventListener('pointercancel', (e) => {
-      if (activeHistoryPointer && (activeHistoryPointer.pointerId === undefined || activeHistoryPointer.pointerId === e.pointerId)) {
-        clearActiveHistoryPointer(true);
-      }
-    });
-    window.addEventListener('blur', () => {
-      if (activeHistoryPointer) clearActiveHistoryPointer(true);
-    });
+    document.addEventListener('pointerdown', beginHistoryPointer, true);
+    document.addEventListener('pointerup', releaseHistoryPointer, true);
+    document.addEventListener('pointercancel', releaseHistoryPointer, true);
+    document.addEventListener('click', guardHistoryClick, true);
+    listEl?.addEventListener('contextmenu', cancelHistoryPress);
+    window.addEventListener('blur', cancelHistoryPress);
 
     // Close only when clicking anywhere outside of the drawer, toggle button, fixed popover, and active modals
     document.addEventListener('click', (e) => {
@@ -4853,6 +4887,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     // Close fixed menu on drawer scroll
     listEl?.addEventListener('scroll', () => {
+      cancelHistoryPress();
       closeFixedTraceMenu(false);
     }, { passive: true });
 
@@ -4891,7 +4926,7 @@ document.addEventListener('DOMContentLoaded', () => {
   function closeHistoryDrawer(restoreFocus = false) {
     historySelection = null;
     clearHistoryOpeningTarget();
-    clearActiveHistoryPointer(false);
+    activeHistoryPointer = null;
     deferredHistoryListRender = false;
     const drawer = document.getElementById('history-drawer');
     const toggleBtn = document.getElementById('history-drawer-toggle');
@@ -6310,13 +6345,13 @@ document.addEventListener('DOMContentLoaded', () => {
     };
 
     // Bind handlers ONCE per reused DOM element to prevent listener accumulation across refreshes.
-    openBtn.addEventListener('click', (e) => {
+    bindHistoryClick(openBtn, (e) => {
       e.stopPropagation();
       triggerOpenCard();
     });
 
     // Cover minor card padding/gap areas outside interactive child buttons so clicks never silently drop.
-    card.addEventListener('click', (e) => {
+    bindHistoryClick(card, (e) => {
       if (e.target?.closest?.('.trace-open-btn, .trace-more-btn, .retry-history-save')) return;
       e.stopPropagation();
       triggerOpenCard();
@@ -6324,12 +6359,14 @@ document.addEventListener('DOMContentLoaded', () => {
 
     moreBtn.addEventListener('click', (e) => {
       e.stopPropagation();
-      const curState = historyCardState.get(card);
-      if (!curState?.ref || moreBtn.disabled) return;
-      openFixedTraceMenu(curState.ref, moreBtn);
+      // Resolve the clicked row first, then measure the button at its final position.
+      const ref = historyCardState.get(card)?.ref;
+      finishHistoryPointer();
+      if (!ref || !moreBtn.isConnected || moreBtn.disabled) return;
+      openFixedTraceMenu(ref, moreBtn);
     });
 
-    retrySaveBtn.addEventListener('click', (e) => {
+    bindHistoryClick(retrySaveBtn, (e) => {
       e.stopPropagation();
       const curState = historyCardState.get(card);
       if (!curState?.ref?.sessionId || !resolveHistoryTarget(curState.ref)) return;
@@ -6421,14 +6458,14 @@ document.addEventListener('DOMContentLoaded', () => {
       // Security/deletion check during active pointer press:
       // Defer non-destructive refreshes until pointerup/click completes, EXCEPT immediately
       // update if the account changed or the pressed session was deleted.
-      if (activeHistoryPointer) {
+      if (activeHistoryPointer && !activeHistoryPointer.cancelled) {
         const accountChanged = activeHistoryPointer.accountId !== accountId;
         const pressedDeleted = Boolean(
           activeHistoryPointer.sessionId &&
           !history.some(item => item.sessionId === activeHistoryPointer.sessionId)
         );
         if (accountChanged || pressedDeleted) {
-          activeHistoryPointer = null;
+          activeHistoryPointer = { cancelled: true };
           deferredHistoryListRender = false;
         } else {
           deferredHistoryListRender = true;

@@ -3883,14 +3883,7 @@ async function runUnitTests() {
       renderHistoryList,
       getAuthInitState: () => authInitState,
       getHistoryCardNodesCount: () => historyCardNodes.size,
-      setActiveHistoryPointerForTest: (v) => { activeHistoryPointer = v; },
-      flushPendingHistoryRenderForTest: () => {
-        activeHistoryPointer = null;
-        if (deferredHistoryListRender) {
-          deferredHistoryListRender = false;
-          renderHistoryList();
-        }
-      },
+      beginHistoryPointer, releaseHistoryPointer, guardHistoryClick,
       setHistoryListStatusForTest: (s) => { historyListStatus = s; },
       openHistoryDrawer,
       openFixedTraceMenu,
@@ -3989,6 +3982,7 @@ async function runUnitTests() {
 
   const mockElements = new Map<string, any>();
   const docListeners = new Map<string, Array<(e: any) => void>>();
+  const cardClicks = new WeakMap<object, (e: any) => void>();
   const makeEl = (id: string) => {
     const classes = new Set<string>();
     const attrs = new Map<string, string>();
@@ -4085,7 +4079,9 @@ async function runUnitTests() {
       getAttribute: (k: string) => (attrs.has(k) ? attrs.get(k)! : null),
       setAttribute: (k: string, v: string) => attrs.set(k, String(v)),
       removeAttribute: (k: string) => attrs.delete(k),
-      addEventListener: () => {},
+      addEventListener(type: string, handler: (e: any) => void) {
+        if (type === "click") cardClicks.set(this, handler);
+      },
       focus: () => {
         if (sandboxDocument) sandboxDocument.activeElement = el;
       },
@@ -5231,8 +5227,26 @@ async function runUnitTests() {
     );
     assert.equal(cardA0.classList.contains("is-pinned"), true);
 
-    // Active pointer press defers non-destructive refresh until pointerup
-    vmApi.setActiveHistoryPointerForTest({ accountId: "u_vm", sessionId: "s_reuse_b" });
+    // Touch compatibility clicks can be dispatched in a later task than pointerup.
+    const pressEvent = (card: any, button = card.children[0]) => {
+      button.closest = (selector: string) =>
+        selector === ".history-trace-card" ? card : selector === "button" ? button : null;
+      return { pointerId: 8, pointerType: "touch", button: 0, target: button };
+    };
+    const clickBlocked = (press: ReturnType<typeof pressEvent>, detail = 1) => {
+      let stopped = false;
+      let prevented = false;
+      vmApi.guardHistoryClick({
+        ...press,
+        detail,
+        preventDefault: () => (prevented = true),
+        stopImmediatePropagation: () => (stopped = true)
+      });
+      assert.equal(stopped, prevented);
+      return stopped;
+    };
+    const pressB = pressEvent(cardB0);
+    vmApi.beginHistoryPointer(pressB);
     storageMap.set(
       accountStorageKey,
       JSON.stringify([
@@ -5269,12 +5283,46 @@ async function runUnitTests() {
       2,
       "Non-destructive refresh must defer while pointer is held on Card B"
     );
-    vmApi.flushPendingHistoryRenderForTest();
-    assert.equal(cardsBox.children.length, 3, "Deferred refresh must flush after pointer release");
+    vmApi.releaseHistoryPointer({ ...pressB, type: "pointerup" });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    vmApi.renderHistoryList();
+    assert.equal(cardsBox.children.length, 2, "Keep original order between release and click");
+    assert.equal(clickBlocked(pressB), false);
+    const wasExecuting = vmSandbox.window.isWorkflowExecuting;
+    vmSandbox.window.isWorkflowExecuting = true;
+    try {
+      cardClicks.get(pressB.target)!({ stopPropagation() {} });
+    } finally {
+      vmSandbox.window.isWorkflowExecuting = wasExecuting;
+    }
+    assert.equal(cardsBox.children.length, 3, "Deferred refresh must flush after click");
     assert.equal(cardsBox.children[2], cardB0, "Card B DOM node still reused after reorder");
 
+    vmApi.beginHistoryPointer(pressB);
+    assert.equal(clickBlocked(pressEvent(cardA0)), true, "Reject a different session");
+    vmApi.beginHistoryPointer(pressB);
+    assert.equal(clickBlocked(pressEvent(cardB0, cardB0.children[1].children[0])), true);
+    vmApi.beginHistoryPointer(pressB);
+    assert.equal(clickBlocked(pressEvent(cardA0), 0), false, "Keyboard clicks stay independent");
+    const reordered = JSON.parse(storageMap.get(accountStorageKey)!);
+    storageMap.set(accountStorageKey, JSON.stringify(reordered.slice(1)));
+    vmApi.renderHistoryList();
+    vmApi.releaseHistoryPointer({ ...pressB, type: "pointercancel", pointerId: 9 });
+    assert.equal(cardsBox.children.length, 3, "Ignore unrelated pointer cancellation");
+    vmApi.releaseHistoryPointer({ ...pressB, type: "pointercancel" });
+    assert.equal(cardsBox.children.length, 2, "Scrolling releases the pending refresh");
+
+    vmApi.beginHistoryPointer(pressB);
+    vmSandbox.window.historyAccountId = "u_other";
+    vmApi.renderHistoryList();
+    assert.equal(cardsBox.children.length, 0, "Account changes immediately remove old rows");
+    vmSandbox.window.historyAccountId = "u_vm";
+    vmApi.renderHistoryList();
+    const restoredB = pressEvent(cardsBox.children[1]);
+    assert.equal(clickBlocked(restoredB), true, "An old touch cannot activate a replacement row");
+
     // Active pointer press on a DELETED session must bypass deferral immediately
-    vmApi.setActiveHistoryPointerForTest({ accountId: "u_vm", sessionId: "s_reuse_b" });
+    vmApi.beginHistoryPointer(restoredB);
     storageMap.set(
       accountStorageKey,
       JSON.stringify([
@@ -5294,6 +5342,7 @@ async function runUnitTests() {
       1,
       "Deleted pressed session must immediately bypass pointer deferral"
     );
+    assert.equal(clickBlocked(pressEvent(cardsBox.children[0])), true);
 
     // ⑦ Shared modal danger-first focus, double-submit guard & unified top-most Escape layering
     const origGetById = sandboxDocument.getElementById;
