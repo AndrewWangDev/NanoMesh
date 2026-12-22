@@ -3862,16 +3862,39 @@ async function runUnitTests() {
         .replace(/^export /gm, "")
     )
     .replace(
-      "document.addEventListener('DOMContentLoaded', async () => {",
-      "window.__bootApp = async () => {"
+      /document\.addEventListener\('DOMContentLoaded', (?:async )?\(\) => \{/,
+      "window.__bootApp = () => {"
     )
-    .replace("\n  }\n});", "\n  }\n};")
+    .replace(
+      /\n  return bootstrapAuthSession\(initialAuthFetchPromise\);\n\}\);/,
+      "\n  return bootstrapAuthSession(initialAuthFetchPromise);\n};"
+    )
     .replace(
       "    // Passkey Add Button",
       `    window._testApi = {
       getState: () => ({ gitState: window.gitState, lastRoundSummary: window.lastRoundSummary, currentDagBaseSummary: window.currentDagBaseSummary, chatRoundIndex: window.chatRoundIndex, frozen: window._currentRoundFrozenInput, isWorkflowExecuting, pendingModifiedRoleIds: window.pendingModifiedRoleIds, stagedDraft: window._stagedCanvasDraft }),
       hydrateGitStateFromServer,
       firstRuns, recoverFirstRuns, trackFirstRun, checkFirstRun,
+      resolveHistoryTarget, openHistoryConversation, retryHistorySessionRecovery, closeHistoryDrawer, captureCommitScope,
+      getHistoryRecoveryState: () => _historyRecoveryState,
+      getSessionHistoryCache: () => _sessionHistoryCache,
+      getActiveDagNodes: () => activeDagNodes,
+      bootstrapAuthSession,
+      renderHistoryList,
+      getAuthInitState: () => authInitState,
+      getHistoryCardNodesCount: () => historyCardNodes.size,
+      setActiveHistoryPointerForTest: (v) => { activeHistoryPointer = v; },
+      flushPendingHistoryRenderForTest: () => {
+        activeHistoryPointer = null;
+        if (deferredHistoryListRender) {
+          deferredHistoryListRender = false;
+          renderHistoryList();
+        }
+      },
+      setHistoryListStatusForTest: (s) => { historyListStatus = s; },
+      openHistoryDrawer,
+      openFixedTraceMenu,
+      closeFixedTraceMenu,
       syncSaveHistoryToCloud,
       fetchCloudHistory,
       rollbackTurnToPreFlight,
@@ -3965,20 +3988,27 @@ async function runUnitTests() {
     );
 
   const mockElements = new Map<string, any>();
+  const docListeners = new Map<string, Array<(e: any) => void>>();
   const makeEl = (id: string) => {
     const classes = new Set<string>();
+    const attrs = new Map<string, string>();
     const el: any = {
       id,
       value: "",
       innerHTML: "",
       textContent: "",
       disabled: false,
+      hidden: false,
+      isConnected: true,
       style: {},
       dataset: {},
       children: [],
       scrollHeight: 100,
       scrollTop: 0,
       clientHeight: 100,
+      get childElementCount() {
+        return this.children.length;
+      },
       classList: {
         add: (...c: string[]) => c.forEach((x) => classes.add(x)),
         remove: (...c: string[]) => c.forEach((x) => classes.delete(x)),
@@ -3993,18 +4023,53 @@ async function runUnitTests() {
         contains: (c: string) => classes.has(c)
       },
       appendChild(child: any) {
+        const idx = this.children.indexOf(child);
+        if (idx >= 0) this.children.splice(idx, 1);
+        if (child && typeof child === "object") child.parentNode = this;
         this.children.push(child);
         return child;
       },
       replaceChildren(...children: any[]) {
         this.children = children;
+        for (const child of children) {
+          if (child && typeof child === "object") child.parentNode = this;
+        }
       },
       prepend(child: any) {
+        const idx = this.children.indexOf(child);
+        if (idx >= 0) this.children.splice(idx, 1);
+        if (child && typeof child === "object") child.parentNode = this;
         this.children.unshift(child);
       },
-      insertBefore(child: any) {
-        this.children.unshift(child);
+      insertBefore(child: any, ref?: any) {
+        const idx = this.children.indexOf(child);
+        if (idx >= 0) this.children.splice(idx, 1);
+        if (child && typeof child === "object") child.parentNode = this;
+        if (arguments.length >= 2) {
+          if (ref == null) {
+            this.children.push(child);
+          } else {
+            const refIdx = this.children.indexOf(ref);
+            if (refIdx >= 0) this.children.splice(refIdx, 0, child);
+            else this.children.push(child);
+          }
+        } else {
+          this.children.unshift(child);
+        }
         return child;
+      },
+      removeChild(child: any) {
+        const idx = this.children.indexOf(child);
+        if (idx >= 0) this.children.splice(idx, 1);
+        if (child && typeof child === "object") child.parentNode = null;
+        return child;
+      },
+      contains(target: any) {
+        if (!target) return false;
+        if (target === this) return true;
+        return this.children.some(
+          (c: any) => c === target || (typeof c?.contains === "function" && c.contains(target))
+        );
       },
       querySelector: () => null,
       querySelectorAll: () => [],
@@ -4017,11 +4082,18 @@ async function runUnitTests() {
         right: 100,
         bottom: 100
       }),
-      getAttribute: () => null,
-      setAttribute: () => {},
+      getAttribute: (k: string) => (attrs.has(k) ? attrs.get(k)! : null),
+      setAttribute: (k: string, v: string) => attrs.set(k, String(v)),
+      removeAttribute: (k: string) => attrs.delete(k),
       addEventListener: () => {},
-      focus: () => {},
-      remove: () => {}
+      focus: () => {
+        if (sandboxDocument) sandboxDocument.activeElement = el;
+      },
+      remove: () => {
+        if (el.parentNode && typeof el.parentNode.removeChild === "function") {
+          el.parentNode.removeChild(el);
+        }
+      }
     };
     el.parentNode = { insertBefore: (c: any) => el.insertBefore(c) };
     mockElements.set(id, el);
@@ -4078,12 +4150,17 @@ async function runUnitTests() {
   baseWindow.window = baseWindow;
 
   const sandboxDocument: any = {
+    activeElement: null,
     getElementById: (id: string) => mockElements.get(id) || makeEl(id),
     querySelector: () => null,
     querySelectorAll: () => [],
     createElement: (tag: string) => makeEl(`dyn-${tag}-${Math.random()}`),
+    createTextNode: (text: string) => ({ nodeType: 3, textContent: String(text ?? "") }),
     createElementNS: (_ns: string, tag: string) => makeEl(`svg-${tag}-${Math.random()}`),
-    addEventListener: () => {},
+    addEventListener: (event: string, listener: (e: any) => void) => {
+      if (!docListeners.has(event)) docListeners.set(event, []);
+      docListeners.get(event)!.push(listener);
+    },
     documentElement: makeEl("html"),
     body: makeEl("body")
   };
@@ -4161,6 +4238,26 @@ async function runUnitTests() {
   const appBoot = vmSandbox.window.__bootApp();
   customFetchHandler = null;
   assert.equal(capturedFetches.at(-1)?.url, "/api/auth/me");
+  // Batch 3 (⑥): Synchronous DOM binding must complete BEFORE /api/auth/me resolves
+  assert.ok(
+    vmSandbox.window._testApi,
+    "DOMContentLoaded bindings must execute synchronously while /api/auth/me is pending"
+  );
+  assert.equal(
+    vmSandbox.window._testApi.getAuthInitState(),
+    "checking",
+    "authInitState must be 'checking' while /api/auth/me is pending"
+  );
+  assert.equal(
+    vmSandbox.window.historyAccountId ?? null,
+    null,
+    "Must not populate historyAccountId before /api/auth/me settles"
+  );
+  assert.equal(
+    capturedFetches.filter((f) => f.url === "/api/history" && f.method === "GET").length,
+    0,
+    "Must not fetch /api/history before auth resolves"
+  );
   const startupInput = mockElements.get("chat-input");
   startupInput.value = "x".repeat(101);
   changeTestLocale("en");
@@ -4168,8 +4265,22 @@ async function runUnitTests() {
   changeTestLocale("zh");
   assert.equal(mockElements.get("est-cost").textContent, "预估: ~3 ⚡");
   changeTestLocale("en");
+  const historyGetsBeforeAuth = capturedFetches.filter(
+    (f) => f.url === "/api/history" && f.method === "GET"
+  ).length;
   resolveAuthCheck(Response.json({ user_id: "u_vm", username: "VMUser", credits: 100 }));
   await appBoot;
+  assert.equal(
+    vmSandbox.window._testApi.getAuthInitState(),
+    "authenticated",
+    "authInitState must transition to 'authenticated' after /api/auth/me 200"
+  );
+  assert.equal(
+    capturedFetches.filter((f) => f.url === "/api/history" && f.method === "GET").length -
+      historyGetsBeforeAuth,
+    1,
+    "Initial authenticated bootstrap must issue strictly 1 GET /api/history (no duplicate)"
+  );
   assert.equal(mockElements.get("macro-reroute-label").textContent, "Rerun (No changes)");
   startupInput.value = "";
   changeTestLocale("zh");
@@ -4242,6 +4353,1057 @@ async function runUnitTests() {
     rounds: Array.from({ length: 10 }, (_, i) => ({ roundIndex: i + 1 }))
   };
   const accountStorageKey = "nanomesh_trace_history:u_vm";
+  {
+    const ref = { accountId: "u_vm", sessionId: "session_b", legacyId: "same" };
+    const records = [
+      { sessionId: "session_a", id: "same" },
+      { sessionId: "session_b", id: "same" },
+      { id: "legacy" }
+    ];
+    storageMap.set(accountStorageKey, JSON.stringify(records));
+    assert.equal(vmApi.resolveHistoryTarget(ref).item.sessionId, "session_b");
+    records[1].id = "refreshed";
+    storageMap.set(accountStorageKey, JSON.stringify(records));
+    assert.equal(vmApi.resolveHistoryTarget(ref).item.id, "refreshed");
+    assert.equal(vmApi.resolveHistoryTarget({ ...ref, accountId: "wrong" }), null);
+    assert.equal(
+      vmApi.resolveHistoryTarget({ ...ref, sessionId: "", legacyId: "legacy" }).item.id,
+      "legacy"
+    );
+
+    const scope = vmApi.captureCommitScope();
+    const reqCount = capturedFetches.length;
+    vmApi.setWorkflowExecutionLocked(true);
+    await vmApi.openHistoryConversation(records[1]);
+    assert.equal(capturedFetches.length, reqCount);
+    assert.equal(mockElements.get("history-new-chat-btn").disabled, true);
+    assert.equal(mockElements.get("history-navigation-status").hidden, false);
+    vmApi.setWorkflowExecutionLocked(false);
+    assert.equal(mockElements.get("history-new-chat-btn").disabled, false);
+    assert.equal(mockElements.get("history-navigation-status").hidden, true);
+
+    let finish!: () => void;
+    const delay = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    customFetchHandler = async (url) => {
+      await delay;
+      return Response.json(url.startsWith("/api/history") ? { rounds: [], nextBefore: null } : {});
+    };
+    const opening = vmApi.openHistoryConversation(records[1]);
+    assert.equal(capturedFetches.length, reqCount + 2);
+    vmApi.closeHistoryDrawer();
+    finish();
+    await opening;
+    customFetchHandler = null;
+    assert.ok(scope.current(), "Closing the drawer must preserve the active commit scope");
+    assert.equal(vmSandbox.window.chatSessionId, scope.sessionId);
+    console.log("  [PASS] History session identity, navigation lock and late responses");
+  }
+  {
+    // Batch 2 (⑤): Full session recovery after history/state load failures vs ordinary pagination
+    const savedSessId = vmSandbox.window.chatSessionId;
+    const savedFrozen = JSON.parse(JSON.stringify(vmSandbox.window._currentRoundFrozenInput));
+    const sessRec = { sessionId: "sess_rec_5", id: "trace_rec_5", title: "Recovery Session" };
+    const sampleNodes = [
+      {
+        node_id: "n1",
+        role_id: "role_writer",
+        status: "completed",
+        selected_model: { model_id: "model-alpha" },
+        custom_prompt: "be concise"
+      }
+    ];
+    const samplePage = {
+      rounds: [
+        {
+          runId: "c1",
+          baseRunId: "c1",
+          roundIndex: 1,
+          revision: 1,
+          userPrompt: "first question",
+          assistantOutput: "summary s5",
+          nodes: sampleNodes
+        }
+      ],
+      nextBefore: null
+    };
+    const sampleState = {
+      session_id: "sess_rec_5",
+      active_branch_id: "branch_b",
+      commit_order: ["c1"],
+      branches: {
+        branch_b: {
+          branch_id: "branch_b",
+          topic: "Branch B",
+          head_commit_id: "c1",
+          last_summary: "summary s5",
+          lineage_asset_ids: []
+        }
+      },
+      commits: {
+        c1: {
+          commit_id: "c1",
+          branch_id: "branch_b",
+          round_index: 1,
+          revision: 1,
+          user_prompt: "first question",
+          output_summary: "summary s5"
+        }
+      },
+      session_asset_ledger: [],
+      history_generated_asset_ids_by_run: { c1: [] }
+    };
+
+    const findElements = (root: any, pred: (el: any) => boolean, out: any[] = []) => {
+      if (!root) return out;
+      if (pred(root)) out.push(root);
+      for (const child of root.children || []) findElements(child, pred, out);
+      return out;
+    };
+
+    // ⑤-04 + ⑤-05 + ⑤-24: Both 503, fail 3 times without duplicating banners, preserve unsent input, then succeed
+    let mode: "both_503" | "state_503" | "page_503" | "ok" | "deleted_410" = "both_503";
+    customFetchHandler = async (url) => {
+      if (url.startsWith("/api/history")) {
+        if (mode === "both_503" || mode === "page_503")
+          return Response.json({ error: "unavailable" }, { status: 503 });
+        return Response.json(samplePage);
+      }
+      if (url.includes("/state?history_media=1")) {
+        if (mode === "both_503" || mode === "state_503")
+          return Response.json({ error: "unavailable" }, { status: 503 });
+        if (mode === "deleted_410")
+          return Response.json({ error: "session_deleted" }, { status: 410 });
+        return Response.json(sampleState);
+      }
+      return Response.json({});
+    };
+
+    mockElements.get("chat-input").value = "unsent draft text";
+    await vmApi.openHistoryConversation(sessRec);
+    assert.equal(vmApi.getHistoryRecoveryState().status, "both_failed");
+    assert.equal(vmSandbox.window.chatSessionId, "sess_rec_5");
+    assert.equal(vmApi.getState().frozen.readOnly, true);
+
+    // Follow-up must be blocked while stateOk === false (do not fabricate round 1)
+    const fetchesBeforeBlockedSend = capturedFetches.length;
+    await vmApi.sendChatMessage();
+    assert.equal(
+      capturedFetches.length,
+      fetchesBeforeBlockedSend,
+      "Follow-up must not fire while session state failed to load"
+    );
+    assert.equal(
+      mockElements.get("chat-input").value,
+      "unsent draft text",
+      "Unsent draft must remain intact"
+    );
+
+    const flowEl = mockElements.get("messages-flow");
+    const getRetryBtns = () =>
+      findElements(flowEl, (el) =>
+        String(el.className || "").includes("history-retry-recovery-button")
+      );
+    const getRecoveryBanners = () =>
+      findElements(flowEl, (el) => String(el.className || "").includes("history-recovery-banner"));
+    assert.equal(getRetryBtns().length, 1);
+    assert.equal(getRecoveryBanners().length, 1);
+
+    // Consecutive 503 retries must not duplicate recovery banners
+    await getRetryBtns()[0].onclick();
+    await getRetryBtns()[0].onclick();
+    assert.equal(
+      getRecoveryBanners().length,
+      1,
+      "Repeated failed retries must not duplicate banners"
+    );
+    assert.equal(mockElements.get("chat-input").value, "unsent draft text");
+
+    // Now server recovers -> retry must restore full session state, round index, summary, branch, canvas, and readOnly=false
+    mode = "ok";
+    await getRetryBtns()[0].onclick();
+    assert.equal(vmApi.getHistoryRecoveryState().status, "complete");
+    assert.equal(vmApi.getState().chatRoundIndex, 1);
+    assert.equal(vmApi.getState().lastRoundSummary, "summary s5");
+    assert.equal(vmApi.getState().currentDagBaseSummary, "summary s5");
+    assert.equal(vmApi.getState().gitState.activeBranchId, "branch_b");
+    assert.equal(vmApi.getState().frozen.readOnly, false);
+    assert.equal(getRecoveryBanners().length, 0);
+    assert.equal(
+      mockElements.get("chat-input").value,
+      "unsent draft text",
+      "Successful retry must preserve unsent draft"
+    );
+
+    // ⑤-03: page 200 (nextBefore: null) + state 503 must STILL show retry button and recover full state on retry
+    mode = "state_503";
+    await vmApi.openHistoryConversation({
+      ...sessRec,
+      sessionId: "sess_rec_5_s",
+      id: "trace_rec_5_s"
+    });
+    assert.equal(vmApi.getHistoryRecoveryState().status, "state_failed");
+    assert.equal(
+      getRetryBtns().length,
+      1,
+      "State-only 503 with nextBefore=null must still render Retry button"
+    );
+    mode = "ok";
+    await getRetryBtns()[0].onclick();
+    assert.equal(vmApi.getHistoryRecoveryState().status, "complete");
+    assert.equal(vmApi.getState().gitState.activeBranchId, "branch_b");
+    assert.equal(vmApi.getState().frozen.readOnly, false);
+
+    // ⑤-21: Deleted session (410) must NOT restore as normal usable session
+    const prevSessBefore410 = vmSandbox.window.chatSessionId;
+    mode = "deleted_410";
+    await vmApi.openHistoryConversation({ sessionId: "sess_deleted_410", id: "trace_del_410" });
+    assert.equal(
+      vmSandbox.window.chatSessionId,
+      prevSessBefore410,
+      "410 deleted session must not overwrite active session"
+    );
+
+    // ⑤-17 + ⑤-18: Switching session or account during in-flight retry discards stale response
+    mode = "both_503";
+    await vmApi.openHistoryConversation(sessRec);
+    let releaseRetry!: () => void;
+    const retryGate = new Promise<void>((resolve) => {
+      releaseRetry = resolve;
+    });
+    customFetchHandler = async (url) => {
+      await retryGate;
+      return Response.json(url.startsWith("/api/history") ? samplePage : sampleState);
+    };
+    const inFlightRetry = getRetryBtns()[0].onclick();
+    vmSandbox.window.historyAccountId = "u_other";
+    releaseRetry();
+    await inFlightRetry;
+    assert.equal(
+      vmApi.getHistoryRecoveryState().status,
+      "both_failed",
+      "Stale retry after account switch must be discarded"
+    );
+    vmSandbox.window.historyAccountId = "u_vm";
+
+    // ⑤-P1-A: Alternating failure (round 1 stale snapshot + round 2 fresh transcript) must NOT mix stale state
+    {
+      const altRec = { sessionId: "sess_alt_round", id: "trace_alt_round", title: "Alt Round" };
+      const round1 = {
+        runId: "c_alt_1",
+        baseRunId: "c_alt_1",
+        roundIndex: 1,
+        revision: 1,
+        userPrompt: "Q1",
+        assistantOutput: "summary r1",
+        nodes: [
+          {
+            node_id: "n1",
+            role_id: "role_writer",
+            status: "completed",
+            selected_model: { model_id: "m-r1" }
+          }
+        ]
+      };
+      const round2 = {
+        runId: "c_alt_2",
+        baseRunId: "c_alt_2",
+        roundIndex: 2,
+        revision: 1,
+        userPrompt: "Q2",
+        assistantOutput: "summary r2",
+        nodes: [
+          {
+            node_id: "n1",
+            role_id: "role_writer",
+            status: "completed",
+            selected_model: { model_id: "m-r2" }
+          }
+        ]
+      };
+      const snapR1 = {
+        session_id: "sess_alt_round",
+        active_branch_id: "main",
+        commit_order: ["c_alt_1"],
+        branches: {
+          main: {
+            branch_id: "main",
+            topic: "Main",
+            head_commit_id: "c_alt_1",
+            last_summary: "summary r1",
+            lineage_asset_ids: []
+          }
+        },
+        commits: {
+          c_alt_1: {
+            commit_id: "c_alt_1",
+            branch_id: "main",
+            round_index: 1,
+            revision: 1,
+            user_prompt: "Q1",
+            output_summary: "summary r1"
+          }
+        },
+        session_asset_ledger: [],
+        history_generated_asset_ids_by_run: { c_alt_1: [] }
+      };
+      const snapR2 = {
+        session_id: "sess_alt_round",
+        active_branch_id: "main",
+        commit_order: ["c_alt_1", "c_alt_2"],
+        branches: {
+          main: {
+            branch_id: "main",
+            topic: "Main",
+            head_commit_id: "c_alt_2",
+            last_summary: "summary r2",
+            lineage_asset_ids: []
+          }
+        },
+        commits: {
+          ...snapR1.commits,
+          c_alt_2: {
+            commit_id: "c_alt_2",
+            branch_id: "main",
+            round_index: 2,
+            revision: 1,
+            user_prompt: "Q2",
+            output_summary: "summary r2"
+          }
+        },
+        session_asset_ledger: [],
+        history_generated_asset_ids_by_run: { c_alt_1: [], c_alt_2: [] }
+      };
+
+      let step = 0;
+      const sentChatPayloads: any[] = [];
+      customFetchHandler = async (url, init) => {
+        if (url === "/api/chat") {
+          sentChatPayloads.push(JSON.parse(String(init?.body || "{}")));
+          return new Response(
+            `event: dag_error\ndata: ${JSON.stringify({ run_id: "mock_stop", error: "stop" })}\n\n`,
+            { status: 200, headers: { "Content-Type": "text/event-stream" } }
+          );
+        }
+        if (url.startsWith("/api/history")) {
+          if (step === 0) return Response.json({ error: "unavailable" }, { status: 503 });
+          return Response.json({ rounds: [round1, round2], nextBefore: null });
+        }
+        if (url.includes("/state?history_media=1")) {
+          if (step === 0) return Response.json(snapR1);
+          if (step === 1) return Response.json({ error: "unavailable" }, { status: 503 });
+          return Response.json(snapR2);
+        }
+        if (url.includes("/run-result")) {
+          return Response.json({ status: "not_found" });
+        }
+        return Response.json({});
+      };
+
+      mockElements.get("chat-input").value = "draft during alternating failure";
+      await vmApi.openHistoryConversation(altRec);
+      assert.equal(vmApi.getHistoryRecoveryState().status, "page_failed");
+
+      // Retry 1: page succeeds with round 1 & 2, /state fails with 503
+      step = 1;
+      await getRetryBtns()[0].onclick();
+      assert.equal(
+        vmApi.getHistoryRecoveryState().status,
+        "state_failed",
+        "Fresh transcript + failed /state must stay state_failed instead of complete"
+      );
+      assert.equal(vmApi.getHistoryRecoveryState().stateOk, false);
+      assert.equal(
+        vmApi.getState().frozen.readOnly,
+        true,
+        "Canvas must stay read-only when /state fails on retry"
+      );
+      assert.equal(getRetryBtns().length, 1, "Retry button must remain visible");
+      assert.equal(
+        vmApi.getState().gitState.commitOrder.length,
+        0,
+        "Must not fabricate authoritative commits from transcript when snapshot is stale"
+      );
+      await vmApi.sendChatMessage();
+      assert.equal(
+        sentChatPayloads.length,
+        0,
+        "Follow-up must remain blocked until fresh authoritative /state succeeds"
+      );
+      assert.equal(mockElements.get("chat-input").value, "draft during alternating failure");
+
+      // Retry 2: both succeed with round 2 authoritative state
+      step = 2;
+      await getRetryBtns()[0].onclick();
+      assert.equal(vmApi.getHistoryRecoveryState().status, "complete");
+      assert.equal(vmApi.getState().chatRoundIndex, 2);
+      assert.equal(vmApi.getState().lastRoundSummary, "summary r2");
+      assert.equal(vmApi.getState().frozen.readOnly, false);
+      assert.equal(getRetryBtns().length, 0);
+      assert.equal(mockElements.get("chat-input").value, "draft during alternating failure");
+
+      await vmApi.sendChatMessage();
+      assert.equal(sentChatPayloads.length, 1);
+      assert.equal(sentChatPayloads[0].envelope.round_index, 3);
+      assert.equal(sentChatPayloads[0].previousRoundSummary, "summary r2");
+      assert.equal(sentChatPayloads[0].activeBranchSummary, "summary r2");
+    }
+
+    // ⑤-P1-B + ⑤-P1-C: Revision 1 -> 2 alternating failure & 3+ consecutive alternating failures
+    {
+      const revRec = { sessionId: "sess_alt_rev", id: "trace_alt_rev", title: "Alt Rev" };
+      const rev1 = {
+        runId: "c_rev_1",
+        baseRunId: "c_rev_1",
+        roundIndex: 1,
+        revision: 1,
+        userPrompt: "P1",
+        assistantOutput: "rev1 out",
+        nodes: [
+          {
+            node_id: "n1",
+            role_id: "role_writer",
+            status: "completed",
+            selected_model: { model_id: "m-rev1" }
+          }
+        ]
+      };
+      const rev2 = {
+        runId: "c_rev_1-v2",
+        baseRunId: "c_rev_1",
+        roundIndex: 1,
+        revision: 2,
+        userPrompt: "P1",
+        assistantOutput: "rev2 out",
+        nodes: [
+          {
+            node_id: "n1",
+            role_id: "role_writer",
+            status: "completed",
+            selected_model: { model_id: "m-rev2" }
+          }
+        ]
+      };
+      const r3 = {
+        runId: "c_rev_2",
+        baseRunId: "c_rev_2",
+        roundIndex: 2,
+        revision: 1,
+        userPrompt: "P2",
+        assistantOutput: "round2 out",
+        nodes: [
+          {
+            node_id: "n1",
+            role_id: "role_writer",
+            status: "completed",
+            selected_model: { model_id: "m-round2" }
+          }
+        ]
+      };
+      const mkRevSnap = (rev: number, includeR2 = false) => ({
+        session_id: "sess_alt_rev",
+        active_branch_id: "main",
+        commit_order: includeR2 ? ["c_rev_1", "c_rev_2"] : ["c_rev_1"],
+        branches: {
+          main: {
+            branch_id: "main",
+            topic: "Main",
+            head_commit_id: includeR2 ? "c_rev_2" : "c_rev_1",
+            last_summary: includeR2 ? "round2 out" : rev === 2 ? "rev2 out" : "rev1 out",
+            lineage_asset_ids: []
+          }
+        },
+        commits: {
+          c_rev_1: {
+            commit_id: "c_rev_1",
+            branch_id: "main",
+            round_index: 1,
+            revision: rev,
+            user_prompt: "P1",
+            output_summary: rev === 2 ? "rev2 out" : "rev1 out"
+          },
+          ...(includeR2
+            ? {
+                c_rev_2: {
+                  commit_id: "c_rev_2",
+                  branch_id: "main",
+                  round_index: 2,
+                  revision: 1,
+                  user_prompt: "P2",
+                  output_summary: "round2 out"
+                }
+              }
+            : {})
+        },
+        session_asset_ledger: [],
+        history_generated_asset_ids_by_run: {}
+      });
+
+      let altStep = 0;
+      customFetchHandler = async (url) => {
+        if (url.startsWith("/api/history")) {
+          if (altStep === 0 || altStep === 2)
+            return Response.json({ error: "unavailable" }, { status: 503 });
+          if (altStep === 1) return Response.json({ rounds: [rev1, rev2], nextBefore: null });
+          return Response.json({ rounds: [rev1, rev2, r3], nextBefore: null });
+        }
+        if (url.includes("/state?history_media=1")) {
+          if (altStep === 0) return Response.json(mkRevSnap(1, false));
+          if (altStep === 1 || altStep === 3)
+            return Response.json({ error: "unavailable" }, { status: 503 });
+          return Response.json(mkRevSnap(2, true));
+        }
+        if (url.includes("/run-result")) {
+          // Even if run-result returns committed text (with nodes: []) on step 2, page must remain page_failed
+          if (altStep === 2) {
+            return Response.json({
+              status: "committed",
+              run_id: "c_rev_2",
+              base_run_id: "c_rev_2",
+              revision: 1,
+              round_index: 2,
+              user_prompt: "P2",
+              final_output: "round2 out",
+              generated_media: []
+            });
+          }
+          return Response.json({ status: "not_found" });
+        }
+        return Response.json({});
+      };
+
+      await vmApi.openHistoryConversation(revRec);
+      assert.equal(vmApi.getHistoryRecoveryState().status, "page_failed");
+
+      // Alternating retry 1: rev2 transcript + /state 503 -> must NOT unlock rev1 canvas
+      altStep = 1;
+      await getRetryBtns()[0].onclick();
+      assert.equal(vmApi.getHistoryRecoveryState().status, "state_failed");
+      assert.equal(vmApi.getState().frozen.readOnly, true);
+      assert.notEqual(
+        vmApi.getActiveDagNodes()[0]?.selected_model?.model_id,
+        "m-rev1",
+        "Must not regress canvas back to stale rev1 model"
+      );
+
+      // Alternating retry 2: /history 503 + /state 200 (now at round 2) -> must stay page_failed even with run-result fallback
+      altStep = 2;
+      await getRetryBtns()[0].onclick();
+      assert.equal(vmApi.getHistoryRecoveryState().status, "page_failed");
+      assert.equal(getRetryBtns().length, 1);
+
+      // Alternating retry 3: /history 200 (round 2) + /state 503 -> must stay state_failed
+      altStep = 3;
+      await getRetryBtns()[0].onclick();
+      assert.equal(vmApi.getHistoryRecoveryState().status, "state_failed");
+      assert.equal(vmApi.getState().frozen.readOnly, true);
+      assert.equal(getRetryBtns().length, 1);
+
+      // Final retry 4: both succeed -> complete with round 2 canvas
+      altStep = 4;
+      await getRetryBtns()[0].onclick();
+      assert.equal(vmApi.getHistoryRecoveryState().status, "complete");
+      assert.equal(vmApi.getState().chatRoundIndex, 2);
+      assert.equal(vmApi.getState().frozen.readOnly, false);
+      assert.equal(vmApi.getActiveDagNodes()[0]?.selected_model?.model_id, "m-round2");
+      assert.equal(getRetryBtns().length, 0);
+    }
+
+    // ⑤-P2: Pagination cursor & loadedPages must NOT regress after retry (partial 2 pages & exhausted 5 pages / 120 rounds)
+    {
+      const rounds120 = Array.from({ length: 120 }, (_, i) => ({
+        runId: `c120_${i + 1}`,
+        baseRunId: `c120_${i + 1}`,
+        roundIndex: i + 1,
+        revision: 1,
+        userPrompt: `Q${i + 1}`,
+        assistantOutput: `A${i + 1}`,
+        nodes: [
+          {
+            node_id: "n1",
+            role_id: "role_writer",
+            status: "completed",
+            selected_model: { model_id: "m-120" }
+          }
+        ]
+      }));
+      const commits120: Record<string, any> = {};
+      for (const r of rounds120) {
+        commits120[r.runId] = {
+          commit_id: r.runId,
+          branch_id: "main",
+          round_index: r.roundIndex,
+          revision: 1,
+          user_prompt: r.userPrompt,
+          output_summary: r.assistantOutput
+        };
+      }
+      const snap120 = {
+        session_id: "sess_pag_120",
+        active_branch_id: "main",
+        commit_order: rounds120.map((r) => r.runId),
+        branches: {
+          main: {
+            branch_id: "main",
+            topic: "120",
+            head_commit_id: "c120_120",
+            last_summary: "A120",
+            lineage_asset_ids: []
+          }
+        },
+        commits: commits120,
+        session_asset_ledger: [],
+        history_generated_asset_ids_by_run: {}
+      };
+      const pageCursors = ["95:1:1", "70:1:1", "45:1:1", "20:1:1"];
+      const requestedBefores: Array<string | null> = [];
+      let stateFail120 = true;
+
+      customFetchHandler = async (url) => {
+        if (url.startsWith("/api/history")) {
+          const parsed = new URL("http://localhost" + url);
+          const before = parsed.searchParams.get("before");
+          requestedBefores.push(before);
+          if (!before)
+            return Response.json({ rounds: rounds120.slice(95, 120), nextBefore: "95:1:1" });
+          if (before === "95:1:1")
+            return Response.json({ rounds: rounds120.slice(70, 95), nextBefore: "70:1:1" });
+          if (before === "70:1:1")
+            return Response.json({ rounds: rounds120.slice(45, 70), nextBefore: "45:1:1" });
+          if (before === "45:1:1")
+            return Response.json({ rounds: rounds120.slice(20, 45), nextBefore: "20:1:1" });
+          if (before === "20:1:1")
+            return Response.json({ rounds: rounds120.slice(0, 20), nextBefore: null });
+          return Response.json({ rounds: [], nextBefore: null });
+        }
+        if (url.includes("/state?history_media=1")) {
+          if (stateFail120) return Response.json({ error: "unavailable" }, { status: 503 });
+          return Response.json(snap120);
+        }
+        return Response.json({});
+      };
+
+      const getOlderBtns = () =>
+        findElements(
+          flowEl,
+          (el) =>
+            String(el.className || "").includes("history-page-button") &&
+            !String(el.className || "").includes("history-retry-recovery-button")
+        );
+
+      await vmApi.openHistoryConversation({
+        sessionId: "sess_pag_120",
+        id: "trace_pag_120",
+        title: "120 Rounds"
+      });
+      assert.equal(vmApi.getHistoryRecoveryState().status, "state_failed");
+      assert.equal(vmApi.getSessionHistoryCache().loadedPages, 1);
+      assert.equal(vmApi.getSessionHistoryCache().nextBefore, pageCursors[0]);
+      assert.equal(getOlderBtns().length, 1);
+
+      // Load page 2 -> 50 rounds, cursor becomes 70:1:1
+      await getOlderBtns()[0].onclick();
+      assert.equal(vmApi.getSessionHistoryCache().loadedPages, 2);
+      assert.equal(vmApi.getSessionHistoryCache().nextBefore, "70:1:1");
+      assert.equal(vmApi.getSessionHistoryCache().rounds.length, 50);
+
+      // Retry #1 (still state 503) -> must preserve loadedPages=2 and cursor=70:1:1
+      await getRetryBtns()[0].onclick();
+      assert.equal(vmApi.getSessionHistoryCache().loadedPages, 2);
+      assert.equal(vmApi.getSessionHistoryCache().nextBefore, "70:1:1");
+
+      // Retry #2 (state recovers) -> must preserve loadedPages=2 and cursor=70:1:1
+      stateFail120 = false;
+      await getRetryBtns()[0].onclick();
+      assert.equal(vmApi.getHistoryRecoveryState().status, "complete");
+      assert.equal(vmApi.getSessionHistoryCache().loadedPages, 2);
+      assert.equal(vmApi.getSessionHistoryCache().nextBefore, "70:1:1");
+      assert.equal(vmApi.getState().chatRoundIndex, 120);
+      assert.equal(vmApi.getState().lastRoundSummary, "A120");
+
+      // Next "Load older" MUST request page 3 (70:1:1), NOT repeat page 2 (95:1:1)
+      requestedBefores.length = 0;
+      await getOlderBtns()[0].onclick();
+      assert.deepEqual(
+        requestedBefores,
+        ["70:1:1"],
+        "After retry with 2 loaded pages, Load older must continue from cursor 70:1:1"
+      );
+      assert.equal(vmApi.getSessionHistoryCache().loadedPages, 3);
+      assert.equal(vmApi.getSessionHistoryCache().rounds.length, 75);
+      assert.equal(vmApi.getState().lastRoundSummary, "A120");
+
+      // Re-open with state 503, load all 5 pages (120 rounds, nextBefore=null), retry twice -> no Load older button
+      stateFail120 = true;
+      await vmApi.openHistoryConversation({
+        sessionId: "sess_pag_120",
+        id: "trace_pag_120",
+        title: "120 Rounds"
+      });
+      await getOlderBtns()[0].onclick(); // 50
+      await getOlderBtns()[0].onclick(); // 75
+      await getOlderBtns()[0].onclick(); // 100
+      await getOlderBtns()[0].onclick(); // 120, nextBefore=null
+      assert.equal(vmApi.getSessionHistoryCache().loadedPages, 5);
+      assert.equal(vmApi.getSessionHistoryCache().nextBefore, null);
+      assert.equal(vmApi.getSessionHistoryCache().rounds.length, 120);
+      assert.equal(getOlderBtns().length, 0);
+
+      // Retry #1 (still state 503) -> loadedPages must stay 5, nextBefore must stay null
+      await getRetryBtns()[0].onclick();
+      assert.equal(vmApi.getSessionHistoryCache().loadedPages, 5);
+      assert.equal(vmApi.getSessionHistoryCache().nextBefore, null);
+      assert.equal(getOlderBtns().length, 0);
+
+      // Retry #2 (state 200) -> complete, 120 unique rounds, no Load older button
+      stateFail120 = false;
+      await getRetryBtns()[0].onclick();
+      assert.equal(vmApi.getHistoryRecoveryState().status, "complete");
+      assert.equal(vmApi.getSessionHistoryCache().loadedPages, 5);
+      assert.equal(vmApi.getSessionHistoryCache().nextBefore, null);
+      assert.equal(vmApi.getSessionHistoryCache().rounds.length, 120);
+      assert.equal(
+        getOlderBtns().length,
+        0,
+        "Exhausted 120-round history must NOT show Load older after retry"
+      );
+      assert.equal(vmApi.getState().chatRoundIndex, 120);
+      assert.equal(vmApi.getState().lastRoundSummary, "A120");
+    }
+
+    mockElements.get("chat-input").value = "";
+    customFetchHandler = null;
+    vmApi.resetToRootInterface();
+    vmSandbox.window.chatSessionId = savedSessId;
+    vmSandbox.window._currentRoundFrozenInput = savedFrozen;
+    vmApi.hydrateGitStateFromServer(serverHead);
+    console.log(
+      "  [PASS] Batch 2 (⑤) full history recovery, state-only retry, 410 guard & late retry isolation"
+    );
+  }
+  {
+    // Batch 3 (⑥, ②, ⑦): Auth decoupling & dedup, keyed DOM reuse & pointer deferral, keyboard/modal/Escape layering
+    const savedAcct = vmSandbox.window.historyAccountId;
+    const savedHist = storageMap.get(accountStorageKey);
+    const savedFetch = customFetchHandler;
+
+    // ⑥ Auth state transitions (guest 401, error 503 with retry button, non-blocking OAuth/Passkey failures, deduped fetchCloudHistory)
+    customFetchHandler = async (url) => {
+      if (url === "/api/auth/me") return Response.json({}, { status: 401 });
+      return Response.json({});
+    };
+    await vmApi.bootstrapAuthSession();
+    assert.equal(vmApi.getAuthInitState(), "guest");
+    assert.equal(vmSandbox.window.historyAccountId, null);
+
+    customFetchHandler = async (url) => {
+      if (url === "/api/auth/me") return Response.json({ error: "unavailable" }, { status: 503 });
+      return Response.json({});
+    };
+    await vmApi.bootstrapAuthSession();
+    assert.equal(vmApi.getAuthInitState(), "error");
+    assert.equal(vmSandbox.window.historyAccountId, null);
+    assert.equal(
+      mockElements.get("history-empty-state").hidden,
+      true,
+      "Auth error state must NOT display empty-history state"
+    );
+    const statusChildren = mockElements.get("history-drawer-status-region").children;
+    assert.ok(
+      statusChildren.length >= 1 &&
+        statusChildren[0].children?.some((c: any) => c.className === "retry-auth-check"),
+      "Auth error state must render retry-auth-check button"
+    );
+
+    let historyGetCount = 0;
+    let releaseHistory!: () => void;
+    const historyGate = new Promise<void>((r) => {
+      releaseHistory = r;
+    });
+    customFetchHandler = async (url) => {
+      if (url === "/api/auth/me")
+        return Response.json({ user_id: "u_vm", username: "VMUser", credits: 100 });
+      if (url === "/api/user/bindings" || url === "/api/auth/passkey/list")
+        return Response.json({ error: "oauth_down" }, { status: 503 });
+      if (url === "/api/history") {
+        historyGetCount++;
+        await historyGate;
+        return Response.json({ sessions: [] });
+      }
+      return Response.json({});
+    };
+    await vmApi.bootstrapAuthSession();
+    assert.equal(vmApi.getAuthInitState(), "authenticated");
+    assert.equal(vmSandbox.window.historyAccountId, "u_vm");
+    // Concurrent fetchCloudHistory calls must deduplicate into 1 request
+    const p1 = vmApi.fetchCloudHistory();
+    const p2 = vmApi.fetchCloudHistory();
+    assert.equal(historyGetCount, 1, "Concurrent fetchCloudHistory calls must deduplicate");
+    releaseHistory();
+    await Promise.all([p1, p2]);
+    // Force refresh starts a fresh request
+    customFetchHandler = async (url) => {
+      if (url === "/api/history") {
+        historyGetCount++;
+        return Response.json({ sessions: [] });
+      }
+      return Response.json({});
+    };
+    await vmApi.fetchCloudHistory({ force: true });
+    assert.equal(historyGetCount, 2, "fetchCloudHistory({ force: true }) must issue fresh request");
+
+    // ② Keyed DOM reuse, background sync pill separation & pointer-press deferral / deletion bypass
+    storageMap.set(
+      accountStorageKey,
+      JSON.stringify([
+        {
+          sessionId: "s_reuse_a",
+          id: "tr_a",
+          title: "Alpha",
+          timestamp: 200,
+          cost: 2,
+          nodesCount: 1
+        },
+        {
+          sessionId: "s_reuse_b",
+          id: "tr_b",
+          title: "Beta",
+          timestamp: 100,
+          cost: 3,
+          nodesCount: 2
+        }
+      ])
+    );
+    vmApi.setHistoryListStatusForTest(null);
+    vmApi.renderHistoryList();
+    const cardsBox = mockElements.get("history-drawer-cards");
+    assert.equal(cardsBox.children.length, 2);
+    const cardA0 = cardsBox.children[0];
+    const cardB0 = cardsBox.children[1];
+
+    // Semantic non-nested card structure (⑦): openBtn is sibling of actions/moreBtn and syncStatus/retrySaveBtn
+    assert.equal(cardA0.children[0].className, "trace-open-btn");
+    assert.equal(cardA0.children[1].className, "trace-actions");
+    assert.equal(cardA0.children[1].children[0].className, "trace-more-btn");
+    assert.equal(cardA0.children[2].className, "history-sync-status trace-sync-status");
+    assert.equal(
+      cardA0.children[0].contains(cardA0.children[1].children[0]),
+      false,
+      ".trace-more-btn must NOT be nested inside .trace-open-btn"
+    );
+
+    // Background loading with existing cards shows header sync pill instead of shifting cards
+    vmApi.setHistoryListStatusForTest({ accountId: "u_vm", key: "ui.loading" });
+    storageMap.set(
+      accountStorageKey,
+      JSON.stringify([
+        {
+          sessionId: "s_reuse_a",
+          id: "tr_a",
+          title: "Alpha Updated",
+          timestamp: 200,
+          cost: 2,
+          nodesCount: 1,
+          pinned: true
+        },
+        {
+          sessionId: "s_reuse_b",
+          id: "tr_b",
+          title: "Beta",
+          timestamp: 100,
+          cost: 3,
+          nodesCount: 2
+        }
+      ])
+    );
+    vmApi.renderHistoryList();
+    assert.equal(mockElements.get("history-drawer-sync-pill").hidden, false);
+    assert.equal(
+      cardsBox.children[0],
+      cardA0,
+      "Card A DOM node must be reused in-place on refresh"
+    );
+    assert.equal(
+      cardsBox.children[1],
+      cardB0,
+      "Card B DOM node must be reused in-place on refresh"
+    );
+    assert.equal(cardA0.classList.contains("is-pinned"), true);
+
+    // Active pointer press defers non-destructive refresh until pointerup
+    vmApi.setActiveHistoryPointerForTest({ accountId: "u_vm", sessionId: "s_reuse_b" });
+    storageMap.set(
+      accountStorageKey,
+      JSON.stringify([
+        {
+          sessionId: "s_reuse_new",
+          id: "tr_new",
+          title: "Inserted Top",
+          timestamp: 300,
+          cost: 1,
+          nodesCount: 1
+        },
+        {
+          sessionId: "s_reuse_a",
+          id: "tr_a",
+          title: "Alpha Updated",
+          timestamp: 200,
+          cost: 2,
+          nodesCount: 1,
+          pinned: true
+        },
+        {
+          sessionId: "s_reuse_b",
+          id: "tr_b",
+          title: "Beta",
+          timestamp: 100,
+          cost: 3,
+          nodesCount: 2
+        }
+      ])
+    );
+    vmApi.renderHistoryList();
+    assert.equal(
+      cardsBox.children.length,
+      2,
+      "Non-destructive refresh must defer while pointer is held on Card B"
+    );
+    vmApi.flushPendingHistoryRenderForTest();
+    assert.equal(cardsBox.children.length, 3, "Deferred refresh must flush after pointer release");
+    assert.equal(cardsBox.children[2], cardB0, "Card B DOM node still reused after reorder");
+
+    // Active pointer press on a DELETED session must bypass deferral immediately
+    vmApi.setActiveHistoryPointerForTest({ accountId: "u_vm", sessionId: "s_reuse_b" });
+    storageMap.set(
+      accountStorageKey,
+      JSON.stringify([
+        {
+          sessionId: "s_reuse_a",
+          id: "tr_a",
+          title: "Alpha Updated",
+          timestamp: 200,
+          cost: 2,
+          nodesCount: 1
+        }
+      ])
+    );
+    vmApi.renderHistoryList();
+    assert.equal(
+      cardsBox.children.length,
+      1,
+      "Deleted pressed session must immediately bypass pointer deferral"
+    );
+
+    // ⑦ Shared modal danger-first focus, double-submit guard & unified top-most Escape layering
+    const origGetById = sandboxDocument.getElementById;
+    sandboxDocument.getElementById = (id: string) =>
+      id === "zero-balance-modal" ? null : origGetById(id);
+    for (const hid of ["asset-detail-drawer", "dag-edge-popover", "history-dag-edge-popover"]) {
+      origGetById(hid).hidden = true;
+    }
+    origGetById("trace-menu-popover-fixed").style.display = "none";
+    origGetById("settings-modal-overlay").style.display = "none";
+    origGetById("node-inspector-popover").style.display = "none";
+    const drawerEl = mockElements.get("history-drawer");
+    drawerEl.classList.add("open");
+    const triggerBtn = makeEl("fake-more-trigger");
+    sandboxDocument.activeElement = triggerBtn;
+    let primaryRuns = 0;
+    let cancelRuns = 0;
+    vmSandbox.window.showModal(
+      "Delete?",
+      "Confirm delete",
+      "Delete",
+      () => {
+        primaryRuns++;
+        vmSandbox.window.hideModal({ reason: "primary" });
+      },
+      true,
+      {
+        danger: true,
+        onCancel: () => {
+          cancelRuns++;
+        }
+      }
+    );
+    assert.equal(
+      sandboxDocument.activeElement,
+      mockElements.get("modal-cancel-btn"),
+      "Danger modal must focus Cancel button first"
+    );
+    // Dispatch Escape -> closes modal ONLY, leaves history drawer open, fires onCancel, 0 primaryRuns
+    const keydownHandlers = docListeners.get("keydown") || [];
+    for (const fn of keydownHandlers) {
+      fn({ key: "Escape", preventDefault: () => {}, stopPropagation: () => {} });
+    }
+    assert.equal(vmSandbox.window.isSharedModalOpen(), false, "Escape must close shared modal");
+    assert.equal(
+      drawerEl.classList.contains("open"),
+      true,
+      "Escape closing modal must keep underlying history drawer open"
+    );
+    assert.equal(primaryRuns, 0, "Escape must NEVER invoke destructive primaryAction");
+    assert.equal(cancelRuns, 1, "Escape must invoke onCancel callback");
+    assert.equal(
+      sandboxDocument.activeElement,
+      triggerBtn,
+      "Closing modal must restore focus to triggering button"
+    );
+    // Second Escape closes the history drawer
+    for (const fn of keydownHandlers) {
+      fn({ key: "Escape", preventDefault: () => {}, stopPropagation: () => {} });
+    }
+    assert.equal(drawerEl.classList.contains("open"), false, "Second Escape closes history drawer");
+    sandboxDocument.getElementById = origGetById;
+
+    // Double-submit guard on async primaryAction
+    let asyncPrimaryRuns = 0;
+    let finishPrimary!: () => void;
+    const primaryPromise = new Promise<void>((r) => {
+      finishPrimary = r;
+    });
+    vmSandbox.window.showModal(
+      "Async Delete",
+      "Body",
+      "Delete",
+      async () => {
+        asyncPrimaryRuns++;
+        await primaryPromise;
+        vmSandbox.window.hideModal({ reason: "primary" });
+      },
+      true,
+      { danger: true }
+    );
+    const pBtn = mockElements.get("modal-primary-btn");
+    pBtn.onclick({ stopPropagation: () => {} });
+    pBtn.onclick({ stopPropagation: () => {} });
+    assert.equal(asyncPrimaryRuns, 1, "Double-click on modal primary button must run action once");
+    finishPrimary();
+    await primaryPromise;
+
+    // Verify index.html structural accessibility contract
+    const indexHtmlSrc = fs.readFileSync(path.resolve("public/index.html"), "utf8");
+    assert.ok(indexHtmlSrc.includes('id="history-drawer-sync-pill"'));
+    assert.ok(indexHtmlSrc.includes('id="history-drawer-status-region"'));
+    assert.ok(indexHtmlSrc.includes('id="history-drawer-cards"'));
+    assert.ok(indexHtmlSrc.includes('id="modal-cancel-btn"'));
+    assert.ok(indexHtmlSrc.includes('role="dialog"') && indexHtmlSrc.includes('aria-modal="true"'));
+    assert.ok(indexHtmlSrc.includes('role="menu"') && indexHtmlSrc.includes('role="menuitem"'));
+    assert.ok(
+      !/id="modal-primary-btn"[^>]*data-hide-modal/.test(indexHtmlSrc),
+      "#modal-primary-btn must not carry redundant data-hide-modal attribute"
+    );
+
+    vmApi.setHistoryListStatusForTest(null);
+    vmSandbox.window.historyAccountId = savedAcct;
+    if (savedHist !== undefined) storageMap.set(accountStorageKey, savedHist);
+    else storageMap.delete(accountStorageKey);
+    customFetchHandler = savedFetch;
+    console.log(
+      "  [PASS] Batch 3 (⑥, ②, ⑦) auth init decoupling, keyed DOM reuse, pointer deferral & modal/Escape layering"
+    );
+  }
   const pendingKey = "nanomesh_history_run:u_vm:sess_vm_413:run413";
   storageMap.set(
     "nanomesh_trace_history",
@@ -4914,6 +6076,11 @@ async function runUnitTests() {
     mockElements.get("chat-input").value = "keep this question";
     await vmApi.sendChatMessage();
     assert.equal(baseWindow.isAwaitingCommitResolution, true);
+    assert.equal(mockElements.get("history-new-chat-btn").disabled, true);
+    assert.equal(
+      mockElements.get("history-navigation-status").dataset.i18n,
+      "history.navigation_pending"
+    );
     assert.equal(mockElements.get("chat-input").value, "keep this question");
     await lastAction("ui.check_pending").onclick();
     assert.equal(baseWindow._awaitingCommitMeta.run_id, pendingRun);
@@ -4921,6 +6088,7 @@ async function runUnitTests() {
     assert.equal(lastAction("ui.retry_commit"), originalRetry);
     await lastAction("ui.check_pending").onclick();
     assert.equal(baseWindow.isWorkflowExecuting, false);
+    assert.equal(mockElements.get("history-new-chat-btn").disabled, false);
     assert.equal(vmApi.getState().lastRoundSummary, "服务端摘要甲");
     assert.equal(chats, 1);
     assert.equal(checks, 3);
@@ -5260,6 +6428,11 @@ async function runUnitTests() {
   assert.equal(downloadWorker.terminated, true);
   assert.equal(cancelButton.textContent, "重试取消");
   vmApi.setWorkflowExecutionLocked(false);
+  assert.equal(mockElements.get("history-new-chat-btn").disabled, true);
+  assert.equal(
+    mockElements.get("history-navigation-status").dataset.i18n,
+    "history.navigation_cancelling"
+  );
   assert.equal(
     vmApi.getState().isWorkflowExecuting,
     true,
@@ -6138,9 +7311,13 @@ async function runUnitTests() {
   }
 
   // Suite 24b: Phase 4 Closure - Delete 409 keeps local drawer/view & AWAITING_COMMIT lock + abandon (NM-STATE-R01/R03)
-  assert.ok(
-    freshAppJs.includes("syncHistoryItemDelete(itemToDelete.sessionId || itemToDelete.id)") &&
-      freshAppJs.includes("if (!deleteRes.ok)"),
+  const deleteAction = freshAppJs.slice(
+    freshAppJs.indexOf("const itemToDelete ="),
+    freshAppJs.indexOf("function initHistoryDrawer()")
+  );
+  assert.match(
+    deleteAction,
+    /const targetSessionId = ref\.sessionId;[\s\S]*await syncHistoryItemDelete\(targetSessionId\);[\s\S]*if \(!deleteRes\.ok\) \{[^}]*return;\s*\}[\s\S]*filter\(x => x\.sessionId !== targetSessionId\)[\s\S]*writeLocalHistory\(nextHistory\)[\s\S]*resetToRootInterface\(\)/,
     "app.js must await server delete confirmation before removing localStorage item or resetting view (NM-STATE-R01)"
   );
   assert.ok(

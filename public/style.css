@@ -1148,16 +1148,15 @@ button.top-pill {
   top: 0; left: 0; right: 0; bottom: 0;
   background: rgba(0,0,0,0.5);
   backdrop-filter: blur(4px);
-  display: flex;
+  display: none;
   align-items: center;
   justify-content: center;
   z-index: 2000;
-  visibility: hidden;
   opacity: 0;
-  transition: all 0.3s;
+  transition: opacity 0.2s ease;
 }
 .modal-overlay.active {
-  visibility: visible;
+  display: flex;
   opacity: 1;
 }
 .modal {
@@ -2877,10 +2876,41 @@ button.legal-nav-link {
 .history-drawer-title {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
+  min-width: 0;
   font-size: 0.95rem;
   font-weight: 600;
   color: var(--text-primary);
+}
+.history-drawer-sync-pill {
+  font-size: 0.7rem;
+  font-weight: 500;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 110px;
+}
+.history-drawer-sync-pill[hidden] {
+  display: none;
+}
+.history-drawer-status-region {
+  padding: 6px 14px 2px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.history-drawer-status-region[hidden] {
+  display: none;
+}
+.history-drawer-cards {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.history-drawer-cards:empty {
+  display: none;
 }
 .history-new-chat-btn {
   display: inline-flex;
@@ -2940,15 +2970,47 @@ button.legal-nav-link {
 }
 .history-trace-card {
   position: relative;
-  display: flex;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
-  gap: 12px;
-  padding: 12px 14px;
+  column-gap: 6px;
+  padding: 0;
   background: rgba(255, 255, 255, 0.03);
   border: 1px solid rgba(255, 255, 255, 0.06);
   border-radius: 12px;
+  transition: background 0.2s cubic-bezier(0.16, 1, 0.3, 1), border-color 0.2s cubic-bezier(0.16, 1, 0.3, 1), box-shadow 0.2s cubic-bezier(0.16, 1, 0.3, 1);
+}
+.trace-open-btn {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  min-width: 0;
+  padding: 12px 4px 12px 14px;
+  margin: 0;
+  background: transparent;
+  border: none;
+  border-radius: 11px;
+  color: inherit;
+  font: inherit;
+  text-align: left;
   cursor: pointer;
-  transition: all 0.2s cubic-bezier(0.16, 1, 0.3, 1);
+}
+.trace-open-btn:focus-visible {
+  outline: 2px solid var(--accent-color, #6366f1);
+  outline-offset: -2px;
+}
+.trace-open-btn:disabled {
+  cursor: not-allowed;
+}
+.trace-sync-status {
+  grid-column: 1 / -1;
+  padding: 0 14px 10px 35px;
+  font-size: 0.78rem;
+  color: var(--text-secondary);
+}
+.trace-sync-status[hidden] {
+  display: none;
 }
 .history-trace-card.is-pinned {
   background: rgba(99, 102, 241, 0.08);
@@ -2990,6 +3052,7 @@ button.legal-nav-link {
 .trace-dot.amber { background: #f59e0b; box-shadow: 0 0 8px rgba(245, 158, 11, 0.5); }
 .trace-dot.purple { background: #a855f7; box-shadow: 0 0 8px rgba(168, 85, 247, 0.5); }
 .trace-body {
+  display: block;
   flex: 1;
   min-width: 0;
 }
@@ -2998,8 +3061,10 @@ button.legal-nav-link {
   align-items: center;
   gap: 6px;
   margin-bottom: 3px;
+  min-width: 0;
 }
 .trace-title {
+  display: block;
   font-size: 0.85rem;
   font-weight: 600;
   color: var(--text-primary);
@@ -3007,6 +3072,7 @@ button.legal-nav-link {
   overflow: hidden;
   text-overflow: ellipsis;
   flex: 1;
+  min-width: 0;
 }
 .trace-pin-icon {
   font-size: 0.75rem;
@@ -3032,10 +3098,11 @@ button.legal-nav-link {
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
+  padding-right: 10px;
 }
 .trace-more-btn {
-  width: 24px;
-  height: 24px;
+  width: 28px;
+  height: 28px;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -3051,9 +3118,14 @@ button.legal-nav-link {
 }
 .trace-more-btn:focus-visible,
 .history-trace-card:hover .trace-more-btn,
+.history-trace-card:focus-within .trace-more-btn,
 .trace-actions.menu-open .trace-more-btn {
   opacity: 1;
   pointer-events: auto;
+}
+.trace-more-btn:focus-visible {
+  outline: 2px solid var(--accent-color, #6366f1);
+  outline-offset: 1px;
 }
 .trace-more-btn:hover,
 .trace-actions.menu-open .trace-more-btn {
@@ -4965,6 +5037,34 @@ button.legal-nav-link {
 #tab-btn-stream .run-alert { color: var(--error-color); margin-left: 4px; font-weight: 700; }
 .history-sync-status { padding: 8px; font-size: .84rem; white-space: normal; overflow-wrap: anywhere; }
 .history-sync-status button { color: inherit; text-decoration: underline; background: none; border: none; cursor: pointer; }
+.history-recovery-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+  padding: 10px 12px;
+  margin-bottom: 10px;
+  border-radius: 10px;
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  background: rgba(245, 158, 11, 0.08);
+  color: var(--text-primary);
+  font-size: 0.85rem;
+}
+.history-recovery-banner.is-terminal {
+  border-color: rgba(239, 68, 68, 0.35);
+  background: rgba(239, 68, 68, 0.08);
+}
+.history-recovery-banner .history-recovery-text {
+  flex: 1 1 200px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+#history-navigation-status { padding: 10px 16px; color: var(--text-secondary); }
+.history-new-chat-btn:disabled,
+.history-drawer.navigation-locked .history-trace-card,
+.history-drawer.navigation-locked .trace-open-btn { cursor: not-allowed; }
+.history-new-chat-btn:disabled,
+.history-drawer.navigation-locked .trace-body { opacity: .65; }
 @media (max-width: 540px) {
   .unified-control-bar { max-width: calc(100% - 12px); top: 64px; }
   .workspace-view-switcher button { min-height: 36px; }

@@ -169,44 +169,239 @@ function safeRenderMarkdown(rawText) {
 window.safeRenderMarkdown = safeRenderMarkdown;
 window.renderMarkdownToHtml = safeRenderMarkdown;
 
+const sharedModalState = {
+  isOpen: false,
+  showCancel: true,
+  previousFocusEl: null,
+  returnFocusTarget: null,
+  onCancel: null,
+  actionInvoked: false
+};
+
+function isElementFocusableInModal(el) {
+  if (!el || el.disabled || el.hidden) return false;
+  if (el.getAttribute && el.getAttribute('aria-hidden') === 'true') return false;
+  if (el.style && el.style.display === 'none') return false;
+  if (typeof window.getComputedStyle === 'function') {
+    const cs = window.getComputedStyle(el);
+    if (cs && (cs.display === 'none' || cs.visibility === 'hidden')) return false;
+  }
+  return true;
+}
+
+function getSharedModalFocusables() {
+  const modalBox = document.querySelector('#modal-overlay .modal');
+  if (!modalBox || typeof modalBox.querySelectorAll !== 'function') return [];
+  const selector = 'button:not([disabled]), [href], input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+  return Array.from(modalBox.querySelectorAll(selector)).filter(isElementFocusableInModal);
+}
+
+function resolveSharedModalReturnFocus(meta, fallbackEl) {
+  const drawer = document.getElementById('history-drawer');
+  const drawerOpen = Boolean(drawer && drawer.classList.contains('open') && !drawer.inert);
+  if (meta?.kind === 'history-card' && drawerOpen) {
+    if (meta.accountId && meta.accountId === window.historyAccountId && meta.sessionId) {
+      const cards = Array.from(drawer.querySelectorAll('.history-trace-card'));
+      const matchedCard = cards.find(c => c.dataset.sessionId === meta.sessionId);
+      if (matchedCard) {
+        const preferred = meta.control === 'open'
+          ? matchedCard.querySelector('.trace-open-btn')
+          : matchedCard.querySelector('.trace-more-btn');
+        if (preferred && !preferred.disabled) return preferred;
+        const alt = matchedCard.querySelector('.trace-open-btn');
+        if (alt && !alt.disabled) return alt;
+      }
+      const nextIdx = Math.min(Number(meta.fallbackIndex) || 0, Math.max(0, cards.length - 1));
+      const adjacentCard = cards[nextIdx] || cards[0];
+      const adjacentBtn = adjacentCard?.querySelector('.trace-open-btn:not([disabled])') || adjacentCard?.querySelector('.trace-more-btn:not([disabled])');
+      if (adjacentBtn) return adjacentBtn;
+    }
+    return document.getElementById('history-drawer-close') || document.getElementById('history-drawer-toggle');
+  }
+  if (
+    fallbackEl &&
+    fallbackEl.isConnected &&
+    !fallbackEl.disabled &&
+    (!fallbackEl.closest || !fallbackEl.closest('[inert]'))
+  ) {
+    return fallbackEl;
+  }
+  if (drawerOpen) {
+    return document.getElementById('history-drawer-close') || document.getElementById('history-drawer-toggle');
+  }
+  return document.getElementById('history-drawer-toggle') || null;
+}
+
+window.isSharedModalOpen = function() {
+  const overlay = document.getElementById('modal-overlay');
+  return Boolean(sharedModalState.isOpen || overlay?.classList.contains('active'));
+};
+
 window.showModal = function(title, body, primaryText = null, primaryAction = null, showCancel = true, options = null) {
-  document.getElementById('modal-title').innerHTML = `
-    <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="${options?.danger ? '#ef4444' : 'var(--accent-color)'}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-      <circle cx="12" cy="12" r="10"></circle>
-      <line x1="12" y1="16" x2="12" y2="12"></line>
-      <line x1="12" y1="8" x2="12.01" y2="8"></line>
-    </svg>
-    <span>${escapeHtml(title)}</span>
-  `;
-  document.getElementById('modal-body').innerHTML = body;
-  
+  const overlay = document.getElementById('modal-overlay');
+  if (!overlay) return;
+  const previousFocusEl = sharedModalState.isOpen ? sharedModalState.previousFocusEl : document.activeElement;
+  sharedModalState.isOpen = true;
+  sharedModalState.showCancel = Boolean(showCancel);
+  sharedModalState.previousFocusEl = previousFocusEl;
+  sharedModalState.returnFocusTarget = options?.returnFocusTarget || null;
+  sharedModalState.onCancel = typeof options?.onCancel === 'function' ? options.onCancel : null;
+  sharedModalState.actionInvoked = false;
+
+  const titleEl = document.getElementById('modal-title');
+  if (titleEl) {
+    titleEl.innerHTML = `
+      <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="${options?.danger ? '#ef4444' : 'var(--accent-color)'}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <circle cx="12" cy="12" r="10"></circle>
+        <line x1="12" y1="16" x2="12" y2="12"></line>
+        <line x1="12" y1="8" x2="12.01" y2="8"></line>
+      </svg>
+      <span>${escapeHtml(title)}</span>
+    `;
+  }
+  const bodyEl = document.getElementById('modal-body');
+  if (bodyEl) bodyEl.innerHTML = body;
+
   const primaryBtn = document.getElementById('modal-primary-btn');
   if (primaryBtn) {
     primaryBtn.textContent = primaryText || t('common.gotIt');
     primaryBtn.classList.toggle('btn-danger', Boolean(options?.danger));
     primaryBtn.classList.toggle('btn-primary', !options?.danger);
-    primaryBtn.onclick = () => {
-      if (primaryAction) primaryAction();
-      else window.hideModal();
+    primaryBtn.onclick = (ev) => {
+      if (ev) ev.stopPropagation();
+      if (sharedModalState.actionInvoked) return;
+      sharedModalState.actionInvoked = true;
+      if (primaryAction) {
+        try {
+          const result = primaryAction();
+          if (result && typeof result.then === 'function') {
+            result.finally(() => {
+              if (sharedModalState.isOpen) sharedModalState.actionInvoked = false;
+            });
+          } else if (sharedModalState.isOpen) {
+            sharedModalState.actionInvoked = false;
+          }
+        } catch (err) {
+          if (sharedModalState.isOpen) sharedModalState.actionInvoked = false;
+          throw err;
+        }
+      } else {
+        window.hideModal({ reason: 'primary' });
+      }
     };
   }
-  
-  const cancelBtn = document.querySelector('#modal-footer .btn-outline');
+
+  const cancelBtn = document.getElementById('modal-cancel-btn') || document.querySelector('#modal-footer .btn-outline');
   if (cancelBtn) {
     cancelBtn.style.display = showCancel ? 'inline-block' : 'none';
+    cancelBtn.textContent = options?.cancelText || t('common.cancel');
+    cancelBtn.onclick = (ev) => {
+      if (ev) ev.stopPropagation();
+      window.hideModal({ reason: 'cancel' });
+    };
   }
-  
-  document.getElementById('modal-overlay').classList.add('active');
-}
 
-window.hideModal = function() {
-  document.getElementById('modal-overlay').classList.remove('active');
+  overlay.style.visibility = 'visible';
+  overlay.classList.add('active');
+  overlay.setAttribute('aria-hidden', 'false');
+  void overlay.offsetHeight;
+
+  const modalBox = overlay.querySelector('.modal');
+  const bodyInput = bodyEl?.querySelector('input:not([disabled]):not([type="hidden"]), textarea:not([disabled]), select:not([disabled])');
+  let initialFocus = null;
+  if (options?.danger && showCancel && cancelBtn && cancelBtn.style.display !== 'none') {
+    initialFocus = cancelBtn;
+  } else if (bodyInput && isElementFocusableInModal(bodyInput)) {
+    initialFocus = bodyInput;
+  } else if (primaryBtn && isElementFocusableInModal(primaryBtn)) {
+    initialFocus = primaryBtn;
+  } else {
+    initialFocus = getSharedModalFocusables()[0] || modalBox;
+  }
+  if (initialFocus && typeof initialFocus.focus === 'function') {
+    initialFocus.focus();
+    setTimeout(() => {
+      if (sharedModalState.isOpen && !overlay.contains(document.activeElement)) {
+        initialFocus.focus();
+      }
+    }, 0);
+  }
+};
+
+window.hideModal = function(hideOptions = null) {
+  const overlay = document.getElementById('modal-overlay');
+  const wasOpen = sharedModalState.isOpen || Boolean(overlay?.classList.contains('active'));
+  const onCancel = sharedModalState.onCancel;
+  const returnMeta = sharedModalState.returnFocusTarget;
+  const prevEl = sharedModalState.previousFocusEl;
+
+  sharedModalState.isOpen = false;
+  sharedModalState.onCancel = null;
+  sharedModalState.returnFocusTarget = null;
+  sharedModalState.previousFocusEl = null;
+  sharedModalState.actionInvoked = false;
+
+  if (overlay) {
+    overlay.classList.remove('active');
+    overlay.style.visibility = '';
+    overlay.setAttribute('aria-hidden', 'true');
+  }
   const primaryBtn = document.getElementById('modal-primary-btn');
   if (primaryBtn) {
     primaryBtn.classList.remove('btn-danger');
     primaryBtn.classList.add('btn-primary');
+    primaryBtn.onclick = null;
   }
-}
+
+  if (wasOpen && (hideOptions?.reason === 'cancel' || hideOptions?.reason === 'escape') && typeof onCancel === 'function') {
+    onCancel();
+  }
+  if (wasOpen && hideOptions?.restoreFocus !== false) {
+    const target = resolveSharedModalReturnFocus(returnMeta, prevEl);
+    if (target && typeof target.focus === 'function') {
+      target.focus();
+    }
+  }
+};
+
+document.addEventListener('click', (e) => {
+  const overlay = document.getElementById('modal-overlay');
+  if (!overlay || !overlay.classList.contains('active')) return;
+  if (e.target === overlay) {
+    e.stopPropagation();
+    if (sharedModalState.showCancel) {
+      window.hideModal({ reason: 'cancel' });
+    }
+  }
+});
+
+document.addEventListener('keydown', (e) => {
+  if (!window.isSharedModalOpen()) return;
+  if (e.key === 'Tab') {
+    const focusables = getSharedModalFocusables();
+    const modalBox = document.querySelector('#modal-overlay .modal');
+    if (focusables.length === 0) {
+      e.preventDefault();
+      modalBox?.focus?.();
+      return;
+    }
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    const active = document.activeElement;
+    if (!modalBox?.contains(active)) {
+      e.preventDefault();
+      (e.shiftKey ? last : first).focus();
+      return;
+    }
+    if (e.shiftKey && (active === first || active === modalBox)) {
+      e.preventDefault();
+      last.focus();
+    } else if (!e.shiftKey && active === last) {
+      e.preventDefault();
+      first.focus();
+    }
+  }
+});
 
 window.cachedOAuthBindings = [];
 
@@ -256,17 +451,31 @@ function setupBindButton(provider, currentBindings) {
   }
 }
 
+let oauthBindingsReqSeq = 0;
+
+function getCurrentBindingsAccountId() {
+  if (typeof window.historyAccountId !== 'undefined') return window.historyAccountId || null;
+  return window.currentUser?.user_id || null;
+}
+
 window.refreshOAuthBindings = async function() {
+  const reqAccountId = getCurrentBindingsAccountId();
+  if (!reqAccountId) return;
+  const reqSeq = ++oauthBindingsReqSeq;
   try {
     const bindRes = await fetch('/api/user/bindings');
+    if (reqSeq !== oauthBindingsReqSeq) return;
+    if (getCurrentBindingsAccountId() !== reqAccountId) return;
     if (bindRes.ok) {
       const data = await bindRes.json();
+      if (reqSeq !== oauthBindingsReqSeq) return;
+      if (getCurrentBindingsAccountId() !== reqAccountId) return;
       window.cachedOAuthBindings = Array.isArray(data.bindings) ? data.bindings : [];
       setupBindButton('github', window.cachedOAuthBindings);
       setupBindButton('google', window.cachedOAuthBindings);
     }
   } catch (e) {
-    console.error('Failed to fetch bindings', e);
+    console.warn('Failed to fetch bindings', e);
   }
 };
 
@@ -331,15 +540,6 @@ function promptPasskeyName(defaultName) {
       </div>
     `;
 
-    const cancelBtn = document.querySelector('#modal-footer .btn-outline');
-    if (cancelBtn) {
-      cancelBtn.textContent = cancelText;
-      cancelBtn.onclick = () => {
-        window.hideModal();
-        resolve(null);
-      };
-    }
-
     window.showModal(
       title,
       bodyHtml,
@@ -350,7 +550,11 @@ function promptPasskeyName(defaultName) {
         window.hideModal();
         resolve(val || defaultName);
       },
-      true
+      true,
+      {
+        cancelText,
+        onCancel: () => resolve(null)
+      }
     );
 
     setTimeout(() => {
@@ -382,14 +586,6 @@ function confirmPasskeyDelete(deviceName) {
           : `确定要删除通行密钥 <strong>${safeName}</strong> 吗？删除后将无法使用该设备进行免密登录。`}
       </p>
     `;
-    const cancelBtn = document.querySelector('#modal-footer .btn-outline');
-    if (cancelBtn) {
-      cancelBtn.textContent = isEn ? 'Cancel' : '取消';
-      cancelBtn.onclick = () => {
-        window.hideModal();
-        resolve(false);
-      };
-    }
 
     window.showModal(
       title,
@@ -399,14 +595,24 @@ function confirmPasskeyDelete(deviceName) {
         window.hideModal();
         resolve(true);
       },
-      true
+      true,
+      {
+        danger: true,
+        cancelText: isEn ? 'Cancel' : '取消',
+        onCancel: () => resolve(false)
+      }
     );
   });
 }
 
+let passkeysReqSeq = 0;
+
 window.refreshPasskeys = async function() {
   const container = document.getElementById('passkey-list-container');
   if (!container) return;
+  const reqAccountId = getCurrentBindingsAccountId();
+  if (!reqAccountId) return;
+  const reqSeq = ++passkeysReqSeq;
 
   const isEn = (localStorage.getItem('nanomesh-lang') || (window.i18n ? window.i18n.getLocale() : 'zh')) === 'en';
   const emptyText = isEn ? 'No passkeys registered yet. Click the button above to add one.' : '暂未绑定通行密钥，点击右上角添加';
@@ -417,11 +623,13 @@ window.refreshPasskeys = async function() {
 
   try {
     const res = await fetch('/api/auth/passkey/list');
+    if (reqSeq !== passkeysReqSeq || getCurrentBindingsAccountId() !== reqAccountId) return;
     if (!res.ok) {
       container.innerHTML = `<div class="passkey-empty" style="text-align: center; padding: 1.25rem 0; color: var(--text-secondary); font-size: 0.85rem;">${emptyText}</div>`;
       return;
     }
     const data = await res.json();
+    if (reqSeq !== passkeysReqSeq || getCurrentBindingsAccountId() !== reqAccountId) return;
     const passkeys = Array.isArray(data.passkeys) ? data.passkeys : [];
 
     if (passkeys.length === 0) {
@@ -609,7 +817,7 @@ window.openSettingsModal = function(tabName = 'account') {
   }
 };
 
-document.addEventListener('DOMContentLoaded', async () => {
+document.addEventListener('DOMContentLoaded', () => {
   function createDagSurfaceState(config) {
     return {
       ...config,
@@ -1068,6 +1276,9 @@ document.addEventListener('DOMContentLoaded', async () => {
   const initialLocale = getLocale();
   let refreshWorkflowLocale;
   let historyFetchSeq = 0;
+  let historyFetchInFlight = null;
+  let authInitState = 'checking'; // 'checking' | 'authenticated' | 'guest' | 'error'
+  let authCheckSeq = 0;
   const firstRunChecks = new Map();
   let firstRunLoginEntries = [];
   let historyListStatus = null;
@@ -1090,8 +1301,8 @@ document.addEventListener('DOMContentLoaded', async () => {
       setupBindButton('github', window.cachedOAuthBindings);
       setupBindButton('google', window.cachedOAuthBindings);
     }
-    if (window.refreshPasskeys) window.refreshPasskeys();
-    if (window.fetchNotifications) window.fetchNotifications();
+    if (window.refreshPasskeys) void window.refreshPasskeys();
+    if (window.fetchNotifications) void window.fetchNotifications();
     if (window.loadMessagesTab && document.getElementById('settings-tab-messages')?.classList.contains('active')) {
       window.loadMessagesTab();
     }
@@ -1099,162 +1310,234 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   window.addEventListener('nanomesh-locale-changed', () => {
     if (typeof window.refreshPasskeys === 'function') {
-      window.refreshPasskeys();
+      void window.refreshPasskeys();
     }
     updateEstimation();
     refreshWorkflowLocale?.();
   });
 
-  // Fetch Me
-  try {
-    const res = await fetch('/api/auth/me');
-    if (res.ok) {
-      user = await res.json();
-      
-      const oldPasswordInput = document.getElementById('settings-old-password');
-      if (oldPasswordInput) {
-        const group = oldPasswordInput.closest('.form-group');
-        if (group) {
-          group.style.display = user.has_password ? 'block' : 'none';
-        }
+  // Start /api/auth/me immediately without blocking DOM interactivity bindings.
+  const initialAuthFetchPromise = fetch('/api/auth/me');
+
+  function applyGuestMenuState() {
+    const authMenu = document.getElementById('user-menu-auth');
+    const guestMenu = document.getElementById('user-menu-guest');
+    if (authMenu) authMenu.style.display = 'none';
+    if (guestMenu) guestMenu.style.display = 'block';
+  }
+
+  function applyAuthenticatedUserUI(authUser) {
+    user = authUser;
+    const oldPasswordInput = document.getElementById('settings-old-password');
+    if (oldPasswordInput) {
+      const group = oldPasswordInput.closest('.form-group');
+      if (group) {
+        group.style.display = user.has_password ? 'block' : 'none';
       }
-      
-      // Top header avatar
+    }
+
+    // Top header avatar
+    const userAvatarEl = document.getElementById('user-avatar');
+    if (userAvatarEl) {
       if (user.avatar_url) {
-        document.getElementById('user-avatar').innerHTML = `<img src="${escapeHtml(user.avatar_url)}" style="width:100%;height:100%;border-radius:50%;object-fit:cover;">`;
+        userAvatarEl.innerHTML = `<img src="${escapeHtml(user.avatar_url)}" style="width:100%;height:100%;border-radius:50%;object-fit:cover;">`;
       } else {
-        document.getElementById('user-avatar').textContent = user.username.charAt(0).toUpperCase();
+        userAvatarEl.textContent = user.username.charAt(0).toUpperCase();
       }
-      
-      // Dropdown menu state
-      document.getElementById('user-menu-guest').style.display = 'none';
-      document.getElementById('user-menu-auth').style.display = 'block';
-      
-      // Identity
-      if (user.avatar_url) {
-        document.getElementById('dropdown-avatar-img').src = user.avatar_url;
-        document.getElementById('dropdown-avatar-img').style.display = 'block';
-        document.getElementById('dropdown-avatar-text').style.display = 'none';
+    }
+
+    // Dropdown menu state
+    const guestMenu = document.getElementById('user-menu-guest');
+    const authMenu = document.getElementById('user-menu-auth');
+    if (guestMenu) guestMenu.style.display = 'none';
+    if (authMenu) authMenu.style.display = 'block';
+
+    // Identity
+    const dropAvatarImg = document.getElementById('dropdown-avatar-img');
+    const dropAvatarText = document.getElementById('dropdown-avatar-text');
+    if (user.avatar_url) {
+      if (dropAvatarImg) {
+        dropAvatarImg.src = user.avatar_url;
+        dropAvatarImg.style.display = 'block';
+      }
+      if (dropAvatarText) dropAvatarText.style.display = 'none';
+    } else {
+      if (dropAvatarImg) dropAvatarImg.style.display = 'none';
+      if (dropAvatarText) {
+        dropAvatarText.textContent = user.username.charAt(0).toUpperCase();
+        dropAvatarText.style.display = 'flex';
+      }
+    }
+
+    const dropUserEl = document.getElementById('dropdown-username');
+    const dropEmailEl = document.getElementById('dropdown-email');
+    if (dropUserEl) dropUserEl.textContent = user.username;
+    if (dropEmailEl) dropEmailEl.textContent = user.email;
+
+    // Settings Modal population
+    const settingsUsernameInput = document.getElementById('settings-username-input');
+    const settingsUsernameDisplay = document.getElementById('settings-username-display');
+    const settingsEmailDisplay = document.getElementById('settings-email-display');
+    const settingsAvatarPreview = document.getElementById('settings-avatar-preview');
+
+    if (settingsUsernameInput) settingsUsernameInput.value = user.username;
+    if (settingsUsernameDisplay) settingsUsernameDisplay.textContent = user.username;
+    if (settingsEmailDisplay) settingsEmailDisplay.textContent = user.email;
+
+    if (settingsAvatarPreview && user.avatar_url) {
+      settingsAvatarPreview.src = user.avatar_url;
+    } else if (settingsAvatarPreview) {
+      settingsAvatarPreview.src = 'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" width="72" height="72" viewBox="0 0 72 72"><rect fill="rgba(0,0,0,0.1)" width="72" height="72"/><text x="50%" y="50%" font-size="24" text-anchor="middle" dy=".3em" fill="%23fff">' + user.username.charAt(0).toUpperCase() + '</text></svg>';
+    }
+
+    const avatarBtn = document.getElementById('avatar-upload-btn');
+    if (avatarBtn && user.avatar_updated_at) {
+      const lastUpdate = new Date(user.avatar_updated_at.replace(' ', 'T') + 'Z').getTime();
+      if (Date.now() - lastUpdate < 24 * 60 * 60 * 1000) {
+        avatarBtn.style.opacity = '0.5';
+        avatarBtn.style.pointerEvents = 'none';
+        avatarBtn.title = t('error.avatarCooldown');
       } else {
-        document.getElementById('dropdown-avatar-img').style.display = 'none';
-        document.getElementById('dropdown-avatar-text').textContent = user.username.charAt(0).toUpperCase();
-        document.getElementById('dropdown-avatar-text').style.display = 'flex';
+        avatarBtn.style.opacity = '1';
+        avatarBtn.style.pointerEvents = 'auto';
+        avatarBtn.title = '';
       }
-      
-      document.getElementById('dropdown-username').textContent = user.username;
-      document.getElementById('dropdown-email').textContent = user.email;
+    }
 
-      // Settings Modal population
-      const settingsUsernameInput = document.getElementById('settings-username-input');
-      const settingsUsernameDisplay = document.getElementById('settings-username-display');
-      const settingsEmailDisplay = document.getElementById('settings-email-display');
-      const settingsAvatarPreview = document.getElementById('settings-avatar-preview');
-      
-      if (settingsUsernameInput) settingsUsernameInput.value = user.username;
-      if (settingsUsernameDisplay) settingsUsernameDisplay.textContent = user.username;
-      if (settingsEmailDisplay) settingsEmailDisplay.textContent = user.email;
-      
-      if (settingsAvatarPreview && user.avatar_url) {
-        settingsAvatarPreview.src = user.avatar_url;
-      } else if (settingsAvatarPreview) {
-        // Fallback transparent or default
-        settingsAvatarPreview.src = 'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" width="72" height="72" viewBox="0 0 72 72"><rect fill="rgba(0,0,0,0.1)" width="72" height="72"/><text x="50%" y="50%" font-size="24" text-anchor="middle" dy=".3em" fill="%23fff">' + user.username.charAt(0).toUpperCase() + '</text></svg>';
-      }
+    // Quota & account identity
+    window.currentUser = user;
+    if (window.historyAccountId !== user.user_id) {
+      historyUpdates.clear();
+      historyListStatus = null;
+      historyFetchSeq++;
+      historyFetchInFlight = null;
+    }
+    window.historyAccountId = user.user_id;
+    const dropPoints = document.getElementById('dropdown-points');
+    if (dropPoints) dropPoints.textContent = (user.credits || 0);
+    const settingsPoints = document.getElementById('settings-points-display');
+    if (settingsPoints) settingsPoints.textContent = (user.credits || 0);
 
-      const avatarBtn = document.getElementById('avatar-upload-btn');
-      if (avatarBtn && user.avatar_updated_at) {
-        const lastUpdate = new Date(user.avatar_updated_at.replace(' ', 'T') + 'Z').getTime();
-        if (Date.now() - lastUpdate < 24 * 60 * 60 * 1000) {
-          avatarBtn.style.opacity = '0.5';
-          avatarBtn.style.pointerEvents = 'none';
-          avatarBtn.title = t('error.avatarCooldown');
-        } else {
-          avatarBtn.style.opacity = '1';
-          avatarBtn.style.pointerEvents = 'auto';
-          avatarBtn.title = '';
+    const frozenDisplay = document.querySelector('.billing-hero-metric .billing-metric-value.text-muted');
+    if (frozenDisplay) frozenDisplay.textContent = (user.frozen_credits || 0) + ' ⚡';
+
+    const creditsDisplay = document.getElementById('credits-display');
+    if (creditsDisplay) creditsDisplay.textContent = user.credits || 0;
+  }
+
+  window.fetchUserData = async function() {
+    try {
+      const res = await fetch('/api/auth/me');
+      if (res.ok) {
+        const data = await res.json();
+        if (window.historyAccountId && window.historyAccountId !== data.user_id) {
+          authCheckSeq++;
+          window.historyAccountId = null;
+          historyFetchSeq++;
+          historyFetchInFlight = null;
+          restoredLegacyConfirmedTurns = 0;
+          resetHistoryDagPreviewAndCache({ clearCache: true });
+          workspaceView.reset();
+          resetRunTrackingCaches({ clearFirstSaved: true });
+          if (typeof window.resetLedgerCache === 'function') window.resetLedgerCache();
+          renderHistoryList();
+          window.location.reload();
+          return;
         }
-      }
-      
-      // Quota
-      window.currentUser = user;
-      if (window.historyAccountId !== user.user_id) {
-        historyUpdates.clear();
-        historyListStatus = null;
-        historyFetchSeq++;
-      }
-      window.historyAccountId = user.user_id;
-      document.getElementById('dropdown-points').textContent = (user.credits || 0);
-      const settingsPoints = document.getElementById('settings-points-display');
-      if (settingsPoints) settingsPoints.textContent = (user.credits || 0);
-      
-      const frozenDisplay = document.querySelector('.billing-hero-metric .billing-metric-value.text-muted');
-      if (frozenDisplay) frozenDisplay.textContent = (user.frozen_credits || 0) + ' ⚡';
-      
-      // Credits pill on header
-      const creditsDisplay = document.getElementById('credits-display');
-      if (creditsDisplay) creditsDisplay.textContent = user.credits || 0;
-
-      window.fetchUserData = async function() {
-        try {
-          const res = await fetch('/api/auth/me');
-          if (res.ok) {
-            const data = await res.json();
-            if (window.historyAccountId !== data.user_id) {
-              window.historyAccountId = null;
-              restoredLegacyConfirmedTurns = 0;
-              resetHistoryDagPreviewAndCache({ clearCache: true });
-              workspaceView.reset();
-              resetRunTrackingCaches({ clearFirstSaved: true });
-              if (typeof window.resetLedgerCache === 'function') window.resetLedgerCache();
-              renderHistoryList();
-              window.location.reload();
-              return;
-            }
-            window.currentUser = data;
-            user = data;
-            const cd = document.getElementById('credits-display');
-            if (cd) cd.textContent = data.credits || 0;
-            const dp = document.getElementById('dropdown-points');
-            if (dp) dp.textContent = data.credits || 0;
-            const sp = document.getElementById('settings-points-display');
-            if (sp) sp.textContent = data.credits || 0;
-            const fd = document.querySelector('.billing-hero-metric .billing-metric-value.text-muted');
-            if (fd) fd.textContent = (data.frozen_credits || 0) + ' ⚡';
-            return data;
-          }
-        } catch (err) {
-          console.warn('Failed to fetch user data:', err);
+        authInitState = 'authenticated';
+        window.currentUser = data;
+        user = data;
+        if (!window.historyAccountId && data?.user_id) {
+          window.historyAccountId = data.user_id;
         }
-      };
-
-      // Fetch bindings
-      await window.refreshOAuthBindings();
-      if (window.refreshPasskeys) {
-        window.refreshPasskeys();
+        const cd = document.getElementById('credits-display');
+        if (cd) cd.textContent = data.credits || 0;
+        const dp = document.getElementById('dropdown-points');
+        if (dp) dp.textContent = data.credits || 0;
+        const sp = document.getElementById('settings-points-display');
+        if (sp) sp.textContent = data.credits || 0;
+        const fd = document.querySelector('.billing-hero-metric .billing-metric-value.text-muted');
+        if (fd) fd.textContent = (data.frozen_credits || 0) + ' ⚡';
+        return data;
       }
+    } catch (err) {
+      console.warn('Failed to fetch user data:', err);
+    }
+  };
 
-      // Restore persistent chat history from cloud D1 and trigger immediate notification fetch
-      firstRunLoginEntries = firstRuns(user.user_id);
+  async function bootstrapAuthSession(prefetchedPromise = null) {
+    const reqSeq = ++authCheckSeq;
+    authInitState = 'checking';
+    renderHistoryList();
+    try {
+      const res = await (prefetchedPromise || fetch('/api/auth/me'));
+      if (reqSeq !== authCheckSeq) return;
+      if (res.ok) {
+        const authUser = await res.json();
+        if (reqSeq !== authCheckSeq) return;
+        authInitState = 'authenticated';
+        applyAuthenticatedUserUI(authUser);
+
+        // Non-blocking secondary account metadata fetches (never block history or UI interactions)
+        if (typeof window.refreshOAuthBindings === 'function') {
+          void Promise.resolve(window.refreshOAuthBindings()).catch(err => {
+            console.warn('OAuth bindings refresh failed:', err);
+          });
+        }
+        if (typeof window.refreshPasskeys === 'function') {
+          void Promise.resolve(window.refreshPasskeys()).catch(err => {
+            console.warn('Passkeys refresh failed:', err);
+          });
+        }
+
+        // Restore persistent chat history from cloud D1 (single deduplicated initial fetch)
+        firstRunLoginEntries = firstRuns(authUser.user_id);
       if (typeof fetchCloudHistory === 'function') {
         fetchCloudHistory();
       }
       if (typeof window.fetchNotifications === 'function') {
         window.fetchNotifications();
       }
-      
-    } else {
-      document.getElementById('user-menu-auth').style.display = 'none';
-      document.getElementById('user-menu-guest').style.display = 'block';
-      
-      document.getElementById('login-btn-guest').addEventListener('click', (e) => {
-        e.preventDefault();
-        window.location.href = '/login.html';
-      });
+      } else if (res.status === 401 || res.status === 403) {
+        authInitState = 'guest';
+        user = null;
+        window.currentUser = null;
+        window.historyAccountId = null;
+        historyListStatus = null;
+        historyFetchSeq++;
+        historyFetchInFlight = null;
+        applyGuestMenuState();
+        renderHistoryList();
+      } else {
+        authInitState = 'error';
+        user = null;
+        window.currentUser = null;
+        window.historyAccountId = null;
+        historyListStatus = null;
+        historyFetchSeq++;
+        historyFetchInFlight = null;
+        applyGuestMenuState();
+        renderHistoryList();
+      }
+    } catch (err) {
+      if (reqSeq !== authCheckSeq) return;
+      console.warn('Auth check failed:', err);
+      authInitState = 'error';
+      user = null;
+      window.currentUser = null;
+      window.historyAccountId = null;
+      historyListStatus = null;
+      historyFetchSeq++;
+      historyFetchInFlight = null;
+      applyGuestMenuState();
+      renderHistoryList();
     }
-
-  } catch (err) {
-    console.error('Auth error', err);
   }
+
+  document.getElementById('login-btn-guest')?.addEventListener('click', (e) => {
+    e.preventDefault();
+    window.location.href = '/login.html';
+  });
 
   // User Menu
   const menuBtn = document.getElementById('user-menu-btn');
@@ -1267,7 +1550,15 @@ document.addEventListener('DOMContentLoaded', async () => {
   });
 
   document.getElementById('logout-btn')?.addEventListener('click', async () => {
+    authCheckSeq++;
+    authInitState = 'guest';
+    user = null;
+    window.currentUser = null;
     window.historyAccountId = null;
+    historyFetchSeq++;
+    historyFetchInFlight = null;
+    historyRecoverySeq++;
+    _historyRecoveryState = null;
     restoredLegacyConfirmedTurns = 0;
     resetHistoryDagPreviewAndCache({ clearCache: true });
     workspaceView.reset();
@@ -1656,7 +1947,10 @@ document.addEventListener('DOMContentLoaded', async () => {
     button.addEventListener('click', event => window.showInviteBubble(button, event));
   });
   document.querySelectorAll('[data-hide-modal]').forEach(button => {
-    button.onclick = () => window.hideModal();
+    button.onclick = (e) => {
+      if (e) e.stopPropagation();
+      window.hideModal({ reason: 'cancel' });
+    };
   });
   const inputs = ['upload-image', 'upload-audio', 'upload-text'];
   inputs.forEach(id => {
@@ -1689,6 +1983,10 @@ document.addEventListener('DOMContentLoaded', async () => {
     if (!newFiles || newFiles.length === 0) return;
 
     if (!user) {
+      if (typeof authInitState !== 'undefined' && authInitState === 'checking') {
+        localToast(t('history.auth_checking'), 'info');
+        return;
+      }
       window.showModal(t('chat.loginRequired'), t('chat.loginToUse'), t('auth.goToLogin'), () => { window.location.href = '/login.html'; });
       return;
     }
@@ -2346,6 +2644,9 @@ document.addEventListener('DOMContentLoaded', async () => {
     if (activeHeadCommit || hydratedSummary) {
       window.lastRoundSummary = hydratedSummary;
       window.currentDagBaseSummary = hydratedSummary;
+      if (window._currentRoundFrozenInput && !window._currentRoundFrozenInput.baseSummary) {
+        window._currentRoundFrozenInput.baseSummary = hydratedSummary;
+      }
     }
     const confirmedServerRound = computeConfirmedSessionRoundIndex(gs);
     if (confirmedServerRound > 0) {
@@ -2500,6 +2801,8 @@ document.addEventListener('DOMContentLoaded', async () => {
     const effectiveLocked = !!isLocked || !!isAwaitingCommitResolution || isAwaitingRunResult || cancellingDownload;
     isWorkflowExecuting = !!isLocked || isAwaitingRunResult || cancellingDownload;
     window.isWorkflowExecuting = effectiveLocked;
+    if (effectiveLocked) historySelection = null;
+    updateHistoryNavigation();
     const macroCapsuleBtn = document.getElementById('macro-capsule-btn');
     const macroDropdown = document.getElementById('macro-dropdown');
     const nodesContainer = document.getElementById('dag-nodes-container');
@@ -2745,6 +3048,8 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   function resetToRootInterface() {
     restoredLegacyConfirmedTurns = 0;
+    historyRecoverySeq++;
+    _historyRecoveryState = null;
     _currentActiveUserRowId = null;
     resetHistoryDagPreviewAndCache({ clearCache: true });
     workspaceView.reset();
@@ -2881,6 +3186,10 @@ document.addEventListener('DOMContentLoaded', async () => {
   function initConsoleBackButton() {
     const handleBack = (e) => {
       e.stopPropagation();
+      if (window.isWorkflowExecuting) {
+        localToast(t(historyNavigationMessage()), 'info');
+        return;
+      }
       resetToRootInterface();
       triggerInputAttentionGlow();
     };
@@ -2891,28 +3200,67 @@ document.addEventListener('DOMContentLoaded', async () => {
   }
 
   // Fixed Portal Popover Menu for History Drawer (Expands to the right)
-  let currentMenuTraceId = null;
+  let currentMenuTarget = null;
+  let currentMenuTriggerBtn = null;
 
-  function closeFixedTraceMenu() {
-    const menu = document.getElementById('trace-menu-popover-fixed');
-    if (menu) menu.style.display = 'none';
-    document.querySelectorAll('.trace-actions').forEach(a => a.classList.remove('menu-open'));
-    currentMenuTraceId = null;
+  function findHistoryMoreButton(ref) {
+    const drawer = document.getElementById('history-drawer');
+    if (!drawer || !ref?.sessionId || ref.accountId !== window.historyAccountId) return null;
+    const cards = Array.from(drawer.querySelectorAll('.history-trace-card'));
+    const card = cards.find(c => c.dataset.sessionId === ref.sessionId);
+    return card?.querySelector('.trace-more-btn') || null;
   }
 
-  function openFixedTraceMenu(traceId, moreBtn) {
+  function resolveHistoryTarget(ref) {
+    if (!ref || !ref.accountId || ref.accountId !== window.historyAccountId) return null;
+    const history = readLocalHistory(ref.accountId);
+    // Only old, unambiguous rows can be opened by their legacy ID.
+    const matches = ref.sessionId
+      ? history.filter(item => item.sessionId === ref.sessionId)
+      : history.filter(item => ref.legacyId && (item.id === ref.legacyId || item.sessionId === ref.legacyId));
+    if (matches.length === 1 && (ref.sessionId || !matches[0].sessionId)) {
+      return { history, item: matches[0] };
+    }
+    closeFixedTraceMenu();
+    localToast(t('history.target_unavailable'), 'warning');
+    void fetchCloudHistory();
+    return null;
+  }
+
+  function closeFixedTraceMenu(restoreFocus = false) {
+    const menu = document.getElementById('trace-menu-popover-fixed');
+    const wasOpen = Boolean(menu && menu.style.display !== 'none');
+    const prevRef = currentMenuTarget;
+    const prevBtn = currentMenuTriggerBtn;
+    if (menu) menu.style.display = 'none';
+    document.querySelectorAll('.trace-actions').forEach(a => a.classList.remove('menu-open'));
+    document.querySelectorAll('.trace-more-btn[aria-expanded="true"]').forEach(b => b.setAttribute('aria-expanded', 'false'));
+    currentMenuTarget = null;
+    currentMenuTriggerBtn = null;
+    if (restoreFocus && wasOpen) {
+      const targetBtn =
+        (prevBtn && prevBtn.isConnected && !prevBtn.disabled && !prevBtn.closest?.('[inert]') ? prevBtn : null) ||
+        findHistoryMoreButton(prevRef) ||
+        document.getElementById('history-drawer-close');
+      targetBtn?.focus?.();
+    }
+  }
+
+  function openFixedTraceMenu(ref, moreBtn) {
     const menu = document.getElementById('trace-menu-popover-fixed');
     if (!menu || !moreBtn) return;
 
-    if (currentMenuTraceId === traceId && menu.style.display !== 'none') {
-      closeFixedTraceMenu();
+    if (currentMenuTarget?.accountId === ref.accountId &&
+        currentMenuTarget.sessionId === ref.sessionId && menu.style.display !== 'none') {
+      closeFixedTraceMenu(true);
       return;
     }
 
-    currentMenuTraceId = traceId;
-    const history = readLocalHistory();
-    const item = history.find(x => x.id === traceId);
-    if (!item) return;
+    const target = resolveHistoryTarget(ref);
+    if (!target || !ref.sessionId) return;
+    const { item } = target;
+    currentMenuTarget = ref;
+    currentMenuTriggerBtn = moreBtn;
 
     const pinText = document.getElementById('trace-menu-pin-text');
     if (pinText) {
@@ -2922,11 +3270,14 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
 
     document.querySelectorAll('.trace-actions').forEach(a => a.classList.remove('menu-open'));
+    document.querySelectorAll('.trace-more-btn[aria-expanded="true"]').forEach(b => b.setAttribute('aria-expanded', 'false'));
     moreBtn.closest('.trace-actions')?.classList.add('menu-open');
+    moreBtn.setAttribute('aria-expanded', 'true');
 
     // Measure and position to the right of moreBtn into the canvas
     menu.style.display = 'flex';
-    menu.style.visibility = 'hidden';
+    menu.style.visibility = 'visible';
+    menu.style.opacity = '0';
 
     const rect = moreBtn.getBoundingClientRect();
     const menuWidth = menu.offsetWidth || 135;
@@ -2945,7 +3296,15 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     menu.style.left = `${left}px`;
     menu.style.top = `${top}px`;
-    menu.style.visibility = 'visible';
+    menu.style.opacity = '';
+
+    const firstMenuItem = menu.querySelector('.trace-menu-item:not([disabled])');
+    firstMenuItem?.focus?.();
+    setTimeout(() => {
+      if (menu.style.display !== 'none' && !menu.contains(document.activeElement)) {
+        firstMenuItem?.focus?.();
+      }
+    }, 0);
   }
 
   function sanitizePromptLeakage(text) {
@@ -3039,11 +3398,11 @@ document.addEventListener('DOMContentLoaded', async () => {
   function readLocalHistory(accountId = window.historyAccountId) {
     if (!accountId) return [];
     const items = JSON.parse(localStorage.getItem('nanomesh_trace_history:' + accountId) || '[]');
-    const bySession = new Map(items.map(item => [item.sessionId, item]));
+    const bySession = new Map(items.filter(item => item.sessionId).map(item => [item.sessionId, item]));
     for (const { round, conflictingCloudRound, historyConflict, ...item } of readPendingHistoryRuns(accountId)) {
       if (!bySession.has(item.sessionId)) bySession.set(item.sessionId, item);
     }
-    return [...bySession.values()];
+    return [...bySession.values(), ...items.filter(item => !item.sessionId)];
   }
 
   function writeLocalHistory(history, accountId = window.historyAccountId) {
@@ -3094,46 +3453,172 @@ document.addEventListener('DOMContentLoaded', async () => {
       (head.revision === 1 ? round.runId === head.id : round.runId !== head.id);
   }
 
-  async function openHistoryConversation(record) {
-    if (window.isWorkflowExecuting) return;
-    const accountId = window.historyAccountId;
-    const sessionId = record.sessionId || record.id;
-    const requestId = ++historyOpenRequest;
-    const previousSessionId = window.chatSessionId;
-    const [page, snapshot] = await Promise.all([
-      fetchHistoryPage(accountId, sessionId).catch(() => null),
-      fetch('/api/session/' + encodeURIComponent(sessionId) + '/state?history_media=1')
-        .then(res => res.ok ? res.json() : null).catch(() => null)
-    ]);
-    if (requestId !== historyOpenRequest || accountId !== window.historyAccountId ||
-        previousSessionId !== window.chatSessionId || window.isWorkflowExecuting) return;
-    const pending = readPendingHistoryRuns(accountId, sessionId);
-    const cachedCloud = pending.filter(item => item.conflictingCloudRound).map(item => item.conflictingCloudRound);
-    const cloudRounds = [...(Array.isArray(page?.rounds) ? page.rounds : []), ...cachedCloud];
-    let rounds = mergeHistoryRounds(page?.rounds, [...cachedCloud, ...(record.rounds || []), ...pending.map(item => item.round)]);
-    const head = historyHead(snapshot);
-    // Only revision 1 has a known run ID when its display record is missing.
-    if (head?.revision === 1 && !rounds.some(r => r.runId === head.id)) {
-      const result = await fetch('/api/session/' + encodeURIComponent(sessionId) +
-        '/run-result?runId=' + encodeURIComponent(head.id))
-        .then(res => res.ok ? res.json() : null).catch(() => null);
-      if (requestId !== historyOpenRequest || accountId !== window.historyAccountId ||
-          previousSessionId !== window.chatSessionId || window.isWorkflowExecuting) return;
-      if (result?.status === 'committed' && result.run_id === head.id &&
-          result.base_run_id === head.id && result.revision === 1 && typeof result.final_output === 'string') {
-        rounds = mergeHistoryRounds(rounds, [{
-          runId: result.run_id, baseRunId: head.id, revision: 1, roundIndex: result.round_index,
-          userPrompt: result.user_prompt ?? head.commit?.user_prompt ?? '',
-          assistantOutput: sanitizePromptLeakage(result.final_output),
-          generatedImageIds: (result.generated_media || []).filter(a => a.modality === 'image').map(a => a.asset_id),
-          nodes: []
-        }]);
+  function isFailedHistoryRound(r) {
+    return !!(
+      r?.isFastFailed ||
+      r?.failed === true ||
+      r?.status === 'failed' ||
+      r?.status === 'error' ||
+      r?.status === 'aborted' ||
+      (Boolean(r?.error) && !String(r?.assistantOutput || '').trim()) ||
+      (Array.isArray(r?.nodes) && r.nodes.some(n =>
+        n.role_id === 'role_edge_firewall' ||
+        n.role_id === 'role_unreachable' ||
+        n.status === 'blocked' ||
+        n.status === 'unreachable' ||
+        n.status === 'failed' ||
+        n.status === 'error'
+      ))
+    );
+  }
+
+  function snapshotConfirmsHistoryRounds(snapshot, rounds) {
+    if (!snapshot || typeof snapshot !== 'object') return false;
+    if (snapshot.occupancy_phase === 'EXECUTING' || snapshot.occupancy_phase === 'AWAITING_COMMIT') {
+      return false;
+    }
+    const commits = snapshot.commits && typeof snapshot.commits === 'object' ? snapshot.commits : {};
+    let maxSnapshotRound = 0;
+    for (const c of Object.values(commits)) {
+      const ri = Number(c?.round_index);
+      if (Number.isFinite(ri) && ri > maxSnapshotRound) {
+        maxSnapshotRound = Math.floor(ri);
       }
     }
-    restoreConversationFromHistory({ ...record, rounds }, snapshot, page ? page.nextBefore : false, pending, cloudRounds);
+    for (const r of (rounds || [])) {
+      if (!r || typeof r !== 'object' || isFailedHistoryRound(r)) continue;
+      const roundIdx = Number(r.roundIndex);
+      const normalizedRoundIdx = Number.isFinite(roundIdx) && roundIdx > 0 ? Math.floor(roundIdx) : 0;
+      const commitId = r.baseRunId || r.runId || '';
+      if (commitId && !r.legacyDisplayOnly) {
+        const commit = commits[commitId];
+        if (!commit) return false;
+        const roundRev = Math.max(1, Math.floor(Number(r.revision) || 1));
+        const commitRev = Math.max(1, Math.floor(Number(commit.revision) || 1));
+        if (roundRev > commitRev) return false;
+        if (normalizedRoundIdx > maxSnapshotRound && maxSnapshotRound > 0) return false;
+      } else if (normalizedRoundIdx > maxSnapshotRound) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function historyRoundsConfirmSnapshot(snapshot, rounds) {
+    if (!snapshot || typeof snapshot !== 'object') return false;
+    const list = Array.isArray(rounds) ? rounds.filter(r => r && typeof r === 'object' && !isFailedHistoryRound(r)) : [];
+    const head = historyHead(snapshot);
+    if (head?.commit && !list.some(r => matchesHistoryHead(r, head))) {
+      return false;
+    }
+    const commits = snapshot.commits && typeof snapshot.commits === 'object' ? snapshot.commits : {};
+    let minLoadedRound = Infinity;
+    const maxRevByCommitId = new Map();
+    for (const r of list) {
+      const ri = Number(r.roundIndex);
+      if (Number.isFinite(ri) && ri > 0 && ri < minLoadedRound) {
+        minLoadedRound = Math.floor(ri);
+      }
+      const cid = r.baseRunId || r.runId || '';
+      if (cid && !r.legacyDisplayOnly) {
+        const rev = Math.max(1, Math.floor(Number(r.revision) || 1));
+        const prev = maxRevByCommitId.get(cid) || 0;
+        if (rev > prev) maxRevByCommitId.set(cid, rev);
+      }
+    }
+    for (const [cid, commit] of Object.entries(commits)) {
+      if (!commit || typeof commit !== 'object') continue;
+      const commitRound = Number(commit.round_index) || 0;
+      const commitRev = Math.max(1, Math.floor(Number(commit.revision) || 1));
+      const loadedRev = maxRevByCommitId.get(cid);
+      if (loadedRev !== undefined) {
+        if (commitRev > loadedRev) return false;
+      } else if (Number.isFinite(minLoadedRound) && commitRound >= minLoadedRound) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  // Closing the drawer cancels navigation, not a pending commit or a page read.
+  let historySelection = null;
+  let historyRecoverySeq = 0;
+  let _historyRecoveryState = null;
+
+  function historyRecoveryTextKey(status) {
+    if (status === 'deleted') return 'history.session_deleted';
+    if (status === 'unauthorized') return 'history.access_denied';
+    if (status === 'state_failed') return 'history.state_load_failed';
+    if (status === 'page_failed') return 'history.messages_load_failed';
+    return 'history.partial_load_failed';
+  }
+
+  function isHistoryRecoveryIncomplete(state) {
+    return !!state && (state.status === 'page_failed' || state.status === 'state_failed' || state.status === 'both_failed');
+  }
+
+  function removeDeletedSessionFromLocalHistory(accountId, sessionId) {
+    if (!accountId || !sessionId || typeof readLocalHistory !== 'function' || typeof writeLocalHistory !== 'function') return;
+    try {
+      const stored = JSON.parse(localStorage.getItem('nanomesh_trace_history:' + accountId) || '[]');
+      const filtered = Array.isArray(stored) ? stored.filter(item => item?.sessionId !== sessionId) : [];
+      writeLocalHistory(filtered, accountId);
+      if (typeof renderHistoryList === 'function') renderHistoryList();
+    } catch {}
+  }
+
+  async function fetchHistoryPageResult(accountId, sessionId) {
+    try {
+      const page = await fetchHistoryPage(accountId, sessionId);
+      if (page && Array.isArray(page.rounds)) {
+        return { ok: true, status: 200, page };
+      }
+      return { ok: false, status: 500, page: null };
+    } catch (err) {
+      return { ok: false, status: Number(err?.status) || 0, page: null };
+    }
+  }
+
+  async function fetchSessionStateSnapshot(sessionId) {
+    try {
+      const res = await fetch('/api/session/' + encodeURIComponent(sessionId) + '/state?history_media=1');
+      if (res.ok) {
+        const data = await res.json().catch(() => null);
+        if (data && typeof data === 'object') {
+          return { ok: true, status: res.status || 200, data };
+        }
+        return { ok: false, status: res.status || 500, error: 'invalid_state', data: null };
+      }
+      const body = await res.json().catch(() => null);
+      return { ok: false, status: res.status || 500, error: body?.error || null, data: null };
+    } catch {
+      return { ok: false, status: 0, error: 'network_error', data: null };
+    }
+  }
+
+  async function fetchCommittedRunResultSnapshot(sessionId, runId) {
+    try {
+      const res = await fetch('/api/session/' + encodeURIComponent(sessionId) +
+        '/run-result?runId=' + encodeURIComponent(runId));
+      if (res.ok) {
+        const data = await res.json().catch(() => null);
+        return { ok: true, status: res.status || 200, data };
+      }
+      const body = await res.json().catch(() => null);
+      return { ok: false, status: res.status || 500, error: body?.error || null, data: null };
+    } catch {
+      return { ok: false, status: 0, error: 'network_error', data: null };
+    }
+  }
+
+  function renderPendingHistoryBanners(accountId, sessionId, pending) {
+    const flow = document.getElementById('messages-flow');
+    if (!flow) return;
+    flow.querySelectorAll?.('.history-conflict-download-btn, .history-unsynced-413-wrapper').forEach(el => el.remove());
     for (const item of pending.filter(entry => entry.historyConflict)) {
       const button = document.createElement('button');
-      button.className = 'top-action-btn';
+      button.type = 'button';
+      button.className = 'top-action-btn history-conflict-download-btn';
       button.textContent = (getLocale() === 'en' ? 'Download conflicting local round ' : '下载有冲突的本地记录，第 ') + item.round.roundIndex;
       button.onclick = () => {
         if (accountId !== window.historyAccountId || sessionId !== window.chatSessionId) return;
@@ -3144,7 +3629,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         link.click();
         setTimeout(() => URL.revokeObjectURL(url), 1000);
       };
-      document.getElementById('messages-flow')?.prepend(button);
+      flow.prepend(button);
     }
     for (const item of pending.filter(entry => entry.syncState === 'permanent_413')) {
       const roundLabel = item.round.roundIndex || '';
@@ -3213,67 +3698,417 @@ document.addEventListener('DOMContentLoaded', async () => {
       banner.appendChild(hideBtn);
       wrapper.appendChild(banner);
       wrapper.appendChild(collapsedPill);
-      document.getElementById('messages-flow')?.prepend(wrapper);
+      flow.prepend(wrapper);
+    }
+  }
+
+  async function openHistoryConversation(record) {
+    if (window.isWorkflowExecuting || (typeof isAwaitingCommitResolution !== 'undefined' && isAwaitingCommitResolution)) return;
+    const accountId = window.historyAccountId;
+    const sessionId = record.sessionId || record.id;
+    const selection = { accountId, sessionId };
+    historySelection = selection;
+    const attemptToken = ++historyRecoverySeq;
+    const requestId = historyOpenRequest;
+    const previousSessionId = window.chatSessionId;
+    const current = () =>
+      selection === historySelection &&
+      attemptToken === historyRecoverySeq &&
+      requestId === historyOpenRequest &&
+      accountId === window.historyAccountId &&
+      previousSessionId === window.chatSessionId &&
+      !window.isWorkflowExecuting &&
+      !(typeof isAwaitingCommitResolution !== 'undefined' && isAwaitingCommitResolution);
+    const [pageRes, stateRes] = await Promise.all([
+      fetchHistoryPageResult(accountId, sessionId),
+      fetchSessionStateSnapshot(sessionId)
+    ]);
+    if (!current()) return;
+
+    const isDeleted = stateRes.status === 410 || stateRes.error === 'session_deleted' || pageRes.status === 410;
+    const isUnauthorized = !isDeleted && (
+      stateRes.status === 401 || stateRes.status === 403 ||
+      pageRes.status === 401 || pageRes.status === 403
+    );
+    if (isDeleted) {
+      localToast(t('history.session_deleted'), 'warning');
+      removeDeletedSessionFromLocalHistory(accountId, sessionId);
+      return;
+    }
+    if (isUnauthorized) {
+      localToast(t('history.access_denied'), 'warning');
+      return;
+    }
+
+    const page = pageRes.ok ? pageRes.page : null;
+    const snapshot = stateRes.ok ? stateRes.data : null;
+    const pending = readPendingHistoryRuns(accountId, sessionId);
+    const cachedCloud = pending.filter(item => item.conflictingCloudRound).map(item => item.conflictingCloudRound);
+    const cloudRounds = [...(Array.isArray(page?.rounds) ? page.rounds : []), ...cachedCloud];
+    let rounds = mergeHistoryRounds(page?.rounds, [...cachedCloud, ...(record.rounds || []), ...pending.map(item => item.round)]);
+    const head = historyHead(snapshot);
+    let runResultOk = true;
+    // Only revision 1 has a known run ID when its display record is missing.
+    if (head?.revision === 1 && !rounds.some(r => r.runId === head.id)) {
+      const runRes = await fetchCommittedRunResultSnapshot(sessionId, head.id);
+      if (!current()) return;
+      if (runRes.status === 410 || runRes.error === 'session_deleted') {
+        localToast(t('history.session_deleted'), 'warning');
+        removeDeletedSessionFromLocalHistory(accountId, sessionId);
+        return;
+      }
+      if (!runRes.ok) {
+        runResultOk = false;
+      } else {
+        const result = runRes.data;
+        if (result?.status === 'committed' && result.run_id === head.id &&
+            result.base_run_id === head.id && result.revision === 1 && typeof result.final_output === 'string') {
+          rounds = mergeHistoryRounds(rounds, [{
+            runId: result.run_id, baseRunId: head.id, revision: 1, roundIndex: result.round_index,
+            userPrompt: result.user_prompt ?? head.commit?.user_prompt ?? '',
+            assistantOutput: sanitizePromptLeakage(result.final_output),
+            generatedImageIds: (result.generated_media || []).filter(a => a.modality === 'image').map(a => a.asset_id),
+            nodes: []
+          }]);
+        }
+      }
+    }
+    const recoveryStatus = (pageRes.ok && stateRes.ok && runResultOk)
+      ? 'complete'
+      : (!pageRes.ok && !stateRes.ok)
+        ? 'both_failed'
+        : (!stateRes.ok ? 'state_failed' : 'page_failed');
+    const recoveryState = {
+      accountId,
+      sessionId,
+      status: recoveryStatus,
+      pageOk: pageRes.ok,
+      stateOk: stateRes.ok,
+      runResultOk,
+      recordMeta: { ...record, id: record.id || sessionId, sessionId },
+      lastLoadedPage: pageRes.ok ? { rounds: [...page.rounds], nextBefore: page.nextBefore ?? null } : null,
+      lastLoadedSnapshot: stateRes.ok ? snapshot : null
+    };
+    historyOpenRequest++;
+    restoreConversationFromHistory(
+      { ...record, rounds },
+      snapshot,
+      pageRes.ok ? page.nextBefore : false,
+      pending,
+      cloudRounds,
+      { recoveryState }
+    );
+    renderPendingHistoryBanners(accountId, sessionId, pending);
+  }
+
+  async function retryHistorySessionRecovery(record, container, button) {
+    if (window.isWorkflowExecuting ||
+        (typeof isAwaitingCommitResolution !== 'undefined' && isAwaitingCommitResolution) ||
+        (typeof isAwaitingRunResult !== 'undefined' && isAwaitingRunResult)) return;
+    const accountId = window.historyAccountId;
+    const sessionId = record?.sessionId || record?.id;
+    if (!accountId || !sessionId || sessionId !== window.chatSessionId) return;
+    if (container && container.isConnected === false) return;
+
+    historySelection = null;
+    const attemptToken = ++historyRecoverySeq;
+    const requestId = historyOpenRequest;
+    const current = () =>
+      attemptToken === historyRecoverySeq &&
+      requestId === historyOpenRequest &&
+      accountId === window.historyAccountId &&
+      sessionId === window.chatSessionId &&
+      (!container || container.isConnected !== false) &&
+      !window.isWorkflowExecuting &&
+      !(typeof isAwaitingCommitResolution !== 'undefined' && isAwaitingCommitResolution) &&
+      !(typeof isAwaitingRunResult !== 'undefined' && isAwaitingRunResult);
+
+    if (button) button.disabled = true;
+    try {
+      const [pageRes, stateRes] = await Promise.all([
+        fetchHistoryPageResult(accountId, sessionId),
+        fetchSessionStateSnapshot(sessionId)
+      ]);
+      if (!current()) return;
+
+      const prevState = (_historyRecoveryState &&
+        _historyRecoveryState.accountId === accountId &&
+        _historyRecoveryState.sessionId === sessionId)
+        ? _historyRecoveryState
+        : null;
+      const { rounds: recordInlineRounds, ...recordMetaFields } = record || {};
+      const baseRecord = {
+        ...(prevState?.recordMeta || {}),
+        ...recordMetaFields,
+        id: record?.id || prevState?.recordMeta?.id || sessionId,
+        sessionId
+      };
+
+      const isDeleted = stateRes.status === 410 || stateRes.error === 'session_deleted' || pageRes.status === 410;
+      const isUnauthorized = !isDeleted && (
+        stateRes.status === 401 || stateRes.status === 403 ||
+        pageRes.status === 401 || pageRes.status === 403
+      );
+      if (isDeleted || isUnauthorized) {
+        const terminalStatus = isDeleted ? 'deleted' : 'unauthorized';
+        _historyRecoveryState = {
+          accountId,
+          sessionId,
+          status: terminalStatus,
+          pageOk: false,
+          stateOk: false,
+          runResultOk: false,
+          recordMeta: baseRecord,
+          lastLoadedPage: null,
+          lastLoadedSnapshot: null
+        };
+        if (window._currentRoundFrozenInput) {
+          window._currentRoundFrozenInput.readOnly = true;
+        }
+        if (typeof renderMacroRoute === 'function') renderMacroRoute();
+        if (isDeleted) removeDeletedSessionFromLocalHistory(accountId, sessionId);
+        localToast(t(historyRecoveryTextKey(terminalStatus)), 'warning');
+        if (container) {
+          setHistoryPageButton(container, baseRecord, null, null);
+        }
+        return;
+      }
+
+      // If both requests failed again, preserve all currently displayed data without duplicating notices.
+      if (!pageRes.ok && !stateRes.ok) {
+        localToast(t(historyRecoveryTextKey(prevState?.status || 'both_failed')), 'warning');
+        return;
+      }
+
+      const prevCache = (typeof _sessionHistoryCache !== 'undefined' &&
+        _sessionHistoryCache &&
+        _sessionHistoryCache.accountId === accountId &&
+        _sessionHistoryCache.sessionId === sessionId)
+        ? _sessionHistoryCache
+        : null;
+      const pending = readPendingHistoryRuns(accountId, sessionId);
+      const cachedCloud = pending.filter(item => item.conflictingCloudRound).map(item => item.conflictingCloudRound);
+      const hasLoadedCloudCache = Boolean(
+        prevCache && Array.isArray(prevCache.rounds) && (prevCache.loadedPages > 0 || prevState?.pageOk)
+      );
+      const preservedCloudRounds = hasLoadedCloudCache
+        ? prevCache.rounds.filter(r => r && (!r.runId || prevCache.cloudRunIds?.has(r.runId)))
+        : (prevState?.lastLoadedPage?.rounds || []);
+      const freshPageRounds = pageRes.ok ? pageRes.page.rounds : [];
+      const cloudRounds = mergeHistoryRounds(
+        pageRes.ok ? freshPageRounds : preservedCloudRounds,
+        [...(pageRes.ok ? preservedCloudRounds : []), ...cachedCloud]
+      );
+      let rounds = mergeHistoryRounds(
+        cloudRounds,
+        [...(Array.isArray(recordInlineRounds) ? recordInlineRounds : (baseRecord.rounds || [])), ...pending.map(item => item.round)]
+      );
+
+      // Never treat a stale snapshot from an earlier request as authoritative when /state fails on this retry.
+      const prevSnapshot = prevState?.lastLoadedSnapshot || null;
+      const prevSnapshotConfirmsRounds = !stateRes.ok && prevSnapshot
+        ? snapshotConfirmsHistoryRounds(prevSnapshot, cloudRounds)
+        : false;
+      const effectiveStateOk = stateRes.ok;
+      const effectiveSnapshot = stateRes.ok
+        ? stateRes.data
+        : (prevSnapshotConfirmsRounds ? prevSnapshot : null);
+      const mediaFallbackSnapshot = !effectiveSnapshot && prevSnapshot ? prevSnapshot : null;
+
+      const head = stateRes.ok ? historyHead(effectiveSnapshot) : null;
+      let runResultOk = true;
+      if (stateRes.ok && head?.revision === 1 && !rounds.some(r => r.runId === head.id)) {
+        const runRes = await fetchCommittedRunResultSnapshot(sessionId, head.id);
+        if (!current()) return;
+        if (runRes.status === 410 || runRes.error === 'session_deleted') {
+          _historyRecoveryState = {
+            accountId,
+            sessionId,
+            status: 'deleted',
+            pageOk: false,
+            stateOk: false,
+            runResultOk: false,
+            recordMeta: baseRecord,
+            lastLoadedPage: null,
+            lastLoadedSnapshot: null
+          };
+          if (window._currentRoundFrozenInput) window._currentRoundFrozenInput.readOnly = true;
+          if (typeof renderMacroRoute === 'function') renderMacroRoute();
+          removeDeletedSessionFromLocalHistory(accountId, sessionId);
+          localToast(t('history.session_deleted'), 'warning');
+          if (container) setHistoryPageButton(container, baseRecord, null, null);
+          return;
+        }
+        if (!runRes.ok) {
+          runResultOk = false;
+        } else {
+          const result = runRes.data;
+          if (result?.status === 'committed' && result.run_id === head.id &&
+              result.base_run_id === head.id && result.revision === 1 && typeof result.final_output === 'string') {
+            rounds = mergeHistoryRounds(rounds, [{
+              runId: result.run_id, baseRunId: head.id, revision: 1, roundIndex: result.round_index,
+              userPrompt: result.user_prompt ?? head.commit?.user_prompt ?? '',
+              assistantOutput: sanitizePromptLeakage(result.final_output),
+              generatedImageIds: (result.generated_media || []).filter(a => a.modality === 'image').map(a => a.asset_id),
+              nodes: []
+            }]);
+          }
+        }
+      }
+
+      const effectivePageOk = pageRes.ok || (
+        (!!prevState?.pageOk || hasLoadedCloudCache) &&
+        stateRes.ok &&
+        historyRoundsConfirmSnapshot(effectiveSnapshot, cloudRounds)
+      );
+
+      const prevLoadedPages = Number(prevCache?.loadedPages) || 0;
+      const hasAdvancedPagination = Boolean(prevCache && prevLoadedPages > 1 && prevCache.nextBefore !== false);
+      const nextBefore = pageRes.ok
+        ? (hasAdvancedPagination
+            ? prevCache.nextBefore
+            : (pageRes.page.nextBefore ?? null))
+        : ((prevState?.pageOk || hasLoadedCloudCache)
+            ? (prevCache && prevCache.nextBefore !== false
+                ? prevCache.nextBefore
+                : (prevState?.lastLoadedPage?.nextBefore ?? null))
+            : false);
+      const preservedLoadedPages = pageRes.ok
+        ? Math.max(prevLoadedPages, 1)
+        : ((prevState?.pageOk || hasLoadedCloudCache) ? Math.max(prevLoadedPages, 1) : 0);
+
+      const recoveryStatus = (effectivePageOk && effectiveStateOk && runResultOk)
+        ? 'complete'
+        : (!effectivePageOk && !effectiveStateOk)
+          ? 'both_failed'
+          : (!effectiveStateOk ? 'state_failed' : 'page_failed');
+      const recoveryState = {
+        accountId,
+        sessionId,
+        status: recoveryStatus,
+        pageOk: effectivePageOk,
+        stateOk: effectiveStateOk,
+        runResultOk,
+        recordMeta: baseRecord,
+        lastLoadedPage: pageRes.ok
+          ? { rounds: [...cloudRounds], nextBefore: nextBefore === false ? null : nextBefore }
+          : (prevState?.lastLoadedPage || null),
+        lastLoadedSnapshot: effectiveSnapshot
+      };
+
+      historyOpenRequest++;
+      restoreConversationFromHistory(
+        { ...baseRecord, rounds },
+        effectiveSnapshot,
+        nextBefore,
+        pending,
+        cloudRounds,
+        { recoveryState, closeDrawer: false, preservedLoadedPages, mediaFallbackSnapshot }
+      );
+      renderPendingHistoryBanners(accountId, sessionId, pending);
+      if (recoveryStatus !== 'complete') {
+        localToast(t(historyRecoveryTextKey(recoveryStatus)), 'warning');
+      }
+    } finally {
+      if (button && button.isConnected !== false) button.disabled = false;
     }
   }
 
   function setHistoryPageButton(container, record, snapshot, before) {
-    if (before === null) return;
+    if (!container) return;
+    container.querySelectorAll?.('.history-recovery-banner, .history-page-button').forEach(el => el.remove());
     const accountId = window.historyAccountId;
     const sessionId = record.sessionId || record.id;
-    const button = document.createElement('button');
-    button.type = 'button';
-    button.className = 'top-action-btn history-page-button';
-    button.textContent = getLocale() === 'en'
-      ? (before === false ? 'Retry loading history' : 'Load older messages')
-      : (before === false ? '重试加载历史' : '加载更早的消息');
-    container.prepend(button);
-    button.onclick = async () => {
-      if (window.isWorkflowExecuting) return;
-      const requestId = historyOpenRequest;
-      button.disabled = true;
-      try {
-        const liveCache =
-          _sessionHistoryCache &&
-          _sessionHistoryCache.accountId === accountId &&
-          _sessionHistoryCache.sessionId === sessionId
-            ? _sessionHistoryCache
-            : null;
-        if (liveCache && liveCache.nextBefore === null) {
+    const activeRecovery = (_historyRecoveryState &&
+      _historyRecoveryState.accountId === accountId &&
+      _historyRecoveryState.sessionId === sessionId)
+      ? _historyRecoveryState
+      : (before === false
+          ? { accountId, sessionId, status: snapshot ? 'page_failed' : 'both_failed', pageOk: false, stateOk: !!snapshot, runResultOk: true, recordMeta: record }
+          : null);
+
+    const hasCursor = typeof before === 'string' && before.length > 0;
+    const isTerminal = activeRecovery && (activeRecovery.status === 'deleted' || activeRecovery.status === 'unauthorized');
+    const needsRecovery = isHistoryRecoveryIncomplete(activeRecovery);
+
+    if (hasCursor && !isTerminal) {
+      const olderButton = document.createElement('button');
+      olderButton.type = 'button';
+      olderButton.className = 'top-action-btn history-page-button';
+      olderButton.dataset.i18n = 'history.load_older';
+      olderButton.textContent = t('history.load_older');
+      container.prepend(olderButton);
+      olderButton.onclick = async () => {
+        if (window.isWorkflowExecuting) return;
+        const requestId = historyOpenRequest;
+        olderButton.disabled = true;
+        try {
+          const liveCache =
+            _sessionHistoryCache &&
+            _sessionHistoryCache.accountId === accountId &&
+            _sessionHistoryCache.sessionId === sessionId
+              ? _sessionHistoryCache
+              : null;
+          if (liveCache && liveCache.nextBefore === null) {
+            if (_historyStreamState?.container === container) {
+              syncHistoryStreamFromCache({ accountId, sessionId, preserveScroll: true });
+            } else {
+              olderButton.remove();
+            }
+            return;
+          }
+          const effectiveCursor =
+            liveCache && liveCache.nextBefore !== undefined
+              ? (liveCache.nextBefore === false ? null : liveCache.nextBefore)
+              : (before || null);
+          const page = await fetchHistoryPage(accountId, sessionId, effectiveCursor);
+          if (requestId !== historyOpenRequest || !container.isConnected || sessionId !== window.chatSessionId ||
+              accountId !== window.historyAccountId || window.isWorkflowExecuting) return;
+          mergeFetchedHistoryPage(accountId, sessionId, effectiveCursor, page);
           if (_historyStreamState?.container === container) {
             syncHistoryStreamFromCache({ accountId, sessionId, preserveScroll: true });
           } else {
-            button.remove();
+            const scroll = document.getElementById('chat-messages');
+            const previousHeight = scroll?.scrollHeight || 0;
+            const nextRecord = { ...record, rounds: mergeHistoryRounds(page.rounds, record.rounds) };
+            container.replaceChildren();
+            const { historyMediaEntries } = renderHistoryRounds(container, historyDisplayRounds(nextRecord));
+            renderHistoryMedia(historyMediaEntries, snapshot?.session_asset_ledger || [],
+              snapshot?.commits || {}, snapshot?.history_generated_asset_ids_by_run);
+            setHistoryPageButton(container, nextRecord, snapshot, page.nextBefore);
+            if (scroll) scroll.scrollTop += scroll.scrollHeight - previousHeight;
           }
-          return;
+        } catch {
+          localToast(getLocale() === 'en' ? 'Could not load history.' : '加载历史失败。', 'warning');
+        } finally {
+          olderButton.disabled = false;
         }
-        const effectiveCursor =
-          liveCache && liveCache.nextBefore !== undefined
-            ? (liveCache.nextBefore === false ? null : liveCache.nextBefore)
-            : (before || null);
-        const page = await fetchHistoryPage(accountId, sessionId, effectiveCursor);
-        if (requestId !== historyOpenRequest || !container.isConnected || sessionId !== window.chatSessionId ||
-            accountId !== window.historyAccountId || window.isWorkflowExecuting) return;
-        mergeFetchedHistoryPage(accountId, sessionId, effectiveCursor, page);
-        if (_historyStreamState?.container === container) {
-          syncHistoryStreamFromCache({ accountId, sessionId, preserveScroll: true });
-        } else {
-          const scroll = document.getElementById('chat-messages');
-          const previousHeight = scroll?.scrollHeight || 0;
-          const nextRecord = { ...record, rounds: mergeHistoryRounds(page.rounds, record.rounds) };
-          container.replaceChildren();
-          const { historyMediaEntries } = renderHistoryRounds(container, historyDisplayRounds(nextRecord));
-          renderHistoryMedia(historyMediaEntries, snapshot?.session_asset_ledger || [],
-            snapshot?.commits || {}, snapshot?.history_generated_asset_ids_by_run);
-          setHistoryPageButton(container, nextRecord, snapshot, page.nextBefore);
-          if (scroll) scroll.scrollTop += scroll.scrollHeight - previousHeight;
-        }
-      } catch {
-        localToast(getLocale() === 'en' ? 'Could not load history.' : '加载历史失败。', 'warning');
-      } finally {
-        button.disabled = false;
+      };
+    }
+
+    if (isTerminal || needsRecovery) {
+      const banner = document.createElement('div');
+      banner.className = 'history-recovery-banner' + (isTerminal ? ' is-terminal' : '');
+      banner.setAttribute('role', 'status');
+      banner.dataset.recoveryStatus = activeRecovery.status;
+      const textSpan = document.createElement('span');
+      textSpan.className = 'history-recovery-text';
+      const textKey = historyRecoveryTextKey(activeRecovery.status);
+      textSpan.dataset.i18n = textKey;
+      textSpan.textContent = t(textKey);
+      banner.appendChild(textSpan);
+
+      if (needsRecovery) {
+        const retryBtn = document.createElement('button');
+        retryBtn.type = 'button';
+        retryBtn.className = 'top-action-btn history-page-button history-retry-recovery-button';
+        retryBtn.dataset.i18n = 'history.retry_loading';
+        retryBtn.textContent = t('history.retry_loading');
+        retryBtn.onclick = () => retryHistorySessionRecovery(record, container, retryBtn);
+        banner.appendChild(retryBtn);
       }
-    };
+      container.prepend(banner);
+    }
   }
 
   async function recoverFirstRuns(accountId, entries = firstRuns(accountId)) {
@@ -3289,9 +4124,11 @@ document.addEventListener('DOMContentLoaded', async () => {
     const current = () => firstRuns(accountId, sessionId).some(item => item.key === key && item.raw === raw);
     if (firstRunChecks.get(key) === 'loading' || !current()) return;
     if (open && window.isWorkflowExecuting) {
-      localToast(t('ui.deleting_busy'), 'info');
+      updateHistoryNavigation();
       return;
     }
+    const selection = open ? { accountId, sessionId } : null;
+    if (open) historySelection = selection;
     firstRunChecks.set(key, 'loading');
     let status = 'check';
     try {
@@ -3305,7 +4142,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         return;
       }
       if (!result.run_id || !result.state) return;
-      const canOpen = () => open && scope.current() && !window.isWorkflowExecuting;
+      const canOpen = () => open && selection === historySelection && scope.current() && !window.isWorkflowExecuting;
       if (result.status === 'pending') {
         if (result.state.occupancy_phase === 'AWAITING_COMMIT' &&
             result.state.awaiting_commit?.run_id === result.run_id) {
@@ -3349,55 +4186,71 @@ document.addEventListener('DOMContentLoaded', async () => {
       .map(a => ({ id: a.asset_id, name: a.filename, type: a.mime_type, r2Key: a.r2_key, modality: a.modality }));
   }
 
-  async function fetchCloudHistory() {
+  async function fetchCloudHistory(options = {}) {
     const accountId = window.historyAccountId;
     if (!accountId) return;
+    const force = Boolean(options?.force);
+    if (!force && historyFetchInFlight && historyFetchInFlight.accountId === accountId) {
+      return historyFetchInFlight.promise;
+    }
     const seq = ++historyFetchSeq;
     const current = () => seq === historyFetchSeq && window.historyAccountId === accountId;
     historyListStatus = { accountId, key: 'ui.loading' };
     renderHistoryList();
-    try {
-      const res = await fetch('/api/history', { headers: historyHeaders(accountId) });
-      if (!res.ok) throw new Error('history_unavailable');
-      const data = await res.json();
-      if (!current()) return;
-      if (!Array.isArray(data?.sessions)) throw new Error('invalid_history_list');
-      historyListStatus = null;
-      const merged = new Map(data.sessions.map(item => [item.sessionId, item]));
-      for (const item of readLocalHistory(accountId)) {
-        const cloud = merged.get(item.sessionId);
-        const update = historyUpdates.get(historyUpdateKey(accountId, item.sessionId || item.id));
-        merged.set(item.sessionId, { ...item, ...cloud, ...update?.patch });
-      }
-      const sorted = [...merged.values()].sort((a, b) => {
-        if (!!a.pinned !== !!b.pinned) return a.pinned ? -1 : 1;
-        return (b.timestamp || 0) - (a.timestamp || 0);
-      });
-      writeLocalHistory(sorted, accountId);
-      renderHistoryList();
+    const run = (async () => {
+      try {
+        const res = await fetch('/api/history', { headers: historyHeaders(accountId) });
+        if (!res.ok) throw new Error('history_unavailable');
+        const data = await res.json();
+        if (!current()) return;
+        if (!Array.isArray(data?.sessions)) throw new Error('invalid_history_list');
+        historyListStatus = null;
+        const merged = new Map(data.sessions.map(item => [item.sessionId, item]));
+        const legacy = [];
+        for (const item of readLocalHistory(accountId)) {
+          if (!item.sessionId) {
+            legacy.push(item);
+            continue;
+          }
+          const cloud = merged.get(item.sessionId);
+          const update = historyUpdates.get(historyUpdateKey(accountId, item.sessionId || item.id));
+          merged.set(item.sessionId, { ...item, ...cloud, ...update?.patch });
+        }
+        const sorted = [...merged.values(), ...legacy].sort((a, b) => {
+          if (!!a.pinned !== !!b.pinned) return a.pinned ? -1 : 1;
+          return (b.timestamp || 0) - (a.timestamp || 0);
+        });
+        writeLocalHistory(sorted, accountId);
+        renderHistoryList();
 
-      for (const record of readPendingHistoryRuns(accountId)) {
-        if (record.syncState === 'permanent_413') continue;
-        void syncSaveHistoryToCloud(record, accountId);
+        for (const record of readPendingHistoryRuns(accountId)) {
+          if (record.syncState === 'permanent_413') continue;
+          void syncSaveHistoryToCloud(record, accountId);
+        }
+        // Upgrade runs still queued by the old client. Keep its complete local copy,
+        // including legacy rounds for which it never generated a run ID.
+        for (const item of sorted.filter(item => item.pendingHistoryVersion)) {
+          void syncLegacyPendingHistory(item, accountId)
+            .catch(error => console.warn('Failed to sync previous pending history:', error));
+        }
+      } catch (e) {
+        if (!current()) return;
+        historyListStatus = { accountId, key: 'ui.page_error' };
+        renderHistoryList();
+        console.warn('Failed to sync cloud history:', e);
+      } finally {
+        if (historyFetchInFlight && historyFetchInFlight.seq === seq) {
+          historyFetchInFlight = null;
+        }
+        if (current() && firstRunLoginEntries.length) {
+          const entries = firstRunLoginEntries;
+          firstRunLoginEntries = [];
+          void recoverFirstRuns(accountId, entries);
+        }
       }
-      // Upgrade runs still queued by the old client. Keep its complete local copy,
-      // including legacy rounds for which it never generated a run ID.
-      for (const item of sorted.filter(item => item.pendingHistoryVersion)) {
-        void syncLegacyPendingHistory(item, accountId)
-          .catch(error => console.warn('Failed to sync previous pending history:', error));
-      }
-    } catch (e) {
-      if (!current()) return;
-      historyListStatus = { accountId, key: 'ui.page_error' };
-      renderHistoryList();
-      console.warn('Failed to sync cloud history:', e);
-    } finally {
-      if (current() && firstRunLoginEntries.length) {
-        const entries = firstRunLoginEntries;
-        firstRunLoginEntries = [];
-        void recoverFirstRuns(accountId, entries);
-      }
-    }
+    })();
+    historyFetchInFlight = { accountId, seq, promise: run };
+    return run;
   }
 
   const historySavesInFlight = new Map();
@@ -3547,7 +4400,11 @@ document.addEventListener('DOMContentLoaded', async () => {
     const params = new URLSearchParams({ sessionId });
     if (before) params.set('before', before);
     const res = await fetch('/api/history?' + params, { headers: historyHeaders(accountId) });
-    if (!res.ok) throw new Error('history_page_unavailable');
+    if (!res.ok) {
+      const err = new Error('history_page_unavailable');
+      err.status = res.status;
+      throw err;
+    }
     const page = await res.json();
     if (!Array.isArray(page.rounds)) throw new Error('invalid_history_page');
     return page;
@@ -3594,7 +4451,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       if (!update.failed) {
         historyUpdates.delete(key);
         // A list read begun before this write may return an older title.
-        if (historyListStatus?.key === 'ui.loading') void fetchCloudHistory();
+        if (historyListStatus?.key === 'ui.loading') void fetchCloudHistory({ force: true });
       }
       renderHistoryList();
     })();
@@ -3641,35 +4498,35 @@ document.addEventListener('DOMContentLoaded', async () => {
     const pinBtn = document.getElementById('trace-menu-pin-btn');
     pinBtn?.addEventListener('click', (e) => {
       e.stopPropagation();
-      const traceId = currentMenuTraceId;
-      closeFixedTraceMenu();
-      if (!traceId) return;
-      const history = readLocalHistory();
-      const target = history.find(x => x.id === traceId);
-      if (target) {
+      const ref = currentMenuTarget;
+      closeFixedTraceMenu(true);
+      const resolved = resolveHistoryTarget(ref);
+      if (resolved) {
+        const { history, item: target } = resolved;
         target.pinned = !target.pinned;
-        writeLocalHistory(history);
+        writeLocalHistory(history, ref.accountId);
         renderHistoryList();
-        syncHistoryItemUpdate(target.sessionId || target.id, { pinned: target.pinned });
+        syncHistoryItemUpdate(ref.sessionId, { pinned: target.pinned });
       }
     });
 
     const renameBtn = document.getElementById('trace-menu-rename-btn');
     renameBtn?.addEventListener('click', (e) => {
       e.stopPropagation();
-      const traceId = currentMenuTraceId;
-      closeFixedTraceMenu();
-      if (!traceId) return;
-      const history = readLocalHistory();
-      const target = history.find(x => x.id === traceId);
-      if (target) {
+      const ref = currentMenuTarget;
+      closeFixedTraceMenu(true);
+      const resolved = resolveHistoryTarget(ref);
+      if (resolved) {
+        const { item: target } = resolved;
         const promptMsg = (typeof t === 'function' && t('history.renamePrompt')) || '重命名此条记录:';
         const newTitle = window.prompt(promptMsg, target.title || '');
         if (newTitle !== null && newTitle.trim() && newTitle.trim() !== target.title) {
-          target.title = newTitle.trim();
-          writeLocalHistory(history);
+          const latest = resolveHistoryTarget(ref);
+          if (!latest) return;
+          latest.item.title = newTitle.trim();
+          writeLocalHistory(latest.history, ref.accountId);
           renderHistoryList();
-          syncHistoryItemUpdate(target.sessionId || target.id, { title: target.title });
+          syncHistoryItemUpdate(ref.sessionId, { title: latest.item.title });
         }
       }
     });
@@ -3701,16 +4558,45 @@ document.addEventListener('DOMContentLoaded', async () => {
       };
     }
 
+    const traceMenuEl = document.getElementById('trace-menu-popover-fixed');
+    traceMenuEl?.addEventListener('keydown', (e) => {
+      if (traceMenuEl.style.display === 'none') return;
+      const items = Array.from(traceMenuEl.querySelectorAll('.trace-menu-item:not([disabled])'));
+      if (!items.length) return;
+      const idx = items.indexOf(document.activeElement);
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        items[(idx + 1 + items.length) % items.length].focus();
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        items[(idx - 1 + items.length) % items.length].focus();
+      } else if (e.key === 'Home') {
+        e.preventDefault();
+        items[0].focus();
+      } else if (e.key === 'End') {
+        e.preventDefault();
+        items[items.length - 1].focus();
+      } else if (e.key === 'Tab') {
+        closeFixedTraceMenu(false);
+      }
+    });
+
     const deleteBtn = document.getElementById('trace-menu-delete-btn');
     deleteBtn?.addEventListener('click', (e) => {
       e.stopPropagation();
-      const traceId = currentMenuTraceId;
-      closeFixedTraceMenu();
-      if (!traceId) return;
-      const history = readLocalHistory();
-      const itemToDelete = history.find(x => x.id === traceId);
+      const ref = currentMenuTarget;
+      const drawerCards = Array.from(document.querySelectorAll('#history-drawer .history-trace-card'));
+      const fallbackIndex = ref?.sessionId
+        ? Math.max(0, drawerCards.findIndex(c => c.dataset.sessionId === ref.sessionId))
+        : 0;
+      closeFixedTraceMenu(false);
+      const itemToDelete = resolveHistoryTarget(ref)?.item;
       if (!itemToDelete) return;
-      const targetSessionId = itemToDelete.sessionId || itemToDelete.id;
+      const targetSessionId = ref.sessionId;
+      if (targetSessionId === window.chatSessionId && window.isWorkflowExecuting) {
+        localToast(t('ui.deleting_busy'), 'info');
+        return;
+      }
       const localState = inspectSessionLocalRecoveryState(window.historyAccountId, targetSessionId);
       const safeTitle = escapeHtml(itemToDelete.title || targetSessionId);
       let modalBody = `<p>${t('history.delete_confirm_body', { title: safeTitle })}</p>`;
@@ -3724,27 +4610,107 @@ document.addEventListener('DOMContentLoaded', async () => {
         modalBody,
         t('history.delete_confirm_btn'),
         async () => {
-          window.hideModal();
-          const deleteRes = await syncHistoryItemDelete(itemToDelete.sessionId || itemToDelete.id);
+          window.hideModal({ reason: 'primary', restoreFocus: false });
+          if (!resolveHistoryTarget(ref)) return;
+          if (targetSessionId === window.chatSessionId && window.isWorkflowExecuting) {
+            localToast(t('ui.deleting_busy'), 'info');
+            return;
+          }
+          if (historySelection?.sessionId === targetSessionId) historySelection = null;
+          if (_historyRecoveryState?.sessionId === targetSessionId) historyRecoverySeq++;
+          const deleteRes = await syncHistoryItemDelete(targetSessionId);
+          if (ref.accountId !== window.historyAccountId) return;
           if (!deleteRes.ok) {
             localToast(deleteRes.message || t('ui.delete_error'), 'warning');
+            const retryFocus = findHistoryMoreButton(ref) || document.getElementById('history-drawer-close');
+            retryFocus?.focus?.();
             return;
           }
           historyUpdates.delete(historyUpdateKey(window.historyAccountId, targetSessionId));
-          const nextHistory = readLocalHistory().filter(x => x.id !== traceId);
+          if (historySelection?.sessionId === targetSessionId) historySelection = null;
+          const nextHistory = readLocalHistory().filter(x => x.sessionId !== targetSessionId);
           writeLocalHistory(nextHistory);
-          if (itemToDelete.sessionId === window.chatSessionId || itemToDelete.id === window.chatSessionId) {
+          if (targetSessionId === window.chatSessionId && !window.isWorkflowExecuting) {
             resetToRootInterface();
           }
           renderHistoryList();
+          const drawer = document.getElementById('history-drawer');
+          if (drawer?.classList.contains('open') && !drawer.inert) {
+            const remaining = Array.from(drawer.querySelectorAll('.history-trace-card'));
+            const nextCard = remaining[Math.min(fallbackIndex, Math.max(0, remaining.length - 1))];
+            const nextTarget =
+              nextCard?.querySelector('.trace-open-btn:not([disabled])') ||
+              nextCard?.querySelector('.trace-more-btn:not([disabled])') ||
+              document.getElementById('history-drawer-close') ||
+              document.getElementById('history-drawer-toggle');
+            nextTarget?.focus?.();
+          }
         },
         true,
-        { danger: true }
+        {
+          danger: true,
+          returnFocusTarget: {
+            kind: 'history-card',
+            accountId: ref.accountId,
+            sessionId: targetSessionId,
+            fallbackIndex
+          }
+        }
       );
     });
   }
 
-  // Stage 5: Off-canvas Trace History Drawer Logic
+  function historyNavigationMessage() {
+    if (isAwaitingCommitResolution || isAwaitingRunResult) return 'history.navigation_pending';
+    if (pendingDownloadCancellation?.sessionId === window.chatSessionId) return 'history.navigation_cancelling';
+    return 'history.navigation_busy';
+  }
+
+  function updateHistoryNavigation() {
+    const locked = !!window.isWorkflowExecuting;
+    const drawer = document.getElementById('history-drawer');
+    const status = document.getElementById('history-navigation-status');
+    const newChat = document.getElementById('history-new-chat-btn');
+    if (newChat) newChat.disabled = locked;
+    if (drawer) {
+      drawer.classList.toggle('navigation-locked', locked);
+      drawer.querySelectorAll('.trace-open-btn').forEach(btn => {
+        btn.disabled = locked;
+        btn.setAttribute('aria-disabled', String(locked));
+      });
+      drawer.querySelectorAll('.trace-title').forEach(title => title.setAttribute('aria-disabled', String(locked)));
+      drawer.querySelectorAll('.first-run-recovery').forEach(button => {
+        button.disabled = locked || button.dataset.checking === 'true';
+      });
+    }
+    if (status) {
+      status.hidden = !locked;
+      if (locked) {
+        status.dataset.i18n = historyNavigationMessage();
+        status.textContent = t(status.dataset.i18n);
+      }
+    }
+  }
+
+  let activeHistoryPointer = null;
+  let deferredHistoryListRender = false;
+  let deferredHistoryRenderTimer = null;
+
+  function clearActiveHistoryPointer(flushDeferred = true) {
+    activeHistoryPointer = null;
+    if (flushDeferred && deferredHistoryListRender) {
+      if (deferredHistoryRenderTimer) clearTimeout(deferredHistoryRenderTimer);
+      // Run on the next macrotask so any pending native click dispatches on the untouched target first.
+      deferredHistoryRenderTimer = setTimeout(() => {
+        deferredHistoryRenderTimer = null;
+        if (!activeHistoryPointer && deferredHistoryListRender) {
+          deferredHistoryListRender = false;
+          renderHistoryList();
+        }
+      }, 0);
+    }
+  }
+
   function initHistoryDrawer() {
     const toggleBtn = document.getElementById('history-drawer-toggle');
     const drawer = document.getElementById('history-drawer');
@@ -3756,6 +4722,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     if (newChatBtn) {
       newChatBtn.addEventListener('click', (e) => {
         e.stopPropagation();
+        if (window.isWorkflowExecuting) return;
         resetToRootInterface();
         closeHistoryDrawer();
         triggerInputAttentionGlow();
@@ -3774,35 +4741,58 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     closeBtn?.addEventListener('click', (e) => {
       e.stopPropagation();
-      closeHistoryDrawer();
+      closeHistoryDrawer(true);
     });
 
-    // Close only when clicking anywhere outside of the drawer, toggle button, and fixed popover
+    // Pointer-safe interaction guard: defer non-destructive list reconciles while a card press is active.
+    listEl?.addEventListener('pointerdown', (e) => {
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+      const card = e.target?.closest?.('.history-trace-card');
+      if (!card) return;
+      activeHistoryPointer = {
+        pointerId: e.pointerId,
+        cardKey: card.dataset.cardKey || '',
+        accountId: window.historyAccountId || null,
+        sessionId: card.dataset.sessionId || ''
+      };
+    });
+    window.addEventListener('pointerup', (e) => {
+      if (activeHistoryPointer && (activeHistoryPointer.pointerId === undefined || activeHistoryPointer.pointerId === e.pointerId)) {
+        clearActiveHistoryPointer(true);
+      }
+    });
+    window.addEventListener('pointercancel', (e) => {
+      if (activeHistoryPointer && (activeHistoryPointer.pointerId === undefined || activeHistoryPointer.pointerId === e.pointerId)) {
+        clearActiveHistoryPointer(true);
+      }
+    });
+    window.addEventListener('blur', () => {
+      if (activeHistoryPointer) clearActiveHistoryPointer(true);
+    });
+
+    // Close only when clicking anywhere outside of the drawer, toggle button, fixed popover, and active modals
     document.addEventListener('click', (e) => {
+      if (window.isSharedModalOpen?.()) return;
       if (drawer.classList.contains('open')) {
         if (!e.target.closest('#history-drawer') &&
             !e.target.closest('#history-drawer-toggle') &&
-            !e.target.closest('#trace-menu-popover-fixed')) {
+            !e.target.closest('#trace-menu-popover-fixed') &&
+            !e.target.closest('#modal-overlay') &&
+            !e.target.closest('#recharge-modal-overlay') &&
+            !e.target.closest('#settings-modal-overlay') &&
+            !e.target.closest('#zero-balance-modal')) {
           closeHistoryDrawer();
         }
       }
       if (!e.target.closest('#trace-menu-popover-fixed') && !e.target.closest('.trace-more-btn')) {
-        closeFixedTraceMenu();
+        closeFixedTraceMenu(false);
       }
     });
 
     // Close fixed menu on drawer scroll
     listEl?.addEventListener('scroll', () => {
-      closeFixedTraceMenu();
+      closeFixedTraceMenu(false);
     }, { passive: true });
-
-    // Close drawer on Escape key
-    document.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape' && drawer.classList.contains('open')) {
-        e.preventDefault();
-        closeHistoryDrawer(true);
-      }
-    });
 
     // Ensure initial closed state is inert and non-focusable
     if (!drawer.classList.contains('open')) {
@@ -3813,7 +4803,6 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     initFixedTraceMenuActions();
     renderHistoryList();
-    fetchCloudHistory();
   }
 
   function openHistoryDrawer() {
@@ -3825,11 +4814,22 @@ document.addEventListener('DOMContentLoaded', async () => {
       drawer.classList.add('open');
       toggleBtn?.setAttribute('aria-expanded', 'true');
       renderHistoryList();
-      fetchCloudHistory();
+      const firstDrawerFocus = (!document.getElementById('history-new-chat-btn')?.disabled
+        ? document.getElementById('history-new-chat-btn')
+        : null) || document.getElementById('history-drawer-close');
+      if (firstDrawerFocus && typeof firstDrawerFocus.focus === 'function') {
+        firstDrawerFocus.focus({ preventScroll: true });
+      }
+      if (window.historyAccountId) {
+        void fetchCloudHistory();
+      }
     }
   }
 
   function closeHistoryDrawer(restoreFocus = false) {
+    historySelection = null;
+    clearActiveHistoryPointer(false);
+    deferredHistoryListRender = false;
     const drawer = document.getElementById('history-drawer');
     const toggleBtn = document.getElementById('history-drawer-toggle');
     if (drawer) {
@@ -3838,7 +4838,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       drawer.setAttribute('aria-hidden', 'true');
       drawer.inert = true;
       toggleBtn?.setAttribute('aria-expanded', 'false');
-      closeFixedTraceMenu();
+      closeFixedTraceMenu(false);
       if ((restoreFocus || hadFocusInside) && toggleBtn) {
         toggleBtn.focus();
       }
@@ -4829,8 +5829,21 @@ document.addEventListener('DOMContentLoaded', async () => {
     return { roundGroups, historyMediaEntries };
   }
 
-  function restoreConversationFromHistory(record, snapshot = null, before = null, pendingEntries = null, cloudRounds = null) {
+  function restoreConversationFromHistory(record, snapshot = null, before = null, pendingEntries = null, cloudRounds = null, options = {}) {
     if (!record) return;
+    const targetSessionId = record.sessionId || record.id;
+    const recoveryState = options?.recoveryState || {
+      accountId: window.historyAccountId,
+      sessionId: targetSessionId,
+      status: before === false ? (snapshot ? 'page_failed' : 'both_failed') : 'complete',
+      pageOk: before !== false,
+      stateOk: before !== false || !!snapshot,
+      runResultOk: true,
+      recordMeta: { ...record, id: record.id || targetSessionId, sessionId: targetSessionId },
+      lastLoadedPage: before !== false ? { rounds: Array.isArray(cloudRounds) ? [...cloudRounds] : [...(record.rounds || [])], nextBefore: before } : null,
+      lastLoadedSnapshot: snapshot || null
+    };
+    _historyRecoveryState = recoveryState;
     restoredLegacyConfirmedTurns = 0;
     _currentActiveUserRowId = null;
     resetHistoryDagPreviewAndCache({ clearCache: true });
@@ -4841,8 +5854,10 @@ document.addEventListener('DOMContentLoaded', async () => {
       try { window.activeChatAbortController.abort(); } catch (e) {}
     }
 
-    // 2. Close drawer
-    closeHistoryDrawer();
+    // 2. Close drawer (unless restoring via in-stream retry)
+    if (options?.closeDrawer !== false) {
+      closeHistoryDrawer();
+    }
 
     // 3. Switch to workbench split view
     setWorkflowActive(true);
@@ -4854,7 +5869,11 @@ document.addEventListener('DOMContentLoaded', async () => {
     // 5. Empty messages flow
     const messagesFlow = document.getElementById('messages-flow');
     if (!messagesFlow) return;
-    messagesFlow.innerHTML = '';
+    if (typeof messagesFlow.replaceChildren === 'function') {
+      messagesFlow.replaceChildren();
+    } else {
+      messagesFlow.innerHTML = '';
+    }
 
     const rawRounds = historyDisplayRounds(record);
     const historyMessages = document.createElement('div');
@@ -4871,22 +5890,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     const { historyMediaEntries, roundGroups } = renderHistoryRounds(historyMessages, rawRounds);
 
     // 9. Restore DAG canvas from the last SUCCESSFUL run (avoid restoring fast-failed/blocked revisions)
-    const isRoundFailed = (r) => !!(
-      r?.isFastFailed ||
-      r?.failed === true ||
-      r?.status === 'failed' ||
-      r?.status === 'error' ||
-      r?.status === 'aborted' ||
-      (Boolean(r?.error) && !String(r?.assistantOutput || '').trim()) ||
-      (Array.isArray(r?.nodes) && r.nodes.some(n =>
-        n.role_id === 'role_edge_firewall' ||
-        n.role_id === 'role_unreachable' ||
-        n.status === 'blocked' ||
-        n.status === 'unreachable' ||
-        n.status === 'failed' ||
-        n.status === 'error'
-      ))
-    );
+    const isRoundFailed = isFailedHistoryRound;
     const allGroups = Array.from(roundGroups.values());
     const lastGroup = allGroups[allGroups.length - 1] || [];
     const lastSuccessfulInGroup = [...lastGroup].reverse().find(r => !isRoundFailed(r));
@@ -4896,7 +5900,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     const lastRound = head
       ? (matching.length === 1 ? matching[0] : {})
       : (lastSuccessfulInGroup || lastSuccessfulOverall || lastGroup[lastGroup.length - 1] || {});
-    const readOnly = (cloudRounds !== null && !head) || !!(head &&
+    const readOnly = !recoveryState.stateOk || (cloudRounds !== null && !head) || !!(head &&
       (matching.length !== 1 || !lastRound.nodes?.length ||
        pendingEntries?.some(item => item.historyConflict && item.round.runId === lastRound.runId &&
          !cloudRounds?.some(r => r.runId === lastRound.runId))));
@@ -4996,6 +6000,13 @@ document.addEventListener('DOMContentLoaded', async () => {
           source: 'local'
         });
       }
+      if (Number.isFinite(options?.preservedLoadedPages) &&
+          Math.floor(options.preservedLoadedPages) > (_sessionHistoryCache?.loadedPages || 0)) {
+        _sessionHistoryCache = {
+          ..._sessionHistoryCache,
+          loadedPages: Math.floor(options.preservedLoadedPages)
+        };
+      }
     }
     const maxSuccessfulRoundIndex = rawRounds.reduce((max, r) => {
       if (isRoundFailed(r)) return max;
@@ -5015,7 +6026,10 @@ document.addEventListener('DOMContentLoaded', async () => {
     window._pendingClarificationContext = null;
 
     const restoredGitSnapshot = record.gitStateSnapshot || lastRound.gitStateSnapshot;
-    if (restoredGitSnapshot && restoredGitSnapshot.branches && restoredGitSnapshot.assetVault) {
+    if (!recoveryState.stateOk && !snapshot) {
+      // Never fabricate branch ownership or authoritative commits from transcript rounds while /state is unavailable.
+      window.gitState = createEmptyGitState();
+    } else if (restoredGitSnapshot && restoredGitSnapshot.branches && restoredGitSnapshot.assetVault) {
       window.gitState = JSON.parse(JSON.stringify(restoredGitSnapshot));
       const snapConfirmedRound = computeConfirmedSessionRoundIndex(window.gitState);
       if (snapConfirmedRound > 0) {
@@ -5047,7 +6061,6 @@ document.addEventListener('DOMContentLoaded', async () => {
       });
     }
     syncLegacyGlobalsFromGitState();
-    renderHistoryMedia(historyMediaEntries, Object.values(window.gitState.assetVault || {}), window.gitState.commits || {});
     // Reconstitute frozen input baseline from last successful round group
     window._currentRoundFrozenInput = {
       readOnly,
@@ -5064,7 +6077,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       frozenResolvedPlan: lastRound.resolvedPlan || null
     };
     renderMacroRoute();
-    if (readOnly && snapshot?.occupancy_phase !== 'AWAITING_COMMIT') {
+    if (readOnly && !isHistoryRecoveryIncomplete(recoveryState) && snapshot?.occupancy_phase !== 'AWAITING_COMMIT') {
       const notice = document.createElement('div');
       notice.className = 'history-sync-status';
       notice.dataset.i18n = 'history.read_only_canvas';
@@ -5072,9 +6085,14 @@ document.addEventListener('DOMContentLoaded', async () => {
       messagesFlow.appendChild(notice);
     }
 
-    if (snapshot?.commit_order?.length || snapshot?.occupancy_phase) {
-      hydrateGitStateFromServer(snapshot);
-      renderHistoryMedia(historyMediaEntries, snapshot.session_asset_ledger || [], snapshot.commits || {}, snapshot.history_generated_asset_ids_by_run);
+    const hydratedServerState = (snapshot?.commit_order?.length || snapshot?.branch_catalog?.length || snapshot?.session_asset_ledger?.length || snapshot?.occupancy_phase)
+      ? hydrateGitStateFromServer(snapshot)
+      : false;
+    const mediaSnap = hydratedServerState ? snapshot : (options?.mediaFallbackSnapshot || snapshot || null);
+    if (hydratedServerState || (mediaSnap && (mediaSnap.session_asset_ledger?.length || mediaSnap.commits || mediaSnap.history_generated_asset_ids_by_run))) {
+      renderHistoryMedia(historyMediaEntries, mediaSnap.session_asset_ledger || [], mediaSnap.commits || {}, mediaSnap.history_generated_asset_ids_by_run);
+    } else {
+      renderHistoryMedia(historyMediaEntries, Object.values(window.gitState.assetVault || {}), window.gitState.commits || {}, snapshot?.history_generated_asset_ids_by_run);
     }
     setHistoryPageButton(historyMessages, record, snapshot, before);
 
@@ -5108,21 +6126,205 @@ document.addEventListener('DOMContentLoaded', async () => {
     if (scrollContainer) scrollContainer.scrollTop = scrollContainer.scrollHeight;
   }
 
+  const historyCardNodes = new Map();
+  const historyCardState = new WeakMap();
+
+  function buildHistoryCardKey(accountId, item, legacyCounters) {
+    if (item.sessionId) {
+      return `s:${accountId}:${item.sessionId}`;
+    }
+    const base = `l:${accountId}:${item.id || ''}`;
+    const occ = (legacyCounters.get(base) || 0) + 1;
+    legacyCounters.set(base, occ);
+    return occ === 1 ? base : `${base}#${occ}`;
+  }
+
+  function createHistoryTraceCardElement(cardKey) {
+    const card = document.createElement('div');
+    card.className = 'history-trace-card';
+    card.dataset.cardKey = cardKey;
+
+    const openBtn = document.createElement('button');
+    openBtn.type = 'button';
+    openBtn.className = 'trace-open-btn';
+
+    const dot = document.createElement('span');
+    dot.className = 'trace-dot green';
+    dot.setAttribute('aria-hidden', 'true');
+
+    const body = document.createElement('span');
+    body.className = 'trace-body';
+
+    const titleRow = document.createElement('span');
+    titleRow.className = 'trace-title-row';
+
+    const titleSpan = document.createElement('span');
+    titleSpan.className = 'trace-title';
+
+    const pinIcon = document.createElement('span');
+    pinIcon.className = 'trace-pin-icon';
+    pinIcon.textContent = '📌';
+    pinIcon.hidden = true;
+
+    titleRow.appendChild(titleSpan);
+    titleRow.appendChild(pinIcon);
+
+    const meta = document.createElement('span');
+    meta.className = 'trace-meta';
+
+    const costSpan = document.createElement('span');
+    costSpan.className = 'cost';
+    const sep1 = document.createElement('span');
+    sep1.setAttribute('aria-hidden', 'true');
+    sep1.textContent = '·';
+    const durSpan = document.createElement('span');
+    durSpan.className = 'trace-duration';
+    const sep2 = document.createElement('span');
+    sep2.setAttribute('aria-hidden', 'true');
+    sep2.textContent = '·';
+    const nodesSpan = document.createElement('span');
+    nodesSpan.className = 'trace-nodes';
+
+    meta.appendChild(costSpan);
+    meta.appendChild(sep1);
+    meta.appendChild(durSpan);
+    meta.appendChild(sep2);
+    meta.appendChild(nodesSpan);
+
+    body.appendChild(titleRow);
+    body.appendChild(meta);
+    openBtn.appendChild(dot);
+    openBtn.appendChild(body);
+
+    const actions = document.createElement('div');
+    actions.className = 'trace-actions';
+
+    const moreBtn = document.createElement('button');
+    moreBtn.type = 'button';
+    moreBtn.className = 'trace-more-btn';
+    moreBtn.setAttribute('aria-haspopup', 'menu');
+    moreBtn.setAttribute('aria-expanded', 'false');
+    moreBtn.innerHTML = `<svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor" aria-hidden="true"><circle cx="12" cy="5" r="2.2"></circle><circle cx="12" cy="12" r="2.2"></circle><circle cx="12" cy="19" r="2.2"></circle></svg>`;
+    actions.appendChild(moreBtn);
+
+    const syncStatus = document.createElement('div');
+    syncStatus.className = 'history-sync-status trace-sync-status';
+    syncStatus.setAttribute('role', 'status');
+    syncStatus.hidden = true;
+
+    const syncText = document.createElement('span');
+    syncText.className = 'trace-sync-text';
+    const retrySaveBtn = document.createElement('button');
+    retrySaveBtn.type = 'button';
+    retrySaveBtn.className = 'retry-history-save';
+    retrySaveBtn.hidden = true;
+    syncStatus.appendChild(syncText);
+    syncStatus.appendChild(document.createTextNode(' '));
+    syncStatus.appendChild(retrySaveBtn);
+
+    card.appendChild(openBtn);
+    card.appendChild(actions);
+    card.appendChild(syncStatus);
+
+    const state = {
+      ref: null,
+      els: { openBtn, dot, titleSpan, pinIcon, costSpan, durSpan, nodesSpan, actions, moreBtn, syncStatus, syncText, retrySaveBtn }
+    };
+    historyCardState.set(card, state);
+
+    // Bind handlers ONCE per reused DOM element to prevent listener accumulation across refreshes.
+    openBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      closeFixedTraceMenu(false);
+      if (window.isWorkflowExecuting) return;
+      const curState = historyCardState.get(card);
+      if (!curState?.ref) return;
+      historySelection = null;
+      const target = resolveHistoryTarget(curState.ref)?.item;
+      if (target) {
+        void openHistoryConversation(target);
+      }
+    });
+
+    moreBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const curState = historyCardState.get(card);
+      if (!curState?.ref || moreBtn.disabled) return;
+      openFixedTraceMenu(curState.ref, moreBtn);
+    });
+
+    retrySaveBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const curState = historyCardState.get(card);
+      if (!curState?.ref?.sessionId || !resolveHistoryTarget(curState.ref)) return;
+      const update = historyUpdates.get(historyUpdateKey(curState.ref.accountId, curState.ref.sessionId));
+      if (update?.failed) void syncHistoryItemUpdate(curState.ref.sessionId, update.patch);
+    });
+
+    return card;
+  }
+
+  function patchHistoryTraceCard(card, accountId, item) {
+    const state = historyCardState.get(card);
+    if (!state) return;
+    const { openBtn, dot, titleSpan, pinIcon, costSpan, durSpan, nodesSpan, moreBtn, syncStatus, syncText, retrySaveBtn } = state.els;
+    const ref = { accountId, sessionId: item.sessionId || '', legacyId: item.id || '' };
+    state.ref = ref;
+
+    const rawTitle = item.title || t('ui.untitled');
+    const isActive = Boolean(window.chatSessionId && item.sessionId && item.sessionId === window.chatSessionId);
+    const isPinned = Boolean(item.pinned);
+    const update = historyUpdates.get(historyUpdateKey(accountId, item.sessionId || item.id));
+
+    card.classList.toggle('is-pinned', isPinned);
+    card.classList.toggle('is-active', isActive);
+    if (card.dataset.traceId !== (item.id || '')) card.dataset.traceId = item.id || '';
+    if (card.dataset.sessionId !== (item.sessionId || '')) card.dataset.sessionId = item.sessionId || '';
+
+    if (openBtn.title !== rawTitle) openBtn.title = rawTitle;
+    if (isActive) openBtn.setAttribute('aria-current', 'true');
+    else openBtn.removeAttribute('aria-current');
+
+    const dotClass = `trace-dot ${item.cached ? 'amber' : 'green'}`;
+    if (dot.className !== dotClass) dot.className = dotClass;
+    if (titleSpan.textContent !== rawTitle) titleSpan.textContent = rawTitle;
+    if (titleSpan.title !== rawTitle) titleSpan.title = rawTitle;
+
+    pinIcon.hidden = !isPinned;
+    const pinLabel = t('ui.pinned');
+    if (pinIcon.title !== pinLabel) pinIcon.title = pinLabel;
+
+    const costText = `${String(item.cost ?? '—')} ⚡`;
+    if (costSpan.textContent !== costText) costSpan.textContent = costText;
+    const durText = item.duration || '—';
+    if (durSpan.textContent !== durText) durSpan.textContent = durText;
+    const nodesText = `${String(item.nodesCount ?? '—')} ${item.nodesCount === 1 && getLocale() === 'en' ? 'node' : t('ui.nodes')}`;
+    if (nodesSpan.textContent !== nodesText) nodesSpan.textContent = nodesText;
+
+    const moreLabel = t('ui.more');
+    if (moreBtn.title !== moreLabel) moreBtn.title = moreLabel;
+    if (moreBtn.getAttribute('aria-label') !== moreLabel) moreBtn.setAttribute('aria-label', moreLabel);
+    moreBtn.disabled = !item.sessionId;
+
+    if (update) {
+      syncStatus.hidden = false;
+      const nextText = update.failed ? t('ui.not_saved') : t('ui.saving');
+      if (syncText.textContent !== nextText) syncText.textContent = nextText;
+      retrySaveBtn.hidden = !update.failed;
+      const retryLabel = t('ui.retry_save');
+      if (retrySaveBtn.textContent !== retryLabel) retrySaveBtn.textContent = retryLabel;
+    } else {
+      syncStatus.hidden = true;
+      retrySaveBtn.hidden = true;
+    }
+  }
+
   function renderHistoryList() {
     const listEl = document.getElementById('history-drawer-list');
     if (!listEl) return;
     try {
-      let history = readLocalHistory();
-      let updated = false;
-      history.forEach((item, idx) => {
-        if (!item.id) {
-          item.id = 'trace-' + (item.timestamp || (Date.now() - idx * 1000)) + '-' + idx;
-          updated = true;
-        }
-      });
-      if (updated) {
-        writeLocalHistory(history);
-      }
+      const accountId = window.historyAccountId || null;
+      const history = accountId ? readLocalHistory(accountId) : [];
 
       // Sort pinned items to the very top, then descending by timestamp
       history.sort((a, b) => {
@@ -5130,97 +6332,184 @@ document.addEventListener('DOMContentLoaded', async () => {
         return (b.timestamp || 0) - (a.timestamp || 0);
       });
 
-      const status = historyListStatus?.accountId === window.historyAccountId ? historyListStatus?.key : null;
-      const notice = status ? '<div class="history-sync-status" role="status">' + t(status) +
-        (status === 'ui.page_error' ? ' <button type="button" class="retry-history-load">' + t('ui.retry_load') + '</button>' : '') + '</div>' : '';
-      const recoveries = firstRuns(window.historyAccountId);
-      if (!history.length && !status && !recoveries.length) {
-        listEl.innerHTML = '<div class="history-empty" data-i18n="history.empty">' + t('history.empty') + '</div>';
-        return;
+      // Security/deletion check during active pointer press:
+      // Defer non-destructive refreshes until pointerup/click completes, EXCEPT immediately
+      // update if the account changed or the pressed session was deleted.
+      if (activeHistoryPointer) {
+        const accountChanged = activeHistoryPointer.accountId !== accountId;
+        const pressedDeleted = Boolean(
+          activeHistoryPointer.sessionId &&
+          !history.some(item => item.sessionId === activeHistoryPointer.sessionId)
+        );
+        if (accountChanged || pressedDeleted) {
+          activeHistoryPointer = null;
+          deferredHistoryListRender = false;
+        } else {
+          deferredHistoryListRender = true;
+          return;
+        }
       }
 
-      listEl.innerHTML = notice + history.map(item => {
-        const update = historyUpdates.get(historyUpdateKey(window.historyAccountId, item.sessionId || item.id));
-        const title = escapeHtml(item.title || t('ui.untitled'));
-        const isActive = (window.chatSessionId && item.sessionId === window.chatSessionId);
-        return `
-        <div class="history-trace-card ${item.pinned ? 'is-pinned' : ''} ${isActive ? 'is-active' : ''}" data-trace-id="${escapeHtml(item.id)}" data-session-id="${escapeHtml(item.sessionId || '')}">
-          <div class="trace-dot ${item.cached ? 'amber' : 'green'}"></div>
-          <div class="trace-body">
-            <div class="trace-title-row">
-              <span class="trace-title" title="${title}">${title}</span>
-              ${item.pinned ? `<span class="trace-pin-icon" title="${t('ui.pinned')}">📌</span>` : ''}
-            </div>
-            <div class="trace-meta">
-              <span class="cost">${escapeHtml(String(item.cost ?? '—'))} ⚡</span>
-              <span>·</span>
-              <span>${escapeHtml(item.duration || '—')}</span>
-              <span>·</span>
-              <span>${escapeHtml(String(item.nodesCount ?? '—'))} ${item.nodesCount === 1 && getLocale() === 'en' ? 'node' : t('ui.nodes')}</span>
-            </div>
-            ${update ? '<div class="history-sync-status" role="status">' + (update.failed
-              ? t('ui.not_saved') + ' <button type="button" class="retry-history-save">' + t('ui.retry_save') + '</button>'
-              : t('ui.saving')) + '</div>' : ''}
-          </div>
-          <div class="trace-actions" id="trace-actions-${escapeHtml(item.id)}">
-            <button class="trace-more-btn" title="${t('ui.more')}" aria-label="${t('ui.more')}" data-id="${escapeHtml(item.id)}">
-              <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor">
-                <circle cx="12" cy="5" r="2.2"></circle>
-                <circle cx="12" cy="12" r="2.2"></circle>
-                <circle cx="12" cy="19" r="2.2"></circle>
-              </svg>
-            </button>
-          </div>
-        </div>
-      `;
-      }).join('');
+      const prevScrollTop = listEl.scrollTop;
+      const activeEl = document.activeElement;
+      const focusWasInList = Boolean(activeEl && typeof listEl.contains === 'function' && listEl.contains(activeEl));
+
+      const syncPill = document.getElementById('history-drawer-sync-pill');
+      const statusRegion = document.getElementById('history-drawer-status-region');
+      let cardsContainer = document.getElementById('history-drawer-cards');
+      if (!cardsContainer) {
+        cardsContainer = document.createElement('div');
+        cardsContainer.id = 'history-drawer-cards';
+        cardsContainer.className = 'history-drawer-cards';
+        listEl.appendChild(cardsContainer);
+      }
+      let emptyEl = document.getElementById('history-empty-state');
+      if (!emptyEl) {
+        emptyEl = document.createElement('div');
+        emptyEl.id = 'history-empty-state';
+        emptyEl.className = 'history-empty';
+        emptyEl.dataset.i18n = 'history.empty';
+        listEl.appendChild(emptyEl);
+      }
+
+      const status = accountId && historyListStatus?.accountId === accountId ? historyListStatus?.key : null;
+      const recoveries = accountId ? firstRuns(accountId) : [];
+
+      // Non-layout-shifting background refresh pill when cards are already visible
+      const showHeaderSyncPill = Boolean(accountId && status === 'ui.loading' && history.length > 0);
+      if (syncPill) {
+        syncPill.hidden = !showHeaderSyncPill;
+        if (showHeaderSyncPill) {
+          const pillText = t('ui.loading');
+          if (syncPill.textContent !== pillText) syncPill.textContent = pillText;
+        }
+      }
+
+      // Dedicated status & first-run recovery region (separate from cards container so cards stay stable)
+      const statusTarget = statusRegion || listEl;
+      if (statusRegion) {
+        statusRegion.replaceChildren();
+      } else {
+        listEl.querySelectorAll(':scope > .history-sync-status, :scope > .first-run-recovery').forEach(el => el.remove());
+      }
+
+      let hasBlockingStatus = false;
+      if (!accountId && authInitState === 'checking') {
+        hasBlockingStatus = true;
+        const noticeEl = document.createElement('div');
+        noticeEl.className = 'history-sync-status history-auth-status';
+        noticeEl.setAttribute('role', 'status');
+        noticeEl.dataset.i18n = 'history.auth_checking';
+        noticeEl.textContent = t('history.auth_checking');
+        statusTarget.prepend(noticeEl);
+      } else if (!accountId && authInitState === 'error') {
+        hasBlockingStatus = true;
+        const noticeEl = document.createElement('div');
+        noticeEl.className = 'history-sync-status history-auth-status';
+        noticeEl.setAttribute('role', 'status');
+        const txt = document.createElement('span');
+        txt.dataset.i18n = 'history.auth_error';
+        txt.textContent = t('history.auth_error') + ' ';
+        const retryBtn = document.createElement('button');
+        retryBtn.type = 'button';
+        retryBtn.className = 'retry-auth-check';
+        retryBtn.dataset.i18n = 'history.auth_retry';
+        retryBtn.textContent = t('history.auth_retry');
+        retryBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          void bootstrapAuthSession();
+        });
+        noticeEl.appendChild(txt);
+        noticeEl.appendChild(retryBtn);
+        statusTarget.prepend(noticeEl);
+      } else if (status === 'ui.page_error' || (status === 'ui.loading' && history.length === 0)) {
+        hasBlockingStatus = true;
+        const noticeEl = document.createElement('div');
+        noticeEl.className = 'history-sync-status';
+        noticeEl.setAttribute('role', 'status');
+        noticeEl.appendChild(document.createTextNode(t(status)));
+        if (status === 'ui.page_error') {
+          noticeEl.appendChild(document.createTextNode(' '));
+          const retryBtn = document.createElement('button');
+          retryBtn.type = 'button';
+          retryBtn.className = 'retry-history-load';
+          retryBtn.textContent = t('ui.retry_load');
+          retryBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            void fetchCloudHistory({ force: true });
+          });
+          noticeEl.appendChild(retryBtn);
+        }
+        statusTarget.prepend(noticeEl);
+      }
 
       for (const entry of recoveries) {
         const button = document.createElement('button');
         const phase = firstRunChecks.get(entry.key);
         button.type = 'button';
         button.className = 'top-action-btn first-run-recovery';
-        button.disabled = phase === 'loading';
+        button.dataset.checking = String(phase === 'loading');
+        button.disabled = window.isWorkflowExecuting || phase === 'loading';
         button.dataset.i18n = phase === 'pending' ? 'history.recovery_pending' : 'history.recovery_check';
         button.textContent = t(button.dataset.i18n);
         button.onclick = () => checkFirstRun(entry, true);
-        listEl.prepend(button);
+        statusTarget.prepend(button);
       }
-      listEl.querySelector('.retry-history-load')?.addEventListener('click', e => {
-        // A synchronous list refresh replaces this button before document click handlers run.
-        e.stopPropagation();
-        void fetchCloudHistory();
-      });
-      // Bind actions & interactions for each trace card
-      listEl.querySelectorAll('.history-trace-card').forEach(card => {
-        const traceId = card.getAttribute('data-trace-id');
-        const moreBtn = card.querySelector('.trace-more-btn');
-        card.querySelector('.retry-history-save')?.addEventListener('click', e => {
-          e.stopPropagation();
-          const id = card.dataset.sessionId || traceId;
-          const update = historyUpdates.get(historyUpdateKey(window.historyAccountId, id));
-          if (update?.failed) void syncHistoryItemUpdate(id, update.patch);
-        });
 
-        // 3-dots button trigger: opens fixed portal popover menu to the right
-        if (moreBtn) {
-          moreBtn.onclick = (e) => {
-            e.stopPropagation();
-            openFixedTraceMenu(traceId, moreBtn);
-          };
+      if (statusRegion) {
+        statusRegion.hidden = statusRegion.childElementCount === 0;
+      }
+
+      // Keyed reconciliation for session cards
+      const nextKeys = new Set();
+      const legacyCounters = new Map();
+      const desiredOrder = [];
+      for (const item of history) {
+        const key = buildHistoryCardKey(accountId, item, legacyCounters);
+        nextKeys.add(key);
+        let card = historyCardNodes.get(key);
+        if (!card) {
+          card = createHistoryTraceCardElement(key);
+          historyCardNodes.set(key, card);
         }
+        patchHistoryTraceCard(card, accountId, item);
+        desiredOrder.push(card);
+      }
 
-        // Clicking card restores entire conversation into chat view and DAG canvas
-        card.onclick = (e) => {
-          if (e.target.closest('.trace-actions') || e.target.closest('.trace-more-btn')) return;
-          const hList = readLocalHistory();
-          const target = hList.find(x => x.id === traceId);
-          if (target) {
-            void openHistoryConversation(target);
+      // Remove stale cards no longer present
+      for (const [key, card] of historyCardNodes.entries()) {
+        if (!nextKeys.has(key)) {
+          if (card.parentNode === cardsContainer) {
+            cardsContainer.removeChild(card);
           }
-        };
-      });
+          historyCardNodes.delete(key);
+        }
+      }
 
+      // Apply minimal DOM moves so unchanged order preserves DOM nodes, focus, and hover
+      for (let i = 0; i < desiredOrder.length; i++) {
+        const card = desiredOrder[i];
+        const currentAtSlot = cardsContainer.children[i];
+        if (currentAtSlot !== card) {
+          cardsContainer.insertBefore(card, currentAtSlot || null);
+        }
+      }
+
+      const showEmpty = !history.length && !hasBlockingStatus && !recoveries.length;
+      emptyEl.hidden = !showEmpty;
+      if (showEmpty) {
+        const emptyText = t('history.empty');
+        if (emptyEl.textContent !== emptyText) emptyEl.textContent = emptyText;
+      }
+
+      updateHistoryNavigation();
+
+      if (listEl.scrollTop !== prevScrollTop) {
+        listEl.scrollTop = prevScrollTop;
+      }
+      if (focusWasInList && activeEl && activeEl.isConnected && document.activeElement !== activeEl && !activeEl.disabled) {
+        activeEl.focus({ preventScroll: true });
+      }
     } catch (e) {
       console.warn('Failed to render history list:', e);
     }
@@ -9571,6 +10860,10 @@ document.addEventListener('DOMContentLoaded', async () => {
     const isEn = (typeof getLocale === 'function' ? getLocale() : 'zh') === 'en';
     if (!user) {
       if (reRouteOptions.isSwitch) rollbackStagedCanvasDraft();
+      if (typeof authInitState !== 'undefined' && authInitState === 'checking') {
+        localToast(t('history.auth_checking'), 'info');
+        return;
+      }
       window.showModal(t('chat.loginRequired'), t('chat.loginToSend'), t('auth.goToLogin'), () => { window.location.href = '/login.html'; });
       return;
     }
@@ -9583,6 +10876,23 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     if (isWorkflowExecuting || isAwaitingCommitResolution) {
       return;
+    }
+    if (typeof _historyRecoveryState !== 'undefined' &&
+        _historyRecoveryState &&
+        _historyRecoveryState.accountId === window.historyAccountId &&
+        _historyRecoveryState.sessionId === window.chatSessionId) {
+      if (_historyRecoveryState.status === 'deleted') {
+        localToast(t('history.session_deleted'), 'warning');
+        return;
+      }
+      if (_historyRecoveryState.status === 'unauthorized') {
+        localToast(t('history.access_denied'), 'warning');
+        return;
+      }
+      if (!_historyRecoveryState.stateOk) {
+        localToast(t('history.retry_required_before_send'), 'warning');
+        return;
+      }
     }
     if (!reRouteOptions.isSwitch && window.pendingModifiedRoleIds && window.pendingModifiedRoleIds.size > 0) {
       localToast(isEn ? 'Please run canvas changes first before starting a new turn' : '请先点击运行画布修改，再进行新一轮对话', 'info');
@@ -12627,16 +13937,96 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
   });
 
+  // Unified top-most Escape key coordinator: each Escape closes strictly ONE top-most layer.
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') {
-      const assetDrawer = document.getElementById('asset-detail-drawer');
-      if (assetDrawer && !assetDrawer.hidden) {
-        closeAssetDetailDrawer(true);
-      } else if (historyDagSurface.openEdgeKey) {
-        closeDagEdgePopoverForSurface(historyDagSurface, true);
-      } else if (liveDagSurface.openEdgeKey) {
-        closeDagEdgePopover(true);
-      }
+    if (e.key !== 'Escape') return;
+
+    // 1. Shared confirmation / alert modal (#modal-overlay)
+    if (window.isSharedModalOpen?.()) {
+      e.preventDefault();
+      window.hideModal({ reason: 'escape' });
+      return;
+    }
+
+    // 2. Zero balance modal
+    const zeroBalanceModal = document.getElementById('zero-balance-modal');
+    if (zeroBalanceModal) {
+      e.preventDefault();
+      zeroBalanceModal.remove();
+      return;
+    }
+
+    // 3. Recharge & redeem modal
+    const rechargeOverlay = document.getElementById('recharge-modal-overlay');
+    if (rechargeOverlay && (rechargeOverlay.style.display === 'flex' || rechargeOverlay.classList.contains('active'))) {
+      e.preventDefault();
+      window.closeRechargeModal?.();
+      return;
+    }
+
+    // 4. History trace 3-dots menu popover (keep history drawer open and restore focus to its trigger)
+    const traceMenu = document.getElementById('trace-menu-popover-fixed');
+    if (traceMenu && traceMenu.style.display && traceMenu.style.display !== 'none') {
+      e.preventDefault();
+      closeFixedTraceMenu(true);
+      return;
+    }
+
+    // 5. Settings modal
+    const settingsModal = document.getElementById('settings-modal-overlay');
+    if (settingsModal && settingsModal.style.display && settingsModal.style.display !== 'none') {
+      e.preventDefault();
+      settingsModal.style.display = 'none';
+      return;
+    }
+
+    // 6. Asset detail drawer
+    const assetDrawer = document.getElementById('asset-detail-drawer');
+    if (assetDrawer && !assetDrawer.hidden) {
+      e.preventDefault();
+      closeAssetDetailDrawer(true);
+      return;
+    }
+
+    // 7. Node inspector & DAG edge / macro / preference popovers
+    const inspector = document.getElementById('node-inspector-popover');
+    if (inspector && inspector.style.display && inspector.style.display !== 'none') {
+      e.preventDefault();
+      inspector.style.display = 'none';
+      currentInspectedNodeRoleId = null;
+      return;
+    }
+    if (historyDagSurface.openEdgeKey) {
+      e.preventDefault();
+      closeDagEdgePopoverForSurface(historyDagSurface, true);
+      return;
+    }
+    if (liveDagSurface.openEdgeKey) {
+      e.preventDefault();
+      closeDagEdgePopover(true);
+      return;
+    }
+    const macroDropdown = document.getElementById('macro-dropdown');
+    if (macroDropdown && macroDropdown.style.display && macroDropdown.style.display !== 'none') {
+      e.preventDefault();
+      macroDropdown.style.display = 'none';
+      document.getElementById('macro-capsule-btn')?.setAttribute('aria-expanded', 'false');
+      return;
+    }
+    const prefsMenu = document.getElementById('settings-menu');
+    if (prefsMenu && prefsMenu.style.display && prefsMenu.style.display !== 'none') {
+      e.preventDefault();
+      prefsMenu.style.display = 'none';
+      document.getElementById('settings-btn')?.classList.remove('active');
+      document.getElementById('settings-btn')?.focus();
+      return;
+    }
+
+    // 8. History drawer (only when no modal, popover, or overlay sits above it)
+    const drawer = document.getElementById('history-drawer');
+    if (drawer && drawer.classList.contains('open')) {
+      e.preventDefault();
+      closeHistoryDrawer(true);
     }
   });
 
@@ -12807,6 +14197,9 @@ document.addEventListener('DOMContentLoaded', async () => {
     });
     popoverWrapper.addEventListener('keydown', event => {
       if (event.key !== 'Escape') return;
+      if (settingsMenu.style.display === 'none' || !settingsMenu.style.display) return;
+      event.preventDefault();
+      event.stopPropagation();
       settingsMenu.style.display = 'none';
       settingsBtn.classList.remove('active');
       settingsBtn.focus();
@@ -13102,7 +14495,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     workspaceView.sync(window.historyAccountId ? window.gitState : null, getWorkspaceSyncOptions());
     updateRerouteButtonState();
     renderMacroRoute();
-    if (window.historyAccountId) renderHistoryList();
+    renderHistoryList();
     if (selectedFiles.length) renderFileChips();
     if (window.lastDagNodesToRender) {
       renderDagNodesWithAnchors(window.lastDagNodesToRender, window.lastDagOptions || {});
@@ -13176,9 +14569,10 @@ document.addEventListener('DOMContentLoaded', async () => {
     // Profile UI Interactions
     const usernameInput = document.getElementById('settings-username-input');
     const saveUsernameBtn = document.getElementById('save-username-btn');
-    if (usernameInput && saveUsernameBtn && user) {
+    if (usernameInput && saveUsernameBtn) {
       usernameInput.addEventListener('input', () => {
-        if (usernameInput.value.trim() !== user.username && usernameInput.value.trim() !== '') {
+        const activeUser = user || window.currentUser;
+        if (activeUser && usernameInput.value.trim() !== activeUser.username && usernameInput.value.trim() !== '') {
           saveUsernameBtn.disabled = false;
           saveUsernameBtn.classList.add('btn-primary');
           saveUsernameBtn.classList.remove('btn-outline');
@@ -13193,8 +14587,9 @@ document.addEventListener('DOMContentLoaded', async () => {
     // Avatar Upload Logic
     const avatarInput = document.getElementById('avatar-upload-input');
     const avatarBtn = document.getElementById('avatar-upload-btn');
-    if (avatarInput && user) {
+    if (avatarInput) {
       avatarInput.addEventListener('change', async (e) => {
+        if (!(user || window.currentUser)) return;
         const file = e.target.files?.[0];
         if (!file) return;
         
@@ -13404,6 +14799,9 @@ document.addEventListener('DOMContentLoaded', async () => {
     });
 
   }
+
+  // Kick off async auth resolution AFTER all synchronous DOM bindings & state declarations complete.
+  return bootstrapAuthSession(initialAuthFetchPromise);
 });
 
 
@@ -13486,11 +14884,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     });
   }
 
-  document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && rechargeOverlay && rechargeOverlay.style.display === 'flex') {
-      window.closeRechargeModal();
-    }
-  });
+  // Recharge modal Escape is coordinated by the unified top-most Escape handler above.
 
   // Gift Code Auto-Hyphenation Formatter (XXXX-XXXX-XXXX-XXXX)
   if (giftInput) {
@@ -13709,11 +15103,15 @@ let notifState = {
 };
 
 window.fetchNotifications = async function() {
-  if (!user) return;
+  const activeUser = user || window.currentUser;
+  if (!activeUser) return;
+  const reqUserId = activeUser.user_id;
   try {
     const res = await fetch('/api/notifications?limit=15');
     if (!res.ok) return;
+    if ((user?.user_id || window.currentUser?.user_id) !== reqUserId) return;
     const data = await res.json();
+    if ((user?.user_id || window.currentUser?.user_id) !== reqUserId) return;
     notifState.items = data.items || [];
     notifState.unreadCount = data.unreadCount || 0;
     notifState.hasUrgentUnread = data.hasUrgentUnread || false;

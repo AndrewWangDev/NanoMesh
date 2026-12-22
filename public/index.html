@@ -56,32 +56,36 @@
       <div class="history-drawer-title">
         <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"></polyline></svg>
         <span data-i18n="history.title">History</span>
+        <span class="history-drawer-sync-pill" id="history-drawer-sync-pill" role="status" aria-live="polite" hidden></span>
       </div>
       <div style="display:flex; align-items:center; gap:8px;">
-        <button class="history-new-chat-btn" id="history-new-chat-btn" data-i18n-title="history.newChat" title="New Chat" data-i18n-aria-label="history.newChat" aria-label="New Chat">
+        <button type="button" class="history-new-chat-btn" id="history-new-chat-btn" data-i18n-title="history.newChat" title="New Chat" data-i18n-aria-label="history.newChat" aria-label="New Chat">
           <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M12 5v14M5 12h14"></path></svg>
           <span data-i18n="history.newChat">New Chat</span>
         </button>
-        <button class="history-drawer-close" id="history-drawer-close" data-i18n-aria-label="ui.close" aria-label="Close History">✕</button>
+        <button type="button" class="history-drawer-close" id="history-drawer-close" data-i18n-aria-label="ui.close" aria-label="Close History">✕</button>
       </div>
     </div>
+    <div class="history-sync-status" id="history-navigation-status" role="status" hidden></div>
+    <div class="history-drawer-status-region" id="history-drawer-status-region" hidden></div>
     <div class="history-drawer-list" id="history-drawer-list">
+      <div class="history-drawer-cards" id="history-drawer-cards"></div>
       <div class="history-empty" id="history-empty-state" data-i18n="history.empty">No history records</div>
     </div>
   </aside>
 
   <!-- Fixed Portal Popover Menu for History Drawer 3-dots actions (Expands to the right) -->
-  <div class="trace-menu-popover-fixed" id="trace-menu-popover-fixed" style="display:none;">
-    <button class="trace-menu-item" id="trace-menu-pin-btn">
+  <div class="trace-menu-popover-fixed" id="trace-menu-popover-fixed" role="menu" style="display:none;">
+    <button type="button" class="trace-menu-item" id="trace-menu-pin-btn" role="menuitem">
       <span class="menu-icon">📌</span>
       <span id="trace-menu-pin-text" data-i18n="history.pin">Pin</span>
     </button>
-    <button class="trace-menu-item" id="trace-menu-rename-btn">
+    <button type="button" class="trace-menu-item" id="trace-menu-rename-btn" role="menuitem">
       <svg class="menu-icon" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 20h9"></path><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"></path></svg>
       <span data-i18n="history.rename">Rename</span>
     </button>
-    <div class="trace-menu-divider"></div>
-    <button class="trace-menu-item danger" id="trace-menu-delete-btn">
+    <div class="trace-menu-divider" role="separator"></div>
+    <button type="button" class="trace-menu-item danger" id="trace-menu-delete-btn" role="menuitem">
       <svg class="menu-icon" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path></svg>
       <span data-i18n="history.delete">Delete Record</span>
     </button>
@@ -840,13 +844,13 @@
     </div>
   </div>
 
-  <div class="modal-overlay" id="modal-overlay">
-    <div class="modal">
+  <div class="modal-overlay" id="modal-overlay" aria-hidden="true">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title" tabindex="-1">
       <h3 class="modal-title" id="modal-title">Title</h3>
       <div class="modal-body" id="modal-body">Body text</div>
       <div class="modal-footer" id="modal-footer">
-        <button class="btn btn-outline" data-hide-modal data-i18n="common.cancel" style="border-radius: 8px; padding: 0.5rem 1rem;">Cancel</button>
-        <button class="btn btn-primary" id="modal-primary-btn" data-hide-modal data-i18n="common.gotIt" style="border-radius: 8px; padding: 0.5rem 1rem;">Got it</button>
+        <button type="button" class="btn btn-outline" id="modal-cancel-btn" data-hide-modal data-i18n="common.cancel" style="border-radius: 8px; padding: 0.5rem 1rem;">Cancel</button>
+        <button type="button" class="btn btn-primary" id="modal-primary-btn" data-i18n="common.gotIt" style="border-radius: 8px; padding: 0.5rem 1rem;">Got it</button>
       </div>
     </div>
   </div>
