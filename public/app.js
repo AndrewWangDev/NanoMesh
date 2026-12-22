@@ -3,29 +3,29 @@ import {
   t, setLocale, getLocale, 
   getCompactRoleName, getCompactModelName, 
   getCompactIntentName, getCompactArbitrationText, formatMeasuredDuration
-} from './i18n.js?v=20261215-views';
-import { createWorkspaceView } from './workspace-view.js?v=20261215-views';
+} from './i18n.js?v=20261222-ui';
+import { createWorkspaceView } from './workspace-view.js?v=20261222-ui';
 import {
   buildDagEdgeModel,
   projectDagEdgesToVisible,
   formatEdgeLabelSummary,
   formatEdgeTooltipSummary,
   computeEdgeLabelPlacement
-} from './dag-edges.js?v=20261215-views';
+} from './dag-edges.js?v=20261222-ui';
 import {
   isHistoryRoundFailed,
   createSessionHistoryCache,
   mergeRoundsIntoHistoryCache,
   resolveCommitHistoryRuns,
   resolveAssetOriginCommit
-} from './history-dag.js?v=20261215-views';
+} from './history-dag.js?v=20261222-ui';
 import {
   computeSessionAssetPrefixes,
   resolveAuthorizedAssetUrl,
   buildSessionAssetCatalog,
   computeSurfaceAssetHits,
   collectNodeAssetSummary
-} from './asset-inspector.js?v=20261215-views';
+} from './asset-inspector.js?v=20261222-ui';
 
 function localToast(message, type = 'error') {
   const container = document.getElementById('toast-container');
@@ -169,9 +169,9 @@ function safeRenderMarkdown(rawText) {
 window.safeRenderMarkdown = safeRenderMarkdown;
 window.renderMarkdownToHtml = safeRenderMarkdown;
 
-window.showModal = function(title, body, primaryText = null, primaryAction = null, showCancel = true) {
+window.showModal = function(title, body, primaryText = null, primaryAction = null, showCancel = true, options = null) {
   document.getElementById('modal-title').innerHTML = `
-    <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="var(--accent-color)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+    <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="${options?.danger ? '#ef4444' : 'var(--accent-color)'}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
       <circle cx="12" cy="12" r="10"></circle>
       <line x1="12" y1="16" x2="12" y2="12"></line>
       <line x1="12" y1="8" x2="12.01" y2="8"></line>
@@ -183,6 +183,8 @@ window.showModal = function(title, body, primaryText = null, primaryAction = nul
   const primaryBtn = document.getElementById('modal-primary-btn');
   if (primaryBtn) {
     primaryBtn.textContent = primaryText || t('common.gotIt');
+    primaryBtn.classList.toggle('btn-danger', Boolean(options?.danger));
+    primaryBtn.classList.toggle('btn-primary', !options?.danger);
     primaryBtn.onclick = () => {
       if (primaryAction) primaryAction();
       else window.hideModal();
@@ -199,6 +201,11 @@ window.showModal = function(title, body, primaryText = null, primaryAction = nul
 
 window.hideModal = function() {
   document.getElementById('modal-overlay').classList.remove('active');
+  const primaryBtn = document.getElementById('modal-primary-btn');
+  if (primaryBtn) {
+    primaryBtn.classList.remove('btn-danger');
+    primaryBtn.classList.add('btn-primary');
+  }
 }
 
 window.cachedOAuthBindings = [];
@@ -2562,6 +2569,52 @@ document.addEventListener('DOMContentLoaded', async () => {
         }
       }
     }
+
+    // Keep live run status visible when inspecting Session Tree or History DAG
+    const livePill = document.getElementById('workspace-live-run-pill');
+    const livePillText = document.getElementById('workspace-live-run-text');
+    const histLivePill = document.getElementById('history-dag-live-pill');
+    const histLiveText = document.getElementById('history-dag-live-text');
+    const treeLiveBanner = document.getElementById('session-tree-live-banner');
+    const treeLiveBannerText = document.getElementById('session-tree-live-banner-text');
+    const treeBackLiveBtn = document.getElementById('session-tree-back-live-btn');
+    if (treeBackLiveBtn && !treeBackLiveBtn.dataset.boundLiveReturn) {
+      treeBackLiveBtn.dataset.boundLiveReturn = '1';
+      treeBackLiveBtn.addEventListener('click', () => {
+        workspaceView.showTree(false);
+      });
+    }
+    const badgeKey = isAwaitingCommitResolution ? 'workspace.live_awaiting_badge' : 'workspace.live_running_badge';
+    const bannerKey = isAwaitingCommitResolution ? 'workspace.live_awaiting_banner' : 'workspace.live_running_banner';
+    if (livePill) {
+      livePill.hidden = !effectiveLocked;
+      livePill.classList.toggle('is-awaiting', !!isAwaitingCommitResolution);
+      if (livePillText) {
+        livePillText.dataset.i18n = badgeKey;
+        livePillText.textContent = t(badgeKey);
+      }
+    }
+    if (histLivePill) {
+      histLivePill.hidden = !effectiveLocked;
+      histLivePill.classList.toggle('is-awaiting', !!isAwaitingCommitResolution);
+      if (histLiveText) {
+        histLiveText.dataset.i18n = badgeKey;
+        histLiveText.textContent = t(badgeKey);
+      }
+    }
+    if (treeLiveBanner) {
+      treeLiveBanner.hidden = !effectiveLocked;
+      treeLiveBanner.classList.toggle('is-awaiting', !!isAwaitingCommitResolution);
+      if (treeLiveBannerText) {
+        treeLiveBannerText.dataset.i18n = bannerKey;
+        treeLiveBannerText.textContent = t(bannerKey);
+      }
+    }
+    if (effectiveLocked) {
+      const frozenBar = document.getElementById('frozen-rerun-context-bar');
+      if (frozenBar) frozenBar.hidden = true;
+      document.getElementById('workbench-canvas-pane')?.classList.remove('has-frozen-rerun');
+    }
   }
 
   function setAwaitingCommitResolutionState(awaiting, pendingMeta = null) {
@@ -2659,9 +2712,18 @@ document.addEventListener('DOMContentLoaded', async () => {
   function setWorkflowActive(active) {
     const viewport = document.getElementById('workspace-viewport');
     const mobileSwitcher = document.getElementById('mobile-tab-switcher');
+    const canvasPane = document.getElementById('workbench-canvas-pane');
+    const streamPane = document.getElementById('stream-terminal-pane');
+    const tabBtnCanvas = document.getElementById('tab-btn-canvas');
+    const tabBtnStream = document.getElementById('tab-btn-stream');
     if (viewport) {
       if (active) {
         viewport.classList.add('workflow-active');
+        if (canvasPane && streamPane && !canvasPane.classList.contains('tab-active') && !streamPane.classList.contains('tab-active')) {
+          canvasPane.classList.add('tab-active');
+          tabBtnCanvas?.classList.add('active');
+          tabBtnStream?.classList.remove('active');
+        }
         if (mobileSwitcher) {
           mobileSwitcher.classList.add('active');
           mobileSwitcher.style.display = '';
@@ -3085,12 +3147,15 @@ document.addEventListener('DOMContentLoaded', async () => {
       document.getElementById('messages-flow')?.prepend(button);
     }
     for (const item of pending.filter(entry => entry.syncState === 'permanent_413')) {
+      const roundLabel = item.round.roundIndex || '';
+      const wrapper = document.createElement('div');
+      wrapper.className = 'history-unsynced-413-wrapper';
+
       const banner = document.createElement('div');
       banner.className = 'history-unsynced-413-banner';
-      banner.style.cssText = 'display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:10px 12px;margin-bottom:10px;border-radius:8px;border:1px solid rgba(245,158,11,0.45);background:rgba(245,158,11,0.1);font-size:0.85rem;';
       const label = document.createElement('span');
-      label.dataset.unsyncedRound = item.round.roundIndex || '';
-      label.textContent = t('history.unsynced_size', { round: label.dataset.unsyncedRound });
+      label.dataset.unsyncedRound = roundLabel;
+      label.textContent = t('history.unsynced_size', { round: roundLabel });
       const exportJsonBtn = document.createElement('button');
       exportJsonBtn.type = 'button';
       exportJsonBtn.className = 'top-action-btn';
@@ -3120,6 +3185,17 @@ document.addEventListener('DOMContentLoaded', async () => {
         link.click();
         setTimeout(() => URL.revokeObjectURL(url), 1000);
       };
+      const collapsedPill = document.createElement('button');
+      collapsedPill.type = 'button';
+      collapsedPill.className = 'history-unsynced-413-collapsed';
+      collapsedPill.dataset.unsyncedRound = roundLabel;
+      collapsedPill.hidden = true;
+      collapsedPill.textContent = `📌 ${t('history.show_unsynced_notice', { round: roundLabel })}`;
+      collapsedPill.onclick = () => {
+        if (accountId !== window.historyAccountId || sessionId !== window.chatSessionId) return;
+        banner.hidden = false;
+        collapsedPill.hidden = true;
+      };
       const hideBtn = document.createElement('button');
       hideBtn.type = 'button';
       hideBtn.className = 'top-action-btn';
@@ -3127,14 +3203,17 @@ document.addEventListener('DOMContentLoaded', async () => {
       hideBtn.textContent = t('history.hide_notice');
       hideBtn.onclick = () => {
         if (accountId !== window.historyAccountId || sessionId !== window.chatSessionId) return;
-        // This browser may hold the only copy. Reopening history restores the notice.
-        banner.remove();
+        // Keep an in-session recovery affordance visible because this browser holds the only copy.
+        banner.hidden = true;
+        collapsedPill.hidden = false;
       };
       banner.appendChild(label);
       banner.appendChild(exportJsonBtn);
       banner.appendChild(exportMdBtn);
       banner.appendChild(hideBtn);
-      document.getElementById('messages-flow')?.prepend(banner);
+      wrapper.appendChild(banner);
+      wrapper.appendChild(collapsedPill);
+      document.getElementById('messages-flow')?.prepend(wrapper);
     }
   }
 
@@ -3404,17 +3483,16 @@ document.addEventListener('DOMContentLoaded', async () => {
           } catch (quotaErr) {
             console.warn('Local storage quota exceeded while preserving 413 round:', quotaErr);
           }
-          const isEn = getLocale() === 'en';
-          localToast(
-            stored413
-              ? (isEn
-                ? 'This round exceeds the cloud sync size limit (not synced). The full result is preserved locally and can be exported from history.'
-                : '本轮内容超出云端单条体积限制（未云端同步），完整结果已保留在本地，可打开历史导出备份。')
-              : (isEn
-                ? 'This round exceeds both cloud and local storage limits. Copy or download this response now.'
-                : '本轮内容超出云端及本地存储限制，请立即复制或导出当前回复。'),
-            'warning'
-          );
+          const isEnToast = typeof getLocale === 'function' && getLocale() === 'en';
+          const toastKey = stored413 ? 'history.unsynced_413_toast' : 'history.unsynced_413_quota_toast';
+          const fallbackToast = stored413
+            ? (isEnToast
+                ? 'This round exceeds the cloud history limit and was kept locally in this browser. Export the text copy when ready.'
+                : '本轮结果超出云端历史大小限制，已完整保留在此浏览器本地，请及时导出文本记录。')
+            : (isEnToast
+                ? 'This round exceeds the cloud history limit and browser storage is full. Please export or copy the text before leaving.'
+                : '本轮结果超出云端大小限制且浏览器本地空间不足，请在离开前导出或复制文本内容。');
+          localToast(typeof t === 'function' ? t(toastKey) : fallbackToast, 'warning');
           return false;
         }
         const ack = res.ok || res.status === 409 ? await res.json().catch(() => null) : null;
@@ -3596,8 +3674,35 @@ document.addEventListener('DOMContentLoaded', async () => {
       }
     });
 
+    function inspectSessionLocalRecoveryState(accountId, sessionId) {
+      if (!accountId || !sessionId) return { total: 0, oversized413: 0, conflict: 0, pending: 0 };
+      const prefix = historyRunPrefix(accountId, sessionId);
+      let oversized413 = 0;
+      let conflict = 0;
+      let pending = 0;
+      for (const key of historyRunKeys(prefix)) {
+        try {
+          const raw = localStorage.getItem(key);
+          if (!raw) continue;
+          const parsed = JSON.parse(raw);
+          if (parsed?.syncState === 'permanent_413') oversized413 += 1;
+          else if (parsed?.historyConflict || parsed?.conflictingCloudRound) conflict += 1;
+          else pending += 1;
+        } catch {
+          pending += 1;
+        }
+      }
+      const firstRunPending = firstRuns(accountId, sessionId).length;
+      return {
+        total: oversized413 + conflict + pending + firstRunPending,
+        oversized413,
+        conflict,
+        pending: pending + firstRunPending
+      };
+    }
+
     const deleteBtn = document.getElementById('trace-menu-delete-btn');
-    deleteBtn?.addEventListener('click', async (e) => {
+    deleteBtn?.addEventListener('click', (e) => {
       e.stopPropagation();
       const traceId = currentMenuTraceId;
       closeFixedTraceMenu();
@@ -3605,19 +3710,37 @@ document.addEventListener('DOMContentLoaded', async () => {
       const history = readLocalHistory();
       const itemToDelete = history.find(x => x.id === traceId);
       if (!itemToDelete) return;
-      const deleteRes = await syncHistoryItemDelete(itemToDelete.sessionId || itemToDelete.id);
-      if (!deleteRes.ok) {
-        localToast(deleteRes.message || t('ui.delete_error'), 'warning');
-        return;
+      const targetSessionId = itemToDelete.sessionId || itemToDelete.id;
+      const localState = inspectSessionLocalRecoveryState(window.historyAccountId, targetSessionId);
+      const safeTitle = escapeHtml(itemToDelete.title || targetSessionId);
+      let modalBody = `<p>${t('history.delete_confirm_body', { title: safeTitle })}</p>`;
+      if (localState.total > 0) {
+        modalBody += `<div class="history-delete-local-warning" role="alert">${escapeHtml(
+          t('history.delete_confirm_local_warning', { count: localState.total })
+        )}</div>`;
       }
-      historyUpdates.delete(historyUpdateKey(window.historyAccountId, itemToDelete.sessionId || itemToDelete.id));
-      const nextHistory = readLocalHistory()
-        .filter(x => x.id !== traceId);
-      writeLocalHistory(nextHistory);
-      if (itemToDelete.sessionId === window.chatSessionId || itemToDelete.id === window.chatSessionId) {
-        resetToRootInterface();
-      }
-      renderHistoryList();
+      window.showModal(
+        t('history.delete_confirm_title'),
+        modalBody,
+        t('history.delete_confirm_btn'),
+        async () => {
+          window.hideModal();
+          const deleteRes = await syncHistoryItemDelete(itemToDelete.sessionId || itemToDelete.id);
+          if (!deleteRes.ok) {
+            localToast(deleteRes.message || t('ui.delete_error'), 'warning');
+            return;
+          }
+          historyUpdates.delete(historyUpdateKey(window.historyAccountId, targetSessionId));
+          const nextHistory = readLocalHistory().filter(x => x.id !== traceId);
+          writeLocalHistory(nextHistory);
+          if (itemToDelete.sessionId === window.chatSessionId || itemToDelete.id === window.chatSessionId) {
+            resetToRootInterface();
+          }
+          renderHistoryList();
+        },
+        true,
+        { danger: true }
+      );
     });
   }
 
@@ -3673,6 +3796,21 @@ document.addEventListener('DOMContentLoaded', async () => {
       closeFixedTraceMenu();
     }, { passive: true });
 
+    // Close drawer on Escape key
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && drawer.classList.contains('open')) {
+        e.preventDefault();
+        closeHistoryDrawer(true);
+      }
+    });
+
+    // Ensure initial closed state is inert and non-focusable
+    if (!drawer.classList.contains('open')) {
+      drawer.inert = true;
+      drawer.setAttribute('aria-hidden', 'true');
+      toggleBtn.setAttribute('aria-expanded', 'false');
+    }
+
     initFixedTraceMenuActions();
     renderHistoryList();
     fetchCloudHistory();
@@ -3680,18 +3818,30 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   function openHistoryDrawer() {
     const drawer = document.getElementById('history-drawer');
+    const toggleBtn = document.getElementById('history-drawer-toggle');
     if (drawer) {
+      drawer.inert = false;
+      drawer.setAttribute('aria-hidden', 'false');
       drawer.classList.add('open');
+      toggleBtn?.setAttribute('aria-expanded', 'true');
       renderHistoryList();
       fetchCloudHistory();
     }
   }
 
-  function closeHistoryDrawer() {
+  function closeHistoryDrawer(restoreFocus = false) {
     const drawer = document.getElementById('history-drawer');
+    const toggleBtn = document.getElementById('history-drawer-toggle');
     if (drawer) {
+      const hadFocusInside = typeof drawer.contains === 'function' && drawer.contains(document.activeElement);
       drawer.classList.remove('open');
+      drawer.setAttribute('aria-hidden', 'true');
+      drawer.inert = true;
+      toggleBtn?.setAttribute('aria-expanded', 'false');
       closeFixedTraceMenu();
+      if ((restoreFocus || hadFocusInside) && toggleBtn) {
+        toggleBtn.focus();
+      }
     }
   }
 
@@ -7729,58 +7879,99 @@ document.addEventListener('DOMContentLoaded', async () => {
     // 2. On-demand safe media preview / cached text summary
     const authUrl = resolveAuthorizedAssetUrl(dossier, window.historyAccountId);
     const isLocalDirect = Boolean(dossier.previewUrl && authUrl === dossier.previewUrl);
-    if ((dossier.modality === 'image' || dossier.modality === 'audio') && authUrl) {
+    if (dossier.modality === 'image' || dossier.modality === 'audio') {
       const previewBox = document.createElement('div');
       previewBox.className = 'asset-detail-preview-box';
 
-      const mountPreviewMedia = () => {
-        const showErr = () => {
-          const errP = document.createElement('p');
-          errP.className = 'asset-detail-note';
-          errP.dataset.previewError = 'true';
-          errP.textContent = t('workspace.asset.preview_unavailable');
-          previewBox.replaceChildren(errP);
-        };
-        if (dossier.modality === 'audio') {
-          const audio = document.createElement('audio');
-          audio.className = 'asset-detail-preview-audio';
-          audio.controls = true;
-          audio.src = authUrl;
-          audio.addEventListener('error', showErr, { once: true });
-          previewBox.appendChild(audio);
-        } else {
-          const img = document.createElement('img');
-          img.className = 'asset-detail-preview-img';
-          img.alt = dossier.displayName;
-          img.src = authUrl;
-          img.addEventListener('error', showErr, { once: true });
-          previewBox.appendChild(img);
-        }
-      };
-
-      if (isLocalDirect || assetInspectorState.previewLoaded) {
-        mountPreviewMedia();
+      if (!authUrl) {
+        const missingP = document.createElement('p');
+        missingP.className = 'asset-detail-note';
+        missingP.dataset.previewState = 'missing';
+        missingP.textContent = t('workspace.asset.preview_missing');
+        previewBox.appendChild(missingP);
       } else {
-        const previewActions = document.createElement('div');
-        previewActions.className = 'asset-detail-preview-actions';
-        const loadBtn = document.createElement('button');
-        loadBtn.type = 'button';
-        loadBtn.className = 'asset-detail-btn is-primary';
-        loadBtn.dataset.action = 'load-media-preview';
-        loadBtn.textContent = t('workspace.asset.load_preview');
-        loadBtn.onclick = () => {
-          assetInspectorState.previewLoaded = true;
-          renderAssetDetailDrawer();
-        };
-        previewActions.appendChild(loadBtn);
+        let retryAttempt = 0;
+        const mountPreviewMedia = () => {
+          previewBox.replaceChildren();
+          const showErr = () => {
+            const errWrap = document.createElement('div');
+            errWrap.className = 'asset-detail-preview-error-wrap';
+            const errP = document.createElement('p');
+            errP.className = 'asset-detail-note';
+            errP.dataset.previewError = 'true';
+            errP.textContent = t('workspace.asset.preview_unavailable');
+            errWrap.appendChild(errP);
 
-        const dlLink = document.createElement('a');
-        dlLink.className = 'asset-detail-btn';
-        dlLink.href = authUrl;
-        dlLink.download = dossier.filename || dossier.assetId;
-        dlLink.textContent = t('workspace.asset.download');
-        previewActions.appendChild(dlLink);
-        previewBox.appendChild(previewActions);
+            const errActions = document.createElement('div');
+            errActions.className = 'asset-detail-preview-actions';
+            errActions.style.marginTop = '8px';
+
+            const retryBtn = document.createElement('button');
+            retryBtn.type = 'button';
+            retryBtn.className = 'asset-detail-btn is-primary';
+            retryBtn.dataset.action = 'retry-media-preview';
+            retryBtn.textContent = t('workspace.asset.retry_preview');
+            retryBtn.onclick = () => {
+              retryAttempt += 1;
+              mountPreviewMedia();
+            };
+            errActions.appendChild(retryBtn);
+
+            const dlLink = document.createElement('a');
+            dlLink.className = 'asset-detail-btn';
+            dlLink.href = authUrl;
+            dlLink.download = dossier.filename || dossier.assetId;
+            dlLink.textContent = t('workspace.asset.download');
+            errActions.appendChild(dlLink);
+
+            errWrap.appendChild(errActions);
+            previewBox.replaceChildren(errWrap);
+          };
+          const resolvedSrc =
+            retryAttempt > 0 && authUrl.startsWith('/')
+              ? `${authUrl}${authUrl.includes('?') ? '&' : '?'}_retry=${retryAttempt}`
+              : authUrl;
+          if (dossier.modality === 'audio') {
+            const audio = document.createElement('audio');
+            audio.className = 'asset-detail-preview-audio';
+            audio.controls = true;
+            audio.src = resolvedSrc;
+            audio.addEventListener('error', showErr, { once: true });
+            previewBox.appendChild(audio);
+          } else {
+            const img = document.createElement('img');
+            img.className = 'asset-detail-preview-img';
+            img.alt = dossier.displayName;
+            img.src = resolvedSrc;
+            img.addEventListener('error', showErr, { once: true });
+            previewBox.appendChild(img);
+          }
+        };
+
+        if (isLocalDirect || assetInspectorState.previewLoaded) {
+          mountPreviewMedia();
+        } else {
+          const previewActions = document.createElement('div');
+          previewActions.className = 'asset-detail-preview-actions';
+          const loadBtn = document.createElement('button');
+          loadBtn.type = 'button';
+          loadBtn.className = 'asset-detail-btn is-primary';
+          loadBtn.dataset.action = 'load-media-preview';
+          loadBtn.textContent = t('workspace.asset.load_preview');
+          loadBtn.onclick = () => {
+            assetInspectorState.previewLoaded = true;
+            renderAssetDetailDrawer();
+          };
+          previewActions.appendChild(loadBtn);
+
+          const dlLink = document.createElement('a');
+          dlLink.className = 'asset-detail-btn';
+          dlLink.href = authUrl;
+          dlLink.download = dossier.filename || dossier.assetId;
+          dlLink.textContent = t('workspace.asset.download');
+          previewActions.appendChild(dlLink);
+          previewBox.appendChild(previewActions);
+        }
       }
       body.appendChild(previewBox);
     }
@@ -8383,28 +8574,69 @@ document.addEventListener('DOMContentLoaded', async () => {
     updateRerouteButtonState();
   }
 
+  function updateFrozenRerunContextBar(hasPending, canRetry) {
+    const bar = document.getElementById('frozen-rerun-context-bar');
+    const canvasPane = document.getElementById('workbench-canvas-pane');
+    if (!bar) return;
+    const frozen = window._currentRoundFrozenInput;
+    const shouldShow = !isWorkflowExecuting && !isAwaitingCommitResolution && !frozen?.readOnly && (hasPending || canRetry) && Boolean(frozen);
+    bar.hidden = !shouldShow;
+    canvasPane?.classList.toggle('has-frozen-rerun', shouldShow);
+    if (!shouldShow) return;
+
+    const targetEl = document.getElementById('frozen-rerun-target');
+    const inputEl = document.getElementById('frozen-rerun-input');
+    const pendingEl = document.getElementById('frozen-rerun-pending-count');
+    const roundNum = Number(frozen.roundIndex || window.chatRoundIndex || 1);
+    const baseRev = Number(frozen.committedRevision || frozen.revision || 1);
+    const nextRev = baseRev + 1;
+    if (targetEl) {
+      targetEl.textContent = hasPending
+        ? t('dag.frozen_target_rev', { round: roundNum, nextRev, baseRev })
+        : t('dag.frozen_target_retry', { round: roundNum });
+    }
+    const rawPrompt = String(frozen.userText || window.lastUserPrompt || '').trim();
+    const shortPrompt = rawPrompt.length > 48 ? `${rawPrompt.slice(0, 48)}…` : (rawPrompt || '—');
+    const assetList = Array.isArray(frozen.frozenAssets) && frozen.frozenAssets.length > 0
+      ? frozen.frozenAssets
+      : (Array.isArray(frozen.selectedFiles) ? frozen.selectedFiles : []);
+    if (inputEl) {
+      inputEl.textContent = assetList.length > 0
+        ? t('dag.frozen_input_summary', { prompt: shortPrompt, assets: assetList.length })
+        : t('dag.frozen_input_no_assets', { prompt: shortPrompt });
+      inputEl.title = rawPrompt;
+    }
+    if (pendingEl) {
+      const pendingCount = window.pendingModifiedRoleIds ? window.pendingModifiedRoleIds.size : 0;
+      pendingEl.hidden = pendingCount === 0;
+      if (pendingCount > 0) {
+        pendingEl.textContent = t('dag.frozen_pending_nodes', { count: pendingCount });
+      }
+    }
+  }
+
   function updateRerouteButtonState() {
     const rerouteBtn = document.getElementById('macro-reroute-btn');
     const labelEl = document.getElementById('macro-reroute-label');
     const inputArea = document.getElementById('input-area');
     const chatInput = document.getElementById('chat-input');
     const sendBtn = document.getElementById('send-btn');
-    const isEn = (typeof getLocale === 'function' ? getLocale() : 'zh') === 'en';
 
     const hasPending = Boolean(window.pendingModifiedRoleIds && window.pendingModifiedRoleIds.size > 0);
+    const retry = !hasPending && canRetryFailedCanvas();
 
     if (hasPending) {
       if (rerouteBtn) {
         rerouteBtn.disabled = false;
         rerouteBtn.classList.add('active');
-        if (labelEl) labelEl.textContent = isEn ? 'Apply & Rerun' : '应用并重跑';
+        if (labelEl) labelEl.textContent = t('dag.reroute.apply');
       }
       if (inputArea) {
         inputArea.classList.add('pending-canvas-sync');
       }
       if (chatInput) {
         chatInput.disabled = true;
-        chatInput.placeholder = isEn ? '⚡ Please apply canvas changes first...' : '⚡ 请先应用左侧画布的修改...';
+        chatInput.placeholder = t('dag.reroute.pending_placeholder');
       }
       if (sendBtn) {
         sendBtn.classList.add('btn-morph-pending');
@@ -8413,25 +8645,20 @@ document.addEventListener('DOMContentLoaded', async () => {
             <polygon points="5 3 19 12 5 21 5 3"></polygon>
           </svg>
         `;
-        sendBtn.setAttribute('title', isEn ? 'Run Canvas Changes' : '运行画布更改');
+        sendBtn.setAttribute('title', t('dag.reroute.run_changes_title'));
       }
     } else {
       if (rerouteBtn) {
-        const retry = canRetryFailedCanvas();
         rerouteBtn.disabled = !retry;
         rerouteBtn.classList.toggle('active', retry);
-        if (labelEl) labelEl.textContent = retry
-          ? (isEn ? 'Retry current settings' : '按当前配置重试')
-          : (isEn ? 'Reroute' : '重新路由');
+        if (labelEl) labelEl.textContent = retry ? t('dag.reroute.retry') : t('dag.reroute.idle');
       }
       if (inputArea) {
         inputArea.classList.remove('pending-canvas-sync');
       }
       if (chatInput && !isWorkflowExecuting) {
         chatInput.disabled = false;
-        chatInput.placeholder = isEn 
-          ? 'Enter prompt to analyze image, audio or text...' 
-          : '输入指令，分析图片，音频或文本。';
+        chatInput.placeholder = t('chat.placeholder');
       }
       if (sendBtn) {
         sendBtn.classList.remove('btn-morph-pending');
@@ -8441,9 +8668,10 @@ document.addEventListener('DOMContentLoaded', async () => {
             <polygon points="22 2 15 22 11 13 2 9 22 2"></polygon>
           </svg>
         `;
-        sendBtn.setAttribute('title', isEn ? 'Send' : '发送');
+        sendBtn.setAttribute('title', t('dag.reroute.send_title'));
       }
     }
+    updateFrozenRerunContextBar(hasPending, retry);
   }
 
   function activateControl(event) {
@@ -10759,7 +10987,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       }
       window._activeLocalRunnerPromise = new Promise((resolve, reject) => {
         try {
-          const createLocalWorker = () => new Worker('/local-runner.js?v=20261215-views', { type: 'module' });
+          const createLocalWorker = () => new Worker('/local-runner.js?v=20261222-ui', { type: 'module' });
           if (!window._localWorker) window._localWorker = createLocalWorker();
           let worker = window._localWorker;
           let generationPayload;
@@ -12861,6 +13089,9 @@ document.addEventListener('DOMContentLoaded', async () => {
   refreshWorkflowLocale = () => {
     document.querySelectorAll('.history-unsynced-413-banner [data-unsynced-round]').forEach(label => {
       label.textContent = t('history.unsynced_size', { round: label.dataset.unsyncedRound });
+    });
+    document.querySelectorAll('.history-unsynced-413-collapsed[data-unsynced-round]').forEach(pill => {
+      pill.textContent = `📌 ${t('history.show_unsynced_notice', { round: pill.dataset.unsyncedRound })}`;
     });
     document.querySelectorAll('.arb-text[data-arb-status]').forEach(el => {
       setRouteLabel(el, el.dataset.arbStatus, Number(el.dataset.measuredMs));

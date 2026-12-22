@@ -3,7 +3,7 @@
 import {
   resolveCommitHistoryRuns,
   resolveAssetOriginCommit
-} from './history-dag.js?v=20261215-views';
+} from './history-dag.js?v=20261222-ui';
 
 const SAFE_DATA_MEDIA_RE =
   /^data:(?:image\/(?:png|jpeg|jpg|webp|gif)|audio\/(?:mpeg|mp3|wav|ogg|webm|mp4|aac|flac));base64,[A-Za-z0-9+/=\s]+$/i;

@@ -42,7 +42,9 @@
   color: #c7ceff;
 }
 .has-workspace-views .unified-control-bar { top: 64px; }
-.has-workspace-views .dag-canvas-container { padding-top: 120px; }
+.has-workspace-views .dag-canvas-container { padding-top: 124px; }
+.has-frozen-rerun .dag-canvas-container { padding-top: 176px; }
+.has-workspace-views.has-frozen-rerun .dag-canvas-container { padding-top: 190px; }
 .unified-control-bar .macro-capsule,
 .unified-control-bar .macro-route-chain {
   flex-shrink: 1;
@@ -52,10 +54,190 @@
   overflow: hidden;
   text-overflow: ellipsis;
 }
+/* Live running indicator in switcher, session tree, and history DAG */
+.workspace-live-pill:not([hidden]) {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1.2;
+  background: rgba(16, 185, 129, 0.18);
+  border: 1px solid rgba(16, 185, 129, 0.45);
+  color: #6ee7b7;
+  white-space: nowrap;
+}
+.workspace-live-pill.is-awaiting {
+  background: rgba(245, 158, 11, 0.18);
+  border-color: rgba(245, 158, 11, 0.5);
+  color: #fcd34d;
+}
+.workspace-live-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #10b981;
+  box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.65);
+  animation: workspaceLivePulse 1.6s ease-out infinite;
+  flex-shrink: 0;
+}
+.workspace-live-pill.is-awaiting .workspace-live-dot,
+.workspace-live-banner.is-awaiting .workspace-live-dot {
+  background: #f59e0b;
+  box-shadow: 0 0 0 0 rgba(245, 158, 11, 0.65);
+}
+@keyframes workspaceLivePulse {
+  0% { box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.65); }
+  70% { box-shadow: 0 0 0 6px rgba(16, 185, 129, 0); }
+  100% { box-shadow: 0 0 0 0 rgba(16, 185, 129, 0); }
+}
+.workspace-live-banner:not([hidden]) {
+  flex: 0 0 auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+  padding: 9px 12px;
+  border-radius: 12px;
+  border: 1px solid rgba(16, 185, 129, 0.42);
+  background: rgba(16, 185, 129, 0.12);
+  color: #d1fae5;
+  font-size: 0.82rem;
+}
+.workspace-live-banner.is-awaiting {
+  border-color: rgba(245, 158, 11, 0.48);
+  background: rgba(245, 158, 11, 0.14);
+  color: #fef3c7;
+}
+.workspace-live-return-btn {
+  margin-left: auto;
+  padding: 5px 11px;
+  min-height: 32px;
+  border-radius: 8px;
+  border: 1px solid rgba(16, 185, 129, 0.55);
+  background: rgba(16, 185, 129, 0.22);
+  color: #ecfdf5;
+  font-family: inherit;
+  font-size: 0.78rem;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.workspace-live-return-btn:hover {
+  background: rgba(16, 185, 129, 0.34);
+}
+[data-theme="light"] .workspace-live-pill:not([hidden]) {
+  background: #ecfdf5;
+  border-color: #34d399;
+  color: #047857;
+}
+[data-theme="light"] .workspace-live-pill.is-awaiting {
+  background: #fffbeb;
+  border-color: #f59e0b;
+  color: #b45309;
+}
+[data-theme="light"] .workspace-live-banner:not([hidden]) {
+  background: #ecfdf5;
+  border-color: #34d399;
+  color: #065f46;
+}
+[data-theme="light"] .workspace-live-banner.is-awaiting {
+  background: #fffbeb;
+  border-color: #f59e0b;
+  color: #92400e;
+}
+[data-theme="light"] .workspace-live-return-btn {
+  background: #059669;
+  border-color: #059669;
+  color: #ffffff;
+}
+/* Frozen rerun context bar below unified-control-bar */
+.frozen-rerun-context-bar:not([hidden]) {
+  position: absolute;
+  top: 56px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 19;
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 6px 10px;
+  max-width: min(760px, calc(100% - 28px));
+  padding: 6px 12px;
+  border-radius: 12px;
+  border: 1px solid rgba(245, 158, 11, 0.42);
+  background: rgba(24, 20, 14, 0.92);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  color: #fef3c7;
+  font-size: 0.76rem;
+  line-height: 1.35;
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.35);
+}
+.has-workspace-views .frozen-rerun-context-bar:not([hidden]) {
+  top: 112px;
+}
+.frozen-rerun-badge {
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(245, 158, 11, 0.24);
+  border: 1px solid rgba(245, 158, 11, 0.5);
+  color: #fde68a;
+  font-weight: 700;
+  white-space: nowrap;
+}
+.frozen-rerun-target {
+  font-weight: 600;
+  color: #ffffff;
+}
+.frozen-rerun-input {
+  color: #e5e7eb;
+  max-width: 340px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.frozen-rerun-pending-count:not([hidden]) {
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(99, 102, 241, 0.25);
+  border: 1px solid rgba(129, 140, 248, 0.45);
+  color: #c7d2fe;
+  font-weight: 600;
+  white-space: nowrap;
+}
+[data-theme="light"] .frozen-rerun-context-bar:not([hidden]) {
+  background: rgba(255, 251, 235, 0.96);
+  border-color: #f59e0b88;
+  color: #78350f;
+  box-shadow: 0 6px 18px rgba(15, 23, 42, 0.1);
+}
+[data-theme="light"] .frozen-rerun-badge {
+  background: #fef3c7;
+  border-color: #f59e0b;
+  color: #92400e;
+}
+[data-theme="light"] .frozen-rerun-target {
+  color: #451a03;
+}
+[data-theme="light"] .frozen-rerun-input {
+  color: #78350f;
+}
+[data-theme="light"] .frozen-rerun-pending-count:not([hidden]) {
+  background: #eef2ff;
+  border-color: #818cf8;
+  color: #3730a3;
+}
 /* Preserve the live SVG's measurements and scroll position while browsing. */
-.show-session-tree :is(#dag-canvas-container, #unified-control-bar, #node-inspector-popover, #dag-edge-popover),
-.show-history-dag :is(#dag-canvas-container, #unified-control-bar, #node-inspector-popover, #dag-edge-popover) {
+.show-session-tree :is(#dag-canvas-container, #unified-control-bar, #frozen-rerun-context-bar, #node-inspector-popover, #dag-edge-popover),
+.show-history-dag :is(#dag-canvas-container, #unified-control-bar, #frozen-rerun-context-bar, #node-inspector-popover, #dag-edge-popover) {
   visibility: hidden;
+  opacity: 0;
+  pointer-events: none;
+  transition: none !important;
 }
 
 #session-tree-container:not([hidden]) {
@@ -682,6 +864,15 @@
 @media (max-width: 640px) {
   .has-workspace-views .macro-label { display: none; }
   .has-workspace-views .unified-control-bar .macro-capsule { padding-inline: 5px; }
+  .has-workspace-views .dag-canvas-container { padding-top: 126px; }
+  .has-workspace-views.has-frozen-rerun .dag-canvas-container { padding-top: 204px; }
+  .frozen-rerun-context-bar:not([hidden]) {
+    max-width: calc(100% - 16px);
+    padding: 6px 10px;
+    font-size: 0.72rem;
+    justify-content: flex-start;
+  }
+  .frozen-rerun-input { max-width: 100%; }
   #session-tree-container:not([hidden]) {
     padding: 58px 10px 10px;
   }

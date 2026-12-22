@@ -1,4 +1,4 @@
-import { init, setLocale, getLocale } from './i18n.js?v=20261215-views';
+import { init, setLocale, getLocale } from './i18n.js?v=20261222-ui';
 init();
 document.documentElement.lang = getLocale() === 'zh' ? 'zh-CN' : 'en';
 

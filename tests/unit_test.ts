@@ -4125,8 +4125,7 @@ async function runUnitTests() {
     cancelAnimationFrame: () => {},
     escapeHtml: (s: string) => String(s || ""),
     t: (k: string, args?: { n: number }) => {
-      if (k.startsWith("ui.")) return uiTranslations[testLocale][k] ?? k;
-      if (k === "dag.route_label") return testLocale === "en" ? "Route:" : "当前路由:";
+      if (k.startsWith("ui.") || k.startsWith("dag.")) return uiTranslations[testLocale][k] ?? k;
       if (k === "chat.estCost") return `${testLocale === "en" ? "Est" : "预估"}: ~${args?.n} ⚡`;
       return k;
     },
@@ -4171,10 +4170,10 @@ async function runUnitTests() {
   changeTestLocale("en");
   resolveAuthCheck(Response.json({ user_id: "u_vm", username: "VMUser", credits: 100 }));
   await appBoot;
-  assert.equal(mockElements.get("macro-reroute-label").textContent, "Reroute");
+  assert.equal(mockElements.get("macro-reroute-label").textContent, "Rerun (No changes)");
   startupInput.value = "";
   changeTestLocale("zh");
-  assert.equal(mockElements.get("macro-reroute-label").textContent, "重新路由");
+  assert.equal(mockElements.get("macro-reroute-label").textContent, "重跑（未修改）");
   const vmApi = vmSandbox.window._testApi;
 
   // 24.1 hydrateGitStateFromServer updates lastRoundSummary, currentDagBaseSummary, chatRoundIndex & frozenInput
@@ -6775,7 +6774,7 @@ async function runUnitTests() {
   );
 
   // P1-1: Cache-busting ?v= version synchronization across HTML & Worker entries
-  const appAssetVersion = "20261215-views";
+  const appAssetVersion = "20261222-ui";
   const unchangedBrowserDepVersion = "20261203-browser3";
   const indexHtmlSrc = fs.readFileSync(path.join(process.cwd(), "public/index.html"), "utf8");
   const loginHtmlSrc = fs.readFileSync(path.join(process.cwd(), "public/login.html"), "utf8");
@@ -8211,17 +8210,45 @@ async function runUnitTests() {
   const reopen = () => histVm.openHistoryConversation({ sessionId: bigRecord.sessionId });
   await reopen();
   assert.equal(notices.length, 1);
-  notices[0].children.find((el: any) => el.textContent === "Hide notice").onclick();
-  assert.equal(notices.length, 0);
+  const banner413 = notices[0].children.find(
+    (el: any) => el.className === "history-unsynced-413-banner"
+  );
+  const collapsedPill413 = notices[0].children.find(
+    (el: any) => el.className === "history-unsynced-413-collapsed"
+  );
+  assert.ok(banner413 && collapsedPill413);
+  assert.equal(collapsedPill413.hidden, true);
+  banner413.children
+    .find((el: any) => el.textContent === uiTranslations.en["history.hide_notice"])
+    .onclick();
+  assert.equal(banner413.hidden, true);
+  assert.equal(collapsedPill413.hidden, false);
   assert.equal(lsStore.get(runKey), storedRaw);
+  collapsedPill413.onclick();
+  assert.equal(banner413.hidden, false);
+  assert.equal(collapsedPill413.hidden, true);
   await reopen();
   assert.equal(notices.length, 1);
-  for (const caption of ["Export Full Copy (JSON)", "Export Markdown"]) {
-    const button = notices[0].children.find((el: any) => el.textContent === caption);
+  const reopenedBanner = notices[0].children.find(
+    (el: any) => el.className === "history-unsynced-413-banner"
+  );
+  for (const caption of [
+    uiTranslations.en["history.export_json"],
+    uiTranslations.en["history.export_md"]
+  ]) {
+    const button = reopenedBanner.children.find((el: any) => el.textContent === caption);
     assert.equal(typeof button.onclick, "function");
   }
   assert.equal(lsStore.get(runKey), storedRaw);
   assert.equal(histPostCount, 1);
+  const styleCssFor413 = fs.readFileSync(path.join(process.cwd(), "public/style.css"), "utf8");
+  assert.ok(
+    styleCssFor413.includes(".history-unsynced-413-banner:not([hidden])") &&
+      styleCssFor413.includes(".history-unsynced-413-collapsed:not([hidden])") &&
+      !styleCssFor413.includes(".history-unsynced-413-banner {") &&
+      !styleCssFor413.includes(".history-unsynced-413-collapsed {"),
+    "413 unsynced banner and collapsed pill CSS must respect [hidden] attribute"
+  );
 
   for (const replacement of [null, "a newer pending copy"]) {
     let release!: () => void;

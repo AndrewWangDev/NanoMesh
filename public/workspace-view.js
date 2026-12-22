@@ -1,6 +1,6 @@
 // Presentation only. Keep the live DAG mounted while its stream or local worker runs.
-import { resolveAssetOriginCommit } from './history-dag.js?v=20261215-views';
-import { computeSessionAssetPrefixes } from './asset-inspector.js?v=20261215-views';
+import { resolveAssetOriginCommit } from './history-dag.js?v=20261222-ui';
+import { computeSessionAssetPrefixes } from './asset-inspector.js?v=20261222-ui';
 
 const LANE_PALETTE_SIZE = 6;
 const GRAPH_PAD_X = 18;

@@ -135,10 +135,17 @@ const translations = {
     'ui.history_copy': '查看副本正文',
     'console.back': '返回',
     'history.title': '历史记录',
-    'history.unsynced_size': '第 {round} 轮超出云端大小限制，完整记录仅保存在此浏览器中。重新打开会话可再次导出。',
-    'history.export_json': '导出完整记录 (JSON)',
-    'history.export_md': '导出 Markdown',
-    'history.hide_notice': '隐藏提示',
+    'history.unsynced_size': '第 {round} 轮超出云端大小限制，未同步到云端，文本与运行记录仅保存在此浏览器中。可随时导出或收起提示。',
+    'history.export_json': '导出文本与记录 (JSON，不含媒体)',
+    'history.export_md': '导出正文 (Markdown，不含媒体)',
+    'history.hide_notice': '收起提示（保留本地记录）',
+    'history.show_unsynced_notice': '本机保留第 {round} 轮未同步记录 · 展开导出',
+    'history.unsynced_413_toast': '本轮内容超出云端单条体积限制（未云端同步），文本与运行记录已保留在本机，可随时展开导出。',
+    'history.unsynced_413_quota_toast': '本轮内容超出云端及浏览器本地存储限制，请立即复制或导出当前回复。',
+    'history.delete_confirm_title': '删除此会话？',
+    'history.delete_confirm_body': '将从云端与本机删除「{title}」的会话记录，操作不可撤销。',
+    'history.delete_confirm_local_warning': '注意：该会话包含 {count} 条仅保存在当前浏览器的未同步或冲突记录（含超限未上传轮次）。删除后这些本地恢复数据将被永久清除且无法找回，建议先取消并导出文本记录。',
+    'history.delete_confirm_btn': '确认删除',
     'history.read_only_canvas': '无法确认当前修订的节点配置。画布仅供查看，可在输入框继续追问。',
     'history.recovery_storage': '浏览器无法记录此次运行。请在结果保存前保持页面打开。',
     'history.recovery_check': '检查首轮结果',
@@ -281,6 +288,25 @@ const translations = {
     'workspace.tree.cycle_item': '存在异常父子环路，已终止递归。',
     'workspace.tree.self_loop_item': '存在指向自身的异常连线，已忽略。',
     'workspace.tree.duplicate_parent_item': '重复父提交引用（#{id}），已去重。',
+    'workspace.live_running_badge': '运行中',
+    'workspace.live_awaiting_badge': '待保存',
+    'workspace.live_running_banner': '当前会话有一次运行正在进行中；浏览历史视图不会中断或修改它。',
+    'workspace.live_awaiting_banner': '当前会话有一次运行结果待确认保存；请返回实时执行图处理。',
+    'workspace.back_to_live_action': '返回实时执行图',
+    'dag.reroute.apply': '应用并重跑（新修订）',
+    'dag.reroute.retry': '按当前配置重试',
+    'dag.reroute.idle': '重跑（未修改）',
+    'dag.reroute.pending_placeholder': '⚡ 请先应用左侧画布的修改再继续追问...',
+    'dag.reroute.run_changes_title': '应用画布改动并重跑新修订',
+    'dag.reroute.send_title': '发送',
+    'dag.frozen_target_label': '冻结重跑目标',
+    'dag.frozen_target_rev': '第 {round} 轮 → 新增 v{nextRev}（保留原 v{baseRev}，不新建会话）',
+    'dag.frozen_target_retry': '第 {round} 轮 · 按当前冻结配置重试（不新建会话）',
+    'dag.frozen_input_summary': '冻结输入：{prompt} · {assets} 个附件',
+    'dag.frozen_input_no_assets': '冻结输入：{prompt} · 无附件',
+    'dag.frozen_pending_nodes': '已修改 {count} 个节点',
+    'workspace.asset.preview_missing': '该媒体文件已不可用或缺少访问地址，以下仅展示已保存的元数据。',
+    'workspace.asset.retry_preview': '重试加载',
     'workspace.tree.view_workflow': '查看执行图',
     'workspace.tree.locate_message': '跳到本轮消息',
     'workspace.tree.trace_origin': '溯源',
@@ -836,10 +862,17 @@ const translations = {
     'ui.history_copy': 'View copy text',
     'console.back': 'Back',
     'history.title': 'History',
-    'history.unsynced_size': 'Round {round} exceeds the cloud size limit. The full copy is saved only in this browser. Reopen this conversation to export it again.',
-    'history.export_json': 'Export Full Copy (JSON)',
-    'history.export_md': 'Export Markdown',
-    'history.hide_notice': 'Hide notice',
+    'history.unsynced_size': 'Round {round} exceeds the cloud size limit (not synced). Text and run records are saved only in this browser; export anytime or collapse this notice.',
+    'history.export_json': 'Export Text & Metadata (JSON, no media)',
+    'history.export_md': 'Export Text (Markdown, no media)',
+    'history.hide_notice': 'Collapse notice (keep local copy)',
+    'history.show_unsynced_notice': 'Round {round} saved locally only · Show export',
+    'history.unsynced_413_toast': 'This round exceeds the cloud size limit (not synced). Text and run records are kept locally and can be exported anytime.',
+    'history.unsynced_413_quota_toast': 'This round exceeds both cloud and local storage limits. Copy or export this response now.',
+    'history.delete_confirm_title': 'Delete this conversation?',
+    'history.delete_confirm_body': 'This will permanently delete "{title}" from cloud history and this browser. This action cannot be undone.',
+    'history.delete_confirm_local_warning': 'Warning: This conversation contains {count} local-only unsynced or conflicting record(s) (including oversized rounds). Deleting will permanently erase those local recovery copies. Cancel and export first if needed.',
+    'history.delete_confirm_btn': 'Delete',
     'history.read_only_canvas': 'The node settings for this revision could not be verified. The graph is read-only. You can still send a follow-up.',
     'history.recovery_storage': 'Your browser could not save the run ID. Keep this page open until the result is saved.',
     'history.recovery_check': 'Check first response',
@@ -982,7 +1015,26 @@ const translations = {
     'workspace.tree.cycle_item': 'Anomalous parent cycle detected; recursion stopped.',
     'workspace.tree.self_loop_item': 'Anomalous self-reference ignored.',
     'workspace.tree.duplicate_parent_item': 'Duplicate parent reference (#{id}) deduplicated.',
-    'workspace.tree.view_workflow': 'Inspect workflow',
+    'workspace.live_running_badge': 'Running',
+    'workspace.live_awaiting_badge': 'Save pending',
+    'workspace.live_running_banner': 'A live run is in progress in this session. Browsing history will not interrupt or modify it.',
+    'workspace.live_awaiting_banner': 'A completed run is waiting to be saved. Return to the live run graph to resolve it.',
+    'workspace.back_to_live_action': 'Back to live run graph',
+    'dag.reroute.apply': 'Apply & Rerun (New Rev)',
+    'dag.reroute.retry': 'Retry with Current Settings',
+    'dag.reroute.idle': 'Rerun (No changes)',
+    'dag.reroute.pending_placeholder': '⚡ Apply canvas changes before sending a follow-up...',
+    'dag.reroute.run_changes_title': 'Apply canvas changes and rerun as new revision',
+    'dag.reroute.send_title': 'Send',
+    'dag.frozen_target_label': 'Frozen rerun target',
+    'dag.frozen_target_rev': 'Turn {round} → New v{nextRev} (keeps v{baseRev}, same session)',
+    'dag.frozen_target_retry': 'Turn {round} · Retry with frozen input (same session)',
+    'dag.frozen_input_summary': 'Frozen input: {prompt} · {assets} attachment(s)',
+    'dag.frozen_input_no_assets': 'Frozen input: {prompt} · No attachments',
+    'dag.frozen_pending_nodes': '{count} node(s) modified',
+    'workspace.asset.preview_missing': 'Media file is unavailable or missing an access URL. Saved metadata is shown below.',
+    'workspace.asset.retry_preview': 'Retry preview',
+    'workspace.tree.view_workflow': 'Inspect run graph',
     'workspace.tree.locate_message': 'Go to message',
     'workspace.tree.trace_origin': 'Origin',
     'workspace.tree.trace_origin_round': 'Origin R{round}',
@@ -1506,7 +1558,11 @@ export const COMPACT_EN_MAP = {
     'DETACH_RESET': '✨ New topic',
     'REBIND_ROOT': '🔄 Revisit original assets',
     'CROSS_FUSION': '🔀 Combine context',
-    'SWITCH_BRANCH': '🌿 Resume Branch'
+    'SWITCH_BRANCH': '🌿 Resume Branch',
+    'FOLLOW_UP': '🎯 Continue previous answer',
+    'NEW_BRANCH': '✨ New branch',
+    'FORK_FROM_NODE': '🌿 Fork from turn',
+    'BRANCH_SWITCH': '🌿 Resume Branch'
   }
 };
 
@@ -1531,18 +1587,22 @@ export function getCompactTemplateName(tplId, nameZh, nameEn) {
 export function getCompactIntentName(intentState, isEn = getLocale() === 'en') {
   if (isEn) {
     return COMPACT_EN_MAP.intents[intentState] || (
-      intentState === 'ANCHOR_TAIL' ? '🎯 Continue previous answer' :
+      intentState === 'ANCHOR_TAIL' || intentState === 'FOLLOW_UP' ? '🎯 Continue previous answer' :
       intentState === 'DETACH_RESET' ? '✨ New topic' :
+      intentState === 'NEW_BRANCH' ? '✨ New branch' :
       intentState === 'REBIND_ROOT' ? '🔄 Revisit original assets' :
       intentState === 'CROSS_FUSION' ? '🔀 Combine context' :
-      intentState === 'SWITCH_BRANCH' ? '🌿 Resume Branch' : intentState
+      intentState === 'FORK_FROM_NODE' ? '🌿 Fork from turn' :
+      intentState === 'SWITCH_BRANCH' || intentState === 'BRANCH_SWITCH' ? '🌿 Resume Branch' : intentState
     );
   }
-  return intentState === 'ANCHOR_TAIL' ? '🎯 继续上轮回答' :
+  return intentState === 'ANCHOR_TAIL' || intentState === 'FOLLOW_UP' ? '🎯 继续上轮回答' :
          intentState === 'DETACH_RESET' ? '✨ 开始新话题' :
+         intentState === 'NEW_BRANCH' ? '✨ 新建分支' :
          intentState === 'REBIND_ROOT' ? '🔄 重新查看原始资产' :
          intentState === 'CROSS_FUSION' ? '🔀 结合多轮内容' :
-         intentState === 'SWITCH_BRANCH' ? '🌿 切回历史分支' : intentState;
+         intentState === 'FORK_FROM_NODE' ? '🌿 从历史节点分叉' :
+         intentState === 'SWITCH_BRANCH' || intentState === 'BRANCH_SWITCH' ? '🌿 切回历史分支' : intentState;
 }
 
 export function formatMeasuredDuration(durationMs) {

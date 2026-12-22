@@ -24,9 +24,9 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono&family=Noto+Sans+SC:wght@400;500;700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/style.css?v=20261215-views">
+  <link rel="stylesheet" href="/style.css?v=20261222-ui">
   <link rel="stylesheet" href="/settings.css?v=1791660000000">
-  <link rel="stylesheet" href="/visualization.css?v=20261215-views">
+  <link rel="stylesheet" href="/visualization.css?v=20261222-ui">
   <script src="https://cdn.jsdelivr.net/npm/marked@12.0.2/marked.min.js" integrity="sha384-/TQbtLCAerC3jgaim+N78RZSDYV7ryeoBCVqTuzRrFec2akfBkHS7ACQ3PQhvMVi" crossorigin="anonymous"></script>
   <script src="https://cdn.jsdelivr.net/npm/dompurify@3.5.1/dist/purify.min.js" integrity="sha384-0wW2WsM7JTc/TTsxe+kNSzU+dvZH64ADzDeTAofsegjyZ0zHFqR13c2PNlRYidAV" crossorigin="anonymous"></script>
   <link rel="icon" href="/favicon.ico" sizes="any">
@@ -51,7 +51,7 @@
 </head>
 <body class="chat-body">
   <!-- Stage 5: Off-canvas Trace History Drawer -->
-  <aside class="history-drawer" id="history-drawer">
+  <aside class="history-drawer" id="history-drawer" aria-hidden="true" inert>
     <div class="history-drawer-header">
       <div class="history-drawer-title">
         <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"></polyline></svg>
@@ -89,7 +89,7 @@
 
   <header class="header">
     <div class="header-left">
-      <button class="history-drawer-toggle" id="history-drawer-toggle" data-i18n-title="history.title" title="History" data-i18n-aria-label="history.title" aria-label="History">
+      <button class="history-drawer-toggle" id="history-drawer-toggle" aria-controls="history-drawer" aria-expanded="false" data-i18n-title="history.title" title="History" data-i18n-aria-label="history.title" aria-label="History">
         <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
           <line x1="3" y1="12" x2="21" y2="12"></line>
           <line x1="3" y1="6" x2="21" y2="6"></line>
@@ -223,11 +223,15 @@
 
   <div class="workspace-viewport" id="workspace-viewport">
     <!-- Left 65% Pane: DAG Whitebox Workbench -->
-    <section class="workbench-canvas-pane" id="workbench-canvas-pane">
+    <section class="workbench-canvas-pane tab-active" id="workbench-canvas-pane">
       <div class="workspace-view-switcher" id="workspace-view-switcher" role="group" hidden>
         <button type="button" id="view-workflow" aria-controls="dag-canvas-container" aria-pressed="true">
           <svg aria-hidden="true" viewBox="0 0 20 20"><rect x="1.5" y="7" width="6" height="6" rx="1.5"/><path d="M8 10h2V5h3m-3 5v5h3"/><rect x="13" y="2.5" width="5" height="5" rx="1"/><rect x="13" y="12.5" width="5" height="5" rx="1"/></svg>
           <span data-i18n="workspace.workflow">Workflow</span>
+          <span class="workspace-live-pill" id="workspace-live-run-pill" hidden>
+            <span class="workspace-live-dot" aria-hidden="true"></span>
+            <span id="workspace-live-run-text" data-i18n="workspace.live_running_badge">Running</span>
+          </span>
         </button>
         <button type="button" id="view-session-tree" aria-controls="session-tree-container" aria-pressed="false">
           <svg aria-hidden="true" viewBox="0 0 20 20"><circle cx="5" cy="4" r="2"/><circle cx="5" cy="16" r="2"/><circle cx="15" cy="5" r="2"/><path d="M5 6v8m10-7c0 6-10 2-10 7"/></svg>
@@ -236,6 +240,11 @@
       </div>
       <section id="session-tree-container" aria-labelledby="session-tree-title" hidden>
         <div class="session-tree-shell">
+          <div id="session-tree-live-banner" class="workspace-live-banner" role="status" hidden>
+            <span class="workspace-live-dot" aria-hidden="true"></span>
+            <span id="session-tree-live-banner-text" data-i18n="workspace.live_running_banner">A live run is in progress in this session. Browsing history will not interrupt or modify it.</span>
+            <button type="button" id="session-tree-back-live-btn" class="workspace-live-return-btn" data-i18n="workspace.back_to_live_action">Back to live run graph</button>
+          </div>
           <header class="session-tree-header">
             <div class="session-tree-heading">
               <h2 id="session-tree-title" data-i18n="workspace.tree">Session tree</h2>
@@ -272,6 +281,10 @@
           <div class="history-dag-banner-main">
             <div class="history-dag-banner-heading">
               <span class="history-dag-readonly-badge" data-i18n="workspace.history_dag.readonly_badge">Read-only history</span>
+              <span class="workspace-live-pill is-inline" id="history-dag-live-pill" hidden>
+                <span class="workspace-live-dot" aria-hidden="true"></span>
+                <span id="history-dag-live-text" data-i18n="workspace.live_running_badge">Running</span>
+              </span>
               <h2 id="history-dag-title" class="history-dag-title"></h2>
             </div>
             <div class="history-dag-meta" id="history-dag-meta"></div>
@@ -322,6 +335,14 @@
         </button>
 
         <div class="macro-dropdown" id="macro-dropdown" style="display:none;"></div>
+      </div>
+
+      <!-- Frozen Rerun Target & Input Summary Bar (Visible before submitting a canvas rerun/retry) -->
+      <div class="frozen-rerun-context-bar" id="frozen-rerun-context-bar" role="status" hidden>
+        <span class="frozen-rerun-badge" id="frozen-rerun-badge" data-i18n="dag.frozen_target_label">Frozen rerun target</span>
+        <span class="frozen-rerun-target" id="frozen-rerun-target"></span>
+        <span class="frozen-rerun-input" id="frozen-rerun-input"></span>
+        <span class="frozen-rerun-pending-count" id="frozen-rerun-pending-count" hidden></span>
       </div>
 
       <!-- Interactive DAG Canvas -->
@@ -943,7 +964,7 @@
 
   <div id="toast-container" class="toast-container"></div>
 
-  <script type="module" src="/i18n-init.js?v=20261215-views"></script>
-  <script type="module" src="/app.js?v=20261215-views"></script>
+  <script type="module" src="/i18n-init.js?v=20261222-ui"></script>
+  <script type="module" src="/app.js?v=20261222-ui"></script>
 </body>
 </html>
