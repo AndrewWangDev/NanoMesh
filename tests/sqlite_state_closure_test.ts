@@ -5377,9 +5377,16 @@ async function verifyWave1ClosureRegressions(
   const failBatchEnv: Env = {
     ...env,
     DB: {
-      prepare: env.DB.prepare.bind(env.DB),
-      batch: async () => {
-        throw new Error("Simulated D1 CAS batch outage");
+      prepare(sql: string) {
+        const stmt: any = env.DB.prepare(sql);
+        stmt._isWrite = !/^\s*SELECT\b/i.test(sql);
+        return stmt;
+      },
+      batch: async (stmts: any[]) => {
+        if (stmts.some((s) => s?._isWrite)) {
+          throw new Error("Simulated D1 CAS batch outage");
+        }
+        return env.DB.batch(stmts);
       }
     } as unknown as D1Database
   };
@@ -8861,8 +8868,85 @@ async function verifyBatch3RuntimeClosureRegressions(
     .get(b3User, sessGap, "doc_gap_next") as { introduced_round: number };
   assert.equal(gapAssetRow.introduced_round, 6);
 
+  // Batching regression: GET /api/session/:id/state?history_media=1 must execute all state + history-media reads in ONE DB.batch() roundtrip
+  // (total 2 D1 RPCs: 1 for getSession users lookup + 1 DB.batch of 6 read queries), never transferring in_memory_text in public JSON.
+  db.prepare(
+    "UPDATE session_assets SET in_memory_text = ? WHERE user_id = ? AND session_id = ? AND asset_id = ?"
+  ).run("INLINE_DOC_SECRET_BODY_42", b3User, sessGap, "doc_gap_next");
+  let singleQueryCalls = 0;
+  let batchCalls = 0;
+  let batchStmtCount = 0;
+  const countingDb = {
+    prepare(sql: string) {
+      const inner = (env.DB as any).prepare(sql);
+      const wrapStmt = (st: any) => ({
+        bind(...args: any[]) {
+          return wrapStmt(st.bind(...args));
+        },
+        first(...args: any[]) {
+          singleQueryCalls++;
+          return st.first(...args);
+        },
+        all(...args: any[]) {
+          singleQueryCalls++;
+          return st.all(...args);
+        },
+        run(...args: any[]) {
+          singleQueryCalls++;
+          return st.run(...args);
+        },
+        _raw: st
+      });
+      return wrapStmt(inner);
+    },
+    async batch(stmts: any[]) {
+      batchCalls++;
+      batchStmtCount += stmts.length;
+      return (env.DB as any).batch(stmts.map((s) => s._raw || s));
+    }
+  } as unknown as D1Database;
+  const stateBatchRes = await handleGetSessionState(
+    new Request(`https://nanomesh.local/api/session/${sessGap}/state?history_media=1`, {
+      headers: { Cookie: `session=${b3Token}` }
+    }),
+    { ...env, DB: countingDb },
+    sessGap
+  );
+  assert.equal(stateBatchRes.status, 200);
+  assert.equal(
+    singleQueryCalls,
+    1,
+    "Only getSession() users lookup should run as a standalone D1 query during /state?history_media=1"
+  );
+  assert.equal(
+    batchCalls,
+    1,
+    "All session state + history_media reads must collapse into a single DB.batch() roundtrip"
+  );
+  assert.equal(batchStmtCount, 6, "Single DB.batch() should bundle all 6 read-only SELECTs");
+  const stateBatchBody: any = await stateBatchRes.json();
+  const docEntry = (stateBatchBody.session_asset_ledger || []).find(
+    (a: any) => a.asset_id === "doc_gap_next"
+  );
+  assert.ok(docEntry, "Committed document asset must appear in public ledger");
+  assert.equal(
+    docEntry.has_text_body,
+    true,
+    "has_text_body must stay true when in_memory_text exists in D1"
+  );
+  assert.equal(
+    docEntry.in_memory_text,
+    undefined,
+    "Public /state response must never expose raw in_memory_text"
+  );
+  assert.ok(
+    stateBatchBody.history_generated_asset_ids_by_run &&
+      typeof stateBatchBody.history_generated_asset_ids_by_run === "object",
+    "history_generated_asset_ids_by_run must be populated from the batched dag_run_plans read"
+  );
+
   console.log(
-    "  ✓ Batch 3 & Round-Index SQLite Closure Regressions (Per-Run Revision Media Isolation, /commit & /commit-retry Run-Scoped Media IDs, Server-Verified Browser Standby Failover Receipt & Frozen Plan Immutability, Cloud Takeover was_failover, Authoritative Round Index Continuity & Legacy Gap Fallback): PASSED"
+    "  ✓ Batch 3 & Round-Index SQLite Closure Regressions (Per-Run Revision Media Isolation, /commit & /commit-retry Run-Scoped Media IDs, Server-Verified Browser Standby Failover Receipt & Frozen Plan Immutability, Cloud Takeover was_failover, Authoritative Round Index Continuity, Legacy Gap Fallback & Batched /state Read): PASSED"
   );
 }
 

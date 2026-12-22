@@ -893,28 +893,139 @@ export async function ensureActiveSessionState(
  * Loads the server-authoritative Git tree, asset ledger, and scoped L1 perceptual cache.
  * Fail-closed on DB errors or tombstoned (deleted) sessions.
  */
-export async function loadAuthoritativeSessionState(
+type HistoryGeneratedAssetPlanRow = {
+  run_id: string;
+  base_commit_id: string | null;
+  expected_base_revision: number | null;
+  asset_ids: string | null;
+  tail_media: string | null;
+  handover_media: string | null;
+};
+
+function prepareHistoryGeneratedAssetIdsQuery(env: Env, userId: string, sessionId: string) {
+  return env.DB.prepare(
+    `SELECT run_id,
+            base_commit_id,
+            expected_base_revision,
+            CASE WHEN json_valid(tail_result_json) THEN json_extract(tail_result_json, '$.generatedAssetIds') END AS asset_ids,
+            CASE WHEN json_valid(tail_result_json) THEN json_extract(tail_result_json, '$.generatedMedia') END AS tail_media,
+            CASE WHEN json_valid(step_outputs_json) THEN json_extract(step_outputs_json, ?) END AS handover_media
+     FROM dag_run_plans WHERE user_id = ? AND session_id = ? AND commit_state = 'COMMITTED'`
+  ).bind(`$.${HANDOVER_KEY_MEDIA}`, userId, sessionId);
+}
+
+function buildHistoryGeneratedAssetIds(
+  snapshot: AuthoritativeSessionSnapshot,
+  planRows: HistoryGeneratedAssetPlanRow[]
+): Record<string, string[]> {
+  const permittedIds = new Set(
+    snapshot.session_asset_ledger
+      .filter((asset) => asset.origin === "generated")
+      .map((asset) => asset.asset_id)
+  );
+  const result = new Map<string, string[]>();
+  const seenPlanRunIds = new Set<string>();
+  const mediaIds = (json: string | null): string[] => {
+    const media = safeJsonParse<MediaArtifact[]>(json, []);
+    return Array.isArray(media)
+      ? media
+          .map((asset) => asset?.asset_id)
+          .filter((id): id is string => typeof id === "string" && id.length > 0)
+      : [];
+  };
+  for (const row of planRows) {
+    seenPlanRunIds.add(row.run_id);
+    const saved = safeJsonParse<string[] | null>(row.asset_ids, null);
+    if (Array.isArray(saved)) {
+      const ids = [
+        ...new Set(saved.filter((id) => typeof id === "string" && permittedIds.has(id)))
+      ];
+      result.set(row.run_id, ids);
+      continue;
+    }
+
+    // Legacy row without explicit generatedAssetIds: prefer this run's own tail/handover media first.
+    const ownMedia = [...mediaIds(row.tail_media), ...mediaIds(row.handover_media)];
+    const runCommitId = row.base_commit_id || row.run_id;
+    const runRevision = row.base_commit_id ? Number(row.expected_base_revision || 1) + 1 : 1;
+    const matchedCommit = snapshot.commits[runCommitId];
+    const commitMatchesRunRevision =
+      !!matchedCommit && Number(matchedCommit.revision || 1) === runRevision;
+
+    const candidates = [
+      ...ownMedia,
+      ...(commitMatchesRunRevision ? matchedCommit.generated_asset_ids || [] : [])
+    ];
+    const ids = [...new Set(candidates.filter((id) => permittedIds.has(id)))];
+    if (ids.length > 0 || commitMatchesRunRevision) {
+      result.set(row.run_id, ids);
+    }
+  }
+  for (const commit of Object.values(snapshot.commits)) {
+    if (result.has(commit.commit_id) || seenPlanRunIds.has(commit.commit_id)) continue;
+    // Only backfill commit-level media when no plan row exists and commit is still at revision 1.
+    if (Number(commit.revision || 1) !== 1) continue;
+    const ids = (commit.generated_asset_ids || []).filter((id) => permittedIds.has(id));
+    if (ids.length) result.set(commit.commit_id, ids);
+  }
+  return Object.fromEntries(result);
+}
+
+async function loadAuthoritativeSessionStateInternal(
   env: Env,
   userId: string,
   sessionId: string,
-  lookupPendingRunId?: string
-): Promise<AuthoritativeSessionSnapshot> {
+  options?: {
+    lookupPendingRunId?: string;
+    includeInlineDocumentText?: boolean;
+    includeHistoryMedia?: boolean;
+  }
+): Promise<{
+  snapshot: AuthoritativeSessionSnapshot;
+  historyMedia?: Record<string, string[]>;
+  assetHasInlineText: Set<string>;
+}> {
   if (!env?.DB || !sessionId || !userId) {
     throw new StorageUnavailableError();
   }
+  const includeInlineDocumentText = options?.includeInlineDocumentText !== false;
+  const includeHistoryMedia = Boolean(options?.includeHistoryMedia);
+  const lookupPendingRunId = options?.lookupPendingRunId;
 
-  const stateRow = await env.DB.prepare(
-    "SELECT active_branch_id, version, deleted_at, active_run_id, occupancy_phase, lock_expires_at FROM chat_session_states WHERE user_id = ? AND session_id = ?"
-  )
-    .bind(userId, sessionId)
-    .first<{
-      active_branch_id: string;
-      version: number;
-      deleted_at: string | null;
-      active_run_id?: string | null;
-      occupancy_phase?: string | null;
-      lock_expires_at?: string | null;
-    }>();
+  const assetSelectSql = includeInlineDocumentText
+    ? "SELECT * FROM session_assets WHERE user_id = ? AND session_id = ? AND status = 'COMMITTED' ORDER BY introduced_round ASC, created_at ASC"
+    : "SELECT asset_id, filename, modality, mime_type, file_size, introduced_round, commit_id, branch_id, r2_key, text_r2_key, source_digest, origin, status, summary_snippet, CASE WHEN in_memory_text IS NOT NULL AND in_memory_text != '' THEN 1 ELSE 0 END AS has_inline_text FROM session_assets WHERE user_id = ? AND session_id = ? AND status = 'COMMITTED' ORDER BY introduced_round ASC, created_at ASC";
+
+  const statements = [
+    env.DB.prepare(
+      "SELECT active_branch_id, version, deleted_at, active_run_id, occupancy_phase, lock_expires_at FROM chat_session_states WHERE user_id = ? AND session_id = ?"
+    ).bind(userId, sessionId),
+    env.DB.prepare("SELECT * FROM session_branches WHERE user_id = ? AND session_id = ?").bind(
+      userId,
+      sessionId
+    ),
+    env.DB.prepare(
+      "SELECT * FROM session_commits WHERE user_id = ? AND session_id = ? ORDER BY round_index ASC, created_at ASC"
+    ).bind(userId, sessionId),
+    env.DB.prepare(assetSelectSql).bind(userId, sessionId),
+    env.DB.prepare(
+      "SELECT * FROM asset_perceptual_cache WHERE user_id = ? AND session_id = ? ORDER BY updated_at DESC"
+    ).bind(userId, sessionId)
+  ];
+  if (includeHistoryMedia) {
+    statements.push(prepareHistoryGeneratedAssetIdsQuery(env, userId, sessionId));
+  }
+
+  // Execute all read-only session state queries in a single D1 batch roundtrip (and single SQLite snapshot).
+  const batchResults = await env.DB.batch<any>(statements);
+  const stateRow = (batchResults[0]?.results?.[0] ?? null) as {
+    active_branch_id: string;
+    version: number;
+    deleted_at: string | null;
+    active_run_id?: string | null;
+    occupancy_phase?: string | null;
+    lock_expires_at?: string | null;
+  } | null;
 
   if (stateRow?.deleted_at) {
     throw new SessionDeletedError();
@@ -954,29 +1065,13 @@ export async function loadAuthoritativeSessionState(
     }
   }
 
-  const branchRows = await env.DB.prepare(
-    "SELECT * FROM session_branches WHERE user_id = ? AND session_id = ?"
-  )
-    .bind(userId, sessionId)
-    .all<any>();
-
-  const commitRows = await env.DB.prepare(
-    "SELECT * FROM session_commits WHERE user_id = ? AND session_id = ? ORDER BY round_index ASC, created_at ASC"
-  )
-    .bind(userId, sessionId)
-    .all<any>();
-
-  const assetRows = await env.DB.prepare(
-    "SELECT * FROM session_assets WHERE user_id = ? AND session_id = ? ORDER BY introduced_round ASC, created_at ASC"
-  )
-    .bind(userId, sessionId)
-    .all<any>();
-
-  const cacheRows = await env.DB.prepare(
-    "SELECT * FROM asset_perceptual_cache WHERE user_id = ? AND session_id = ? ORDER BY updated_at DESC"
-  )
-    .bind(userId, sessionId)
-    .all<any>();
+  const branchRows = batchResults[1] || { results: [] };
+  const commitRows = batchResults[2] || { results: [] };
+  const assetRows = batchResults[3] || { results: [] };
+  const cacheRows = batchResults[4] || { results: [] };
+  const historyPlanRows = includeHistoryMedia
+    ? ((batchResults[5]?.results || []) as HistoryGeneratedAssetPlanRow[])
+    : [];
 
   const branches: Record<string, AuthoritativeBranchSummary> = {};
   const branchCatalog: AuthoritativeBranchSummary[] = [];
@@ -1052,10 +1147,17 @@ export async function loadAuthoritativeSessionState(
 
   const sessionAssetLedger: SessionAssetLedgerItem[] = [];
   const committedR2Keys = new Set<string>();
+  const assetHasInlineText = new Set<string>();
   for (const a of assetRows.results || []) {
     if (a.status !== "COMMITTED") continue;
     if (a.r2_key) committedR2Keys.add(a.r2_key);
     if (a.text_r2_key) committedR2Keys.add(a.text_r2_key);
+    if (
+      (typeof a.in_memory_text === "string" && a.in_memory_text.length > 0) ||
+      Number(a.has_inline_text) === 1
+    ) {
+      assetHasInlineText.add(a.asset_id);
+    }
     const cachedHit = a.source_digest ? objectiveByDigest.get(a.source_digest) : undefined;
     sessionAssetLedger.push({
       asset_id: a.asset_id,
@@ -1068,7 +1170,10 @@ export async function loadAuthoritativeSessionState(
       branch_id: a.branch_id || activeBranchId,
       r2_key: a.r2_key || undefined,
       text_r2_key: a.text_r2_key || undefined,
-      in_memory_text: typeof a.in_memory_text === "string" ? a.in_memory_text : undefined,
+      in_memory_text:
+        includeInlineDocumentText && typeof a.in_memory_text === "string"
+          ? a.in_memory_text
+          : undefined,
       source_digest: a.source_digest || a.r2_key || a.asset_id,
       origin: (a.origin || "upload") as any,
       summary_snippet: cachedHit?.summary_snippet || a.summary_snippet || "",
@@ -1076,7 +1181,7 @@ export async function loadAuthoritativeSessionState(
     });
   }
 
-  return {
+  const snapshot: AuthoritativeSessionSnapshot = {
     session_id: sessionId,
     active_branch_id: activeBranchId,
     version,
@@ -1092,19 +1197,44 @@ export async function loadAuthoritativeSessionState(
     perceptual_cache: perceptualCache,
     committed_r2_keys: committedR2Keys
   };
+
+  return {
+    snapshot,
+    historyMedia: includeHistoryMedia
+      ? buildHistoryGeneratedAssetIds(snapshot, historyPlanRows)
+      : undefined,
+    assetHasInlineText
+  };
+}
+
+export async function loadAuthoritativeSessionState(
+  env: Env,
+  userId: string,
+  sessionId: string,
+  lookupPendingRunId?: string
+): Promise<AuthoritativeSessionSnapshot> {
+  const { snapshot } = await loadAuthoritativeSessionStateInternal(env, userId, sessionId, {
+    lookupPendingRunId,
+    includeInlineDocumentText: true,
+    includeHistoryMedia: false
+  });
+  return snapshot;
 }
 
 /**
  * Strips heavy inline document text from public /state HTTP JSON responses to minimize payload size.
  */
-export function buildPublicSessionSnapshot(snapshot: AuthoritativeSessionSnapshot) {
+export function buildPublicSessionSnapshot(
+  snapshot: AuthoritativeSessionSnapshot,
+  assetHasInlineText?: Set<string>
+) {
   return {
     ...snapshot,
     committed_r2_keys: Array.from(snapshot.committed_r2_keys),
     session_asset_ledger: snapshot.session_asset_ledger.map(
       ({ in_memory_text, text_r2_key: _tr2, ...rest }) => ({
         ...rest,
-        has_text_body: !!(in_memory_text || _tr2)
+        has_text_body: !!(in_memory_text || _tr2 || assetHasInlineText?.has(rest.asset_id))
       })
     )
   };
@@ -3735,76 +3865,12 @@ export async function loadHistoryGeneratedAssetIds(
   userId: string,
   snapshot: AuthoritativeSessionSnapshot
 ): Promise<Record<string, string[]>> {
-  const permittedIds = new Set(
-    snapshot.session_asset_ledger
-      .filter((asset) => asset.origin === "generated")
-      .map((asset) => asset.asset_id)
-  );
-
-  const rows = await env.DB.prepare(
-    `SELECT run_id,
-            base_commit_id,
-            expected_base_revision,
-            CASE WHEN json_valid(tail_result_json) THEN json_extract(tail_result_json, '$.generatedAssetIds') END AS asset_ids,
-            CASE WHEN json_valid(tail_result_json) THEN json_extract(tail_result_json, '$.generatedMedia') END AS tail_media,
-            CASE WHEN json_valid(step_outputs_json) THEN json_extract(step_outputs_json, ?) END AS handover_media
-     FROM dag_run_plans WHERE user_id = ? AND session_id = ? AND commit_state = 'COMMITTED'`
-  )
-    .bind(`$.${HANDOVER_KEY_MEDIA}`, userId, snapshot.session_id)
-    .all<{
-      run_id: string;
-      base_commit_id: string | null;
-      expected_base_revision: number | null;
-      asset_ids: string | null;
-      tail_media: string | null;
-      handover_media: string | null;
-    }>();
-  const result = new Map<string, string[]>();
-  const seenPlanRunIds = new Set<string>();
-  const mediaIds = (json: string | null): string[] => {
-    const media = safeJsonParse<MediaArtifact[]>(json, []);
-    return Array.isArray(media)
-      ? media
-          .map((asset) => asset?.asset_id)
-          .filter((id): id is string => typeof id === "string" && id.length > 0)
-      : [];
-  };
-  for (const row of rows.results || []) {
-    seenPlanRunIds.add(row.run_id);
-    const saved = safeJsonParse<string[] | null>(row.asset_ids, null);
-    if (Array.isArray(saved)) {
-      const ids = [
-        ...new Set(saved.filter((id) => typeof id === "string" && permittedIds.has(id)))
-      ];
-      result.set(row.run_id, ids);
-      continue;
-    }
-
-    // Legacy row without explicit generatedAssetIds: prefer this run's own tail/handover media first.
-    const ownMedia = [...mediaIds(row.tail_media), ...mediaIds(row.handover_media)];
-    const runCommitId = row.base_commit_id || row.run_id;
-    const runRevision = row.base_commit_id ? Number(row.expected_base_revision || 1) + 1 : 1;
-    const matchedCommit = snapshot.commits[runCommitId];
-    const commitMatchesRunRevision =
-      !!matchedCommit && Number(matchedCommit.revision || 1) === runRevision;
-
-    const candidates = [
-      ...ownMedia,
-      ...(commitMatchesRunRevision ? matchedCommit.generated_asset_ids || [] : [])
-    ];
-    const ids = [...new Set(candidates.filter((id) => permittedIds.has(id)))];
-    if (ids.length > 0 || commitMatchesRunRevision) {
-      result.set(row.run_id, ids);
-    }
-  }
-  for (const commit of Object.values(snapshot.commits)) {
-    if (result.has(commit.commit_id) || seenPlanRunIds.has(commit.commit_id)) continue;
-    // Only backfill commit-level media when no plan row exists and commit is still at revision 1.
-    if (Number(commit.revision || 1) !== 1) continue;
-    const ids = (commit.generated_asset_ids || []).filter((id) => permittedIds.has(id));
-    if (ids.length) result.set(commit.commit_id, ids);
-  }
-  return Object.fromEntries(result);
+  const rows = await prepareHistoryGeneratedAssetIdsQuery(
+    env,
+    userId,
+    snapshot.session_id
+  ).all<HistoryGeneratedAssetPlanRow>();
+  return buildHistoryGeneratedAssetIds(snapshot, rows.results || []);
 }
 
 export async function handleGetSessionRunResult(
@@ -3942,14 +4008,15 @@ export async function handleGetSessionState(
     });
   }
   try {
-    const snapshot = await loadAuthoritativeSessionState(env, session.userId, cleanId);
-    const historyMedia =
-      new URL(request.url).searchParams.get("history_media") === "1"
-        ? await loadHistoryGeneratedAssetIds(env, session.userId, snapshot)
-        : undefined;
+    const includeHistoryMedia = new URL(request.url).searchParams.get("history_media") === "1";
+    const { snapshot, historyMedia, assetHasInlineText } =
+      await loadAuthoritativeSessionStateInternal(env, session.userId, cleanId, {
+        includeInlineDocumentText: false,
+        includeHistoryMedia
+      });
     return new Response(
       JSON.stringify({
-        ...buildPublicSessionSnapshot(snapshot),
+        ...buildPublicSessionSnapshot(snapshot, assetHasInlineText),
         ...(historyMedia ? { history_generated_asset_ids_by_run: historyMedia } : {})
       }),
       {

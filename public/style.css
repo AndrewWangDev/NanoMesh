@@ -3022,6 +3022,20 @@ button.legal-nav-link {
   border-color: rgba(99, 102, 241, 0.5);
   box-shadow: inset 0 0 10px rgba(99, 102, 241, 0.12);
 }
+.history-trace-card.is-opening {
+  background: rgba(99, 102, 241, 0.14);
+  border-color: rgba(99, 102, 241, 0.6);
+  box-shadow: inset 0 0 12px rgba(99, 102, 241, 0.15);
+}
+.history-trace-card.is-opening .trace-dot {
+  width: 11px;
+  height: 11px;
+  background: transparent;
+  box-shadow: none;
+  border: 2px solid rgba(129, 140, 248, 0.3);
+  border-top-color: var(--accent-color, #6366f1);
+  animation: spinStep 0.7s linear infinite;
+}
 .history-trace-card:hover {
   background: rgba(255, 255, 255, 0.07);
   border-color: rgba(99, 102, 241, 0.4);
@@ -3037,6 +3051,10 @@ button.legal-nav-link {
 [data-theme='light'] .history-trace-card.is-active {
   background: #e0e7ff;
   border-color: #a5b4fc;
+}
+[data-theme='light'] .history-trace-card.is-opening {
+  background: #e0e7ff;
+  border-color: #818cf8;
 }
 [data-theme='light'] .history-trace-card:hover {
   background: #f1f5f9;

@@ -7951,7 +7951,7 @@ async function runUnitTests() {
   );
 
   // P1-1: Cache-busting ?v= version synchronization across HTML & Worker entries
-  const appAssetVersion = "20261222-ui";
+  const appAssetVersion = "20261222-ui3";
   const unchangedBrowserDepVersion = "20261203-browser3";
   const indexHtmlSrc = fs.readFileSync(path.join(process.cwd(), "public/index.html"), "utf8");
   const loginHtmlSrc = fs.readFileSync(path.join(process.cwd(), "public/login.html"), "utf8");

@@ -3,29 +3,29 @@ import {
   t, setLocale, getLocale, 
   getCompactRoleName, getCompactModelName, 
   getCompactIntentName, getCompactArbitrationText, formatMeasuredDuration
-} from './i18n.js?v=20261222-ui';
-import { createWorkspaceView } from './workspace-view.js?v=20261222-ui';
+} from './i18n.js?v=20261222-ui3';
+import { createWorkspaceView } from './workspace-view.js?v=20261222-ui3';
 import {
   buildDagEdgeModel,
   projectDagEdgesToVisible,
   formatEdgeLabelSummary,
   formatEdgeTooltipSummary,
   computeEdgeLabelPlacement
-} from './dag-edges.js?v=20261222-ui';
+} from './dag-edges.js?v=20261222-ui3';
 import {
   isHistoryRoundFailed,
   createSessionHistoryCache,
   mergeRoundsIntoHistoryCache,
   resolveCommitHistoryRuns,
   resolveAssetOriginCommit
-} from './history-dag.js?v=20261222-ui';
+} from './history-dag.js?v=20261222-ui3';
 import {
   computeSessionAssetPrefixes,
   resolveAuthorizedAssetUrl,
   buildSessionAssetCatalog,
   computeSurfaceAssetHits,
   collectNodeAssetSummary
-} from './asset-inspector.js?v=20261222-ui';
+} from './asset-inspector.js?v=20261222-ui3';
 
 function localToast(message, type = 'error') {
   const container = document.getElementById('toast-container');
@@ -1557,6 +1557,8 @@ document.addEventListener('DOMContentLoaded', () => {
     window.historyAccountId = null;
     historyFetchSeq++;
     historyFetchInFlight = null;
+    historySelection = null;
+    clearHistoryOpeningTarget();
     historyRecoverySeq++;
     _historyRecoveryState = null;
     restoredLegacyConfirmedTurns = 0;
@@ -2801,7 +2803,10 @@ document.addEventListener('DOMContentLoaded', () => {
     const effectiveLocked = !!isLocked || !!isAwaitingCommitResolution || isAwaitingRunResult || cancellingDownload;
     isWorkflowExecuting = !!isLocked || isAwaitingRunResult || cancellingDownload;
     window.isWorkflowExecuting = effectiveLocked;
-    if (effectiveLocked) historySelection = null;
+    if (effectiveLocked) {
+      historySelection = null;
+      if (typeof clearHistoryOpeningTarget === 'function') clearHistoryOpeningTarget();
+    }
     updateHistoryNavigation();
     const macroCapsuleBtn = document.getElementById('macro-capsule-btn');
     const macroDropdown = document.getElementById('macro-dropdown');
@@ -3542,8 +3547,35 @@ document.addEventListener('DOMContentLoaded', () => {
 
   // Closing the drawer cancels navigation, not a pending commit or a page read.
   let historySelection = null;
+  let historyOpeningTarget = null;
   let historyRecoverySeq = 0;
   let _historyRecoveryState = null;
+
+  function syncHistoryOpeningCardUI() {
+    if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') return;
+    const active =
+      historyOpeningTarget &&
+      historyOpeningTarget.selection === historySelection &&
+      historyOpeningTarget.accountId === window.historyAccountId
+        ? historyOpeningTarget
+        : null;
+    const cards = document.querySelectorAll('#history-drawer-cards .history-trace-card');
+    cards.forEach(card => {
+      const isOpening = Boolean(active && card.dataset.sessionId && card.dataset.sessionId === active.sessionId);
+      card.classList.toggle('is-opening', isOpening);
+      const openBtn = card.querySelector('.trace-open-btn');
+      if (openBtn) {
+        if (isOpening) openBtn.setAttribute('aria-busy', 'true');
+        else openBtn.removeAttribute('aria-busy');
+      }
+    });
+  }
+
+  function clearHistoryOpeningTarget(expectedSelection = null) {
+    if (expectedSelection && historyOpeningTarget?.selection !== expectedSelection) return;
+    historyOpeningTarget = null;
+    syncHistoryOpeningCardUI();
+  }
 
   function historyRecoveryTextKey(status) {
     if (status === 'deleted') return 'history.session_deleted';
@@ -3706,6 +3738,15 @@ document.addEventListener('DOMContentLoaded', () => {
     if (window.isWorkflowExecuting || (typeof isAwaitingCommitResolution !== 'undefined' && isAwaitingCommitResolution)) return;
     const accountId = window.historyAccountId;
     const sessionId = record.sessionId || record.id;
+    // Deduplicate rapid/repeated clicks on the same session while its load is already in flight.
+    if (
+      historyOpeningTarget &&
+      historyOpeningTarget.accountId === accountId &&
+      historyOpeningTarget.sessionId === sessionId &&
+      historyOpeningTarget.selection === historySelection
+    ) {
+      return historyOpeningTarget.promise;
+    }
     const selection = { accountId, sessionId };
     historySelection = selection;
     const attemptToken = ++historyRecoverySeq;
@@ -3719,86 +3760,97 @@ document.addEventListener('DOMContentLoaded', () => {
       previousSessionId === window.chatSessionId &&
       !window.isWorkflowExecuting &&
       !(typeof isAwaitingCommitResolution !== 'undefined' && isAwaitingCommitResolution);
-    const [pageRes, stateRes] = await Promise.all([
-      fetchHistoryPageResult(accountId, sessionId),
-      fetchSessionStateSnapshot(sessionId)
-    ]);
-    if (!current()) return;
 
-    const isDeleted = stateRes.status === 410 || stateRes.error === 'session_deleted' || pageRes.status === 410;
-    const isUnauthorized = !isDeleted && (
-      stateRes.status === 401 || stateRes.status === 403 ||
-      pageRes.status === 401 || pageRes.status === 403
-    );
-    if (isDeleted) {
-      localToast(t('history.session_deleted'), 'warning');
-      removeDeletedSessionFromLocalHistory(accountId, sessionId);
-      return;
-    }
-    if (isUnauthorized) {
-      localToast(t('history.access_denied'), 'warning');
-      return;
-    }
+    const run = (async () => {
+      try {
+        const [pageRes, stateRes] = await Promise.all([
+          fetchHistoryPageResult(accountId, sessionId),
+          fetchSessionStateSnapshot(sessionId)
+        ]);
+        if (!current()) return;
 
-    const page = pageRes.ok ? pageRes.page : null;
-    const snapshot = stateRes.ok ? stateRes.data : null;
-    const pending = readPendingHistoryRuns(accountId, sessionId);
-    const cachedCloud = pending.filter(item => item.conflictingCloudRound).map(item => item.conflictingCloudRound);
-    const cloudRounds = [...(Array.isArray(page?.rounds) ? page.rounds : []), ...cachedCloud];
-    let rounds = mergeHistoryRounds(page?.rounds, [...cachedCloud, ...(record.rounds || []), ...pending.map(item => item.round)]);
-    const head = historyHead(snapshot);
-    let runResultOk = true;
-    // Only revision 1 has a known run ID when its display record is missing.
-    if (head?.revision === 1 && !rounds.some(r => r.runId === head.id)) {
-      const runRes = await fetchCommittedRunResultSnapshot(sessionId, head.id);
-      if (!current()) return;
-      if (runRes.status === 410 || runRes.error === 'session_deleted') {
-        localToast(t('history.session_deleted'), 'warning');
-        removeDeletedSessionFromLocalHistory(accountId, sessionId);
-        return;
-      }
-      if (!runRes.ok) {
-        runResultOk = false;
-      } else {
-        const result = runRes.data;
-        if (result?.status === 'committed' && result.run_id === head.id &&
-            result.base_run_id === head.id && result.revision === 1 && typeof result.final_output === 'string') {
-          rounds = mergeHistoryRounds(rounds, [{
-            runId: result.run_id, baseRunId: head.id, revision: 1, roundIndex: result.round_index,
-            userPrompt: result.user_prompt ?? head.commit?.user_prompt ?? '',
-            assistantOutput: sanitizePromptLeakage(result.final_output),
-            generatedImageIds: (result.generated_media || []).filter(a => a.modality === 'image').map(a => a.asset_id),
-            nodes: []
-          }]);
+        const isDeleted = stateRes.status === 410 || stateRes.error === 'session_deleted' || pageRes.status === 410;
+        const isUnauthorized = !isDeleted && (
+          stateRes.status === 401 || stateRes.status === 403 ||
+          pageRes.status === 401 || pageRes.status === 403
+        );
+        if (isDeleted) {
+          localToast(t('history.session_deleted'), 'warning');
+          removeDeletedSessionFromLocalHistory(accountId, sessionId);
+          return;
         }
+        if (isUnauthorized) {
+          localToast(t('history.access_denied'), 'warning');
+          return;
+        }
+
+        const page = pageRes.ok ? pageRes.page : null;
+        const snapshot = stateRes.ok ? stateRes.data : null;
+        const pending = readPendingHistoryRuns(accountId, sessionId);
+        const cachedCloud = pending.filter(item => item.conflictingCloudRound).map(item => item.conflictingCloudRound);
+        const cloudRounds = [...(Array.isArray(page?.rounds) ? page.rounds : []), ...cachedCloud];
+        let rounds = mergeHistoryRounds(page?.rounds, [...cachedCloud, ...(record.rounds || []), ...pending.map(item => item.round)]);
+        const head = historyHead(snapshot);
+        let runResultOk = true;
+        // Only revision 1 has a known run ID when its display record is missing.
+        if (head?.revision === 1 && !rounds.some(r => r.runId === head.id)) {
+          const runRes = await fetchCommittedRunResultSnapshot(sessionId, head.id);
+          if (!current()) return;
+          if (runRes.status === 410 || runRes.error === 'session_deleted') {
+            localToast(t('history.session_deleted'), 'warning');
+            removeDeletedSessionFromLocalHistory(accountId, sessionId);
+            return;
+          }
+          if (!runRes.ok) {
+            runResultOk = false;
+          } else {
+            const result = runRes.data;
+            if (result?.status === 'committed' && result.run_id === head.id &&
+                result.base_run_id === head.id && result.revision === 1 && typeof result.final_output === 'string') {
+              rounds = mergeHistoryRounds(rounds, [{
+                runId: result.run_id, baseRunId: head.id, revision: 1, roundIndex: result.round_index,
+                userPrompt: result.user_prompt ?? head.commit?.user_prompt ?? '',
+                assistantOutput: sanitizePromptLeakage(result.final_output),
+                generatedImageIds: (result.generated_media || []).filter(a => a.modality === 'image').map(a => a.asset_id),
+                nodes: []
+              }]);
+            }
+          }
+        }
+        const recoveryStatus = (pageRes.ok && stateRes.ok && runResultOk)
+          ? 'complete'
+          : (!pageRes.ok && !stateRes.ok)
+            ? 'both_failed'
+            : (!stateRes.ok ? 'state_failed' : 'page_failed');
+        const recoveryState = {
+          accountId,
+          sessionId,
+          status: recoveryStatus,
+          pageOk: pageRes.ok,
+          stateOk: stateRes.ok,
+          runResultOk,
+          recordMeta: { ...record, id: record.id || sessionId, sessionId },
+          lastLoadedPage: pageRes.ok ? { rounds: [...page.rounds], nextBefore: page.nextBefore ?? null } : null,
+          lastLoadedSnapshot: stateRes.ok ? snapshot : null
+        };
+        historyOpenRequest++;
+        restoreConversationFromHistory(
+          { ...record, rounds },
+          snapshot,
+          pageRes.ok ? page.nextBefore : false,
+          pending,
+          cloudRounds,
+          { recoveryState }
+        );
+        renderPendingHistoryBanners(accountId, sessionId, pending);
+      } finally {
+        clearHistoryOpeningTarget(selection);
       }
-    }
-    const recoveryStatus = (pageRes.ok && stateRes.ok && runResultOk)
-      ? 'complete'
-      : (!pageRes.ok && !stateRes.ok)
-        ? 'both_failed'
-        : (!stateRes.ok ? 'state_failed' : 'page_failed');
-    const recoveryState = {
-      accountId,
-      sessionId,
-      status: recoveryStatus,
-      pageOk: pageRes.ok,
-      stateOk: stateRes.ok,
-      runResultOk,
-      recordMeta: { ...record, id: record.id || sessionId, sessionId },
-      lastLoadedPage: pageRes.ok ? { rounds: [...page.rounds], nextBefore: page.nextBefore ?? null } : null,
-      lastLoadedSnapshot: stateRes.ok ? snapshot : null
-    };
-    historyOpenRequest++;
-    restoreConversationFromHistory(
-      { ...record, rounds },
-      snapshot,
-      pageRes.ok ? page.nextBefore : false,
-      pending,
-      cloudRounds,
-      { recoveryState }
-    );
-    renderPendingHistoryBanners(accountId, sessionId, pending);
+    })();
+
+    historyOpeningTarget = { accountId, sessionId, selection, promise: run };
+    syncHistoryOpeningCardUI();
+    return run;
   }
 
   async function retryHistorySessionRecovery(record, container, button) {
@@ -3811,6 +3863,7 @@ document.addEventListener('DOMContentLoaded', () => {
     if (container && container.isConnected === false) return;
 
     historySelection = null;
+    clearHistoryOpeningTarget();
     const attemptToken = ++historyRecoverySeq;
     const requestId = historyOpenRequest;
     const current = () =>
@@ -4128,7 +4181,10 @@ document.addEventListener('DOMContentLoaded', () => {
       return;
     }
     const selection = open ? { accountId, sessionId } : null;
-    if (open) historySelection = selection;
+    if (open) {
+      historySelection = selection;
+      clearHistoryOpeningTarget();
+    }
     firstRunChecks.set(key, 'loading');
     let status = 'check';
     try {
@@ -4616,7 +4672,10 @@ document.addEventListener('DOMContentLoaded', () => {
             localToast(t('ui.deleting_busy'), 'info');
             return;
           }
-          if (historySelection?.sessionId === targetSessionId) historySelection = null;
+          if (historySelection?.sessionId === targetSessionId) {
+            historySelection = null;
+            clearHistoryOpeningTarget();
+          }
           if (_historyRecoveryState?.sessionId === targetSessionId) historyRecoverySeq++;
           const deleteRes = await syncHistoryItemDelete(targetSessionId);
           if (ref.accountId !== window.historyAccountId) return;
@@ -4627,7 +4686,10 @@ document.addEventListener('DOMContentLoaded', () => {
             return;
           }
           historyUpdates.delete(historyUpdateKey(window.historyAccountId, targetSessionId));
-          if (historySelection?.sessionId === targetSessionId) historySelection = null;
+          if (historySelection?.sessionId === targetSessionId) {
+            historySelection = null;
+            clearHistoryOpeningTarget();
+          }
           const nextHistory = readLocalHistory().filter(x => x.sessionId !== targetSessionId);
           writeLocalHistory(nextHistory);
           if (targetSessionId === window.chatSessionId && !window.isWorkflowExecuting) {
@@ -4828,6 +4890,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
   function closeHistoryDrawer(restoreFocus = false) {
     historySelection = null;
+    clearHistoryOpeningTarget();
     clearActiveHistoryPointer(false);
     deferredHistoryListRender = false;
     const drawer = document.getElementById('history-drawer');
@@ -6232,18 +6295,31 @@ document.addEventListener('DOMContentLoaded', () => {
     };
     historyCardState.set(card, state);
 
-    // Bind handlers ONCE per reused DOM element to prevent listener accumulation across refreshes.
-    openBtn.addEventListener('click', (e) => {
-      e.stopPropagation();
+    const triggerOpenCard = () => {
       closeFixedTraceMenu(false);
       if (window.isWorkflowExecuting) return;
       const curState = historyCardState.get(card);
       if (!curState?.ref) return;
-      historySelection = null;
       const target = resolveHistoryTarget(curState.ref)?.item;
       if (target) {
         void openHistoryConversation(target);
+      } else {
+        historySelection = null;
+        clearHistoryOpeningTarget();
       }
+    };
+
+    // Bind handlers ONCE per reused DOM element to prevent listener accumulation across refreshes.
+    openBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      triggerOpenCard();
+    });
+
+    // Cover minor card padding/gap areas outside interactive child buttons so clicks never silently drop.
+    card.addEventListener('click', (e) => {
+      if (e.target?.closest?.('.trace-open-btn, .trace-more-btn, .retry-history-save')) return;
+      e.stopPropagation();
+      triggerOpenCard();
     });
 
     moreBtn.addEventListener('click', (e) => {
@@ -6276,8 +6352,18 @@ document.addEventListener('DOMContentLoaded', () => {
     const isPinned = Boolean(item.pinned);
     const update = historyUpdates.get(historyUpdateKey(accountId, item.sessionId || item.id));
 
+    const isOpening = Boolean(
+      historyOpeningTarget &&
+      historyOpeningTarget.selection === historySelection &&
+      historyOpeningTarget.accountId === accountId &&
+      item.sessionId &&
+      historyOpeningTarget.sessionId === item.sessionId
+    );
     card.classList.toggle('is-pinned', isPinned);
     card.classList.toggle('is-active', isActive);
+    card.classList.toggle('is-opening', isOpening);
+    if (isOpening) openBtn.setAttribute('aria-busy', 'true');
+    else openBtn.removeAttribute('aria-busy');
     if (card.dataset.traceId !== (item.id || '')) card.dataset.traceId = item.id || '';
     if (card.dataset.sessionId !== (item.sessionId || '')) card.dataset.sessionId = item.sessionId || '';
 
@@ -12297,7 +12383,7 @@ document.addEventListener('DOMContentLoaded', () => {
       }
       window._activeLocalRunnerPromise = new Promise((resolve, reject) => {
         try {
-          const createLocalWorker = () => new Worker('/local-runner.js?v=20261222-ui', { type: 'module' });
+          const createLocalWorker = () => new Worker('/local-runner.js?v=20261222-ui3', { type: 'module' });
           if (!window._localWorker) window._localWorker = createLocalWorker();
           let worker = window._localWorker;
           let generationPayload;

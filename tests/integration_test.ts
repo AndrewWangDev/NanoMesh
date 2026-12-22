@@ -221,6 +221,7 @@ function createMockD1(store: TableStore) {
       let boundArgs: any[] = [];
       const stmt = {
         requiresPreviousChange: sql.includes("changes() = 1"),
+        isReadOnlySelect: /^\s*(SELECT|WITH)\b/i.test(sql),
         bind(...args: any[]) {
           boundArgs = args;
           return stmt;
@@ -2713,14 +2714,18 @@ function createMockD1(store: TableStore) {
       return stmt;
     },
     async batch(statements: any[]) {
-      const results: Array<{ meta: { changes: number } }> = [];
+      const results: Array<{ meta?: { changes: number }; results?: any[] }> = [];
       for (const s of statements) {
         const previous = results[results.length - 1];
-        results.push(
-          s.requiresPreviousChange && previous?.meta.changes !== 1
-            ? { meta: { changes: 0 } }
-            : await s.run()
-        );
+        if (s.isReadOnlySelect) {
+          results.push(await s.all());
+        } else {
+          results.push(
+            s.requiresPreviousChange && previous?.meta?.changes !== 1
+              ? { meta: { changes: 0 } }
+              : await s.run()
+          );
+        }
       }
       return results;
     }
