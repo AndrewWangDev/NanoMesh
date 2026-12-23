@@ -73,6 +73,7 @@ function applySecurityHeaders(res: Response, isAdmin: boolean = false): Response
       "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; " +
       "font-src 'self' https://fonts.gstatic.com; " +
       "img-src 'self' data: blob: https:; " +
+      "media-src 'self' blob:; " +
       "connect-src 'self' https://challenges.cloudflare.com https://huggingface.co https://*.huggingface.co https://*.hf.co https://hf-mirror.com https://cdn.jsdelivr.net https://*.r2.cloudflarestorage.com; " +
       "frame-src https://challenges.cloudflare.com; " +
       "frame-ancestors 'self'; " +

@@ -19,6 +19,20 @@ export function cosineSimilarity(vecA: number[], vecB: number[]): number {
   return denom === 0 ? 0 : dot / denom;
 }
 
+// BGE-M3 returns 1024 dimensions. Ignore malformed and zero vectors.
+export function hasScoringAnchors(models: ModelMetadata[]): boolean {
+  return models.some(
+    (m) =>
+      Array.isArray(m.anchor_embeddings) &&
+      m.anchor_embeddings.some(
+        (v) =>
+          Array.isArray(v) &&
+          v.length === 1024 &&
+          v.every(Number.isFinite) &&
+          v.some((x) => x !== 0)
+      )
+  );
+}
 /**
  * Generate embedding using @cf/baai/bge-m3 via Workers AI
  */
@@ -86,9 +100,9 @@ export async function scoreAndRankRoleModels(
     // 2. Scenario Anchor Similarity (sim)
     // Strictly computed via vector cosine similarity between prompt embedding and model anchor embeddings
     let maxSim = 0.0;
-    if (promptEmbedding && model.anchor_embeddings && model.anchor_embeddings.length > 0) {
+    if (promptEmbedding && Array.isArray(model.anchor_embeddings)) {
       for (const anchorVec of model.anchor_embeddings) {
-        if (Array.isArray(anchorVec) && anchorVec.length > 0) {
+        if (Array.isArray(anchorVec) && anchorVec.length > 0 && anchorVec.every(Number.isFinite)) {
           const sim = cosineSimilarity(promptEmbedding, anchorVec);
           if (sim > maxSim) maxSim = sim;
         }

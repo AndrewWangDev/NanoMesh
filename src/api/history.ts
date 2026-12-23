@@ -47,6 +47,9 @@ async function getRoundContentHash(round: Record<string, any>): Promise<string> 
     generatedImageIds: [
       ...new Set(Array.isArray(round.generatedImageIds) ? round.generatedImageIds : [])
     ].sort(),
+    ...(Array.isArray(round.generatedAudioIds) && round.generatedAudioIds.length
+      ? { generatedAudioIds: [...new Set(round.generatedAudioIds)].sort() }
+      : {}),
     assets: Array.isArray(round.assets)
       ? round.assets.map((asset: any) => ({
           id:

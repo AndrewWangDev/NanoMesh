@@ -76,6 +76,7 @@ export interface AuthoritativeSessionSnapshot {
   deleted: boolean;
   occupancy_phase: "EXECUTING" | "AWAITING_COMMIT" | null;
   active_run_id: string | null;
+  active_client_op_id?: string | null;
   awaiting_commit: {
     run_id: string;
     exec_owner: string;
@@ -998,7 +999,7 @@ async function loadAuthoritativeSessionStateInternal(
 
   const statements = [
     env.DB.prepare(
-      "SELECT active_branch_id, version, deleted_at, active_run_id, occupancy_phase, lock_expires_at FROM chat_session_states WHERE user_id = ? AND session_id = ?"
+      "SELECT active_branch_id, version, deleted_at, active_run_id, active_client_op_id, occupancy_phase, lock_expires_at FROM chat_session_states WHERE user_id = ? AND session_id = ?"
     ).bind(userId, sessionId),
     env.DB.prepare("SELECT * FROM session_branches WHERE user_id = ? AND session_id = ?").bind(
       userId,
@@ -1023,6 +1024,7 @@ async function loadAuthoritativeSessionStateInternal(
     version: number;
     deleted_at: string | null;
     active_run_id?: string | null;
+    active_client_op_id?: string | null;
     occupancy_phase?: string | null;
     lock_expires_at?: string | null;
   } | null;
@@ -1188,6 +1190,7 @@ async function loadAuthoritativeSessionStateInternal(
     deleted: false,
     occupancy_phase: occupancyPhase,
     active_run_id: activeRunId,
+    active_client_op_id: activeRunId ? stateRow?.active_client_op_id : null,
     awaiting_commit: awaitingCommit,
     branches,
     branch_catalog: branchCatalog,
@@ -3922,7 +3925,14 @@ export async function handleGetSessionRunResult(
       cleanId,
       run?.commit_state === "PENDING" ? run.run_id : undefined
     );
-    if ((!run || run.commit_state === "PENDING") && !snapshot.active_run_id) {
+    const ownsLock = () =>
+      !!snapshot.active_run_id &&
+      (run
+        ? snapshot.active_run_id === run.run_id
+        : runId
+          ? snapshot.active_run_id === runId
+          : snapshot.active_client_op_id === clientOpId);
+    if ((!run || run.commit_state === "PENDING") && !ownsLock()) {
       // The lease can disappear between the two reads when the run commits.
       run = await readRun();
       if (run?.commit_state === "COMMITTED") {
@@ -3930,7 +3940,7 @@ export async function handleGetSessionRunResult(
       }
     }
     const state = buildPublicSessionSnapshot(snapshot);
-    if (!run) return respond({ status: snapshot.active_run_id ? "pending" : "not_found", state });
+    if (!run) return respond({ status: ownsLock() ? "pending" : "not_found", state });
     if (run.commit_state === "COMMITTED") {
       const tail = safeJsonParse<{
         finalOutput?: string;
@@ -3971,7 +3981,7 @@ export async function handleGetSessionRunResult(
       });
     }
     const status =
-      run.commit_state === "FAILED" || run.commit_state === "ABORTED" || !snapshot.active_run_id
+      run.commit_state === "FAILED" || run.commit_state === "ABORTED" || !ownsLock()
         ? "failed"
         : "pending";
     return respond({ status, run_id: run.run_id, state });

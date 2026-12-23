@@ -3,7 +3,7 @@
 import {
   resolveCommitHistoryRuns,
   resolveAssetOriginCommit
-} from './history-dag.js?v=20261222-ui3';
+} from './history-dag.js?v=20261223-ui1';
 
 const SAFE_DATA_MEDIA_RE =
   /^data:(?:image\/(?:png|jpeg|jpg|webp|gif)|audio\/(?:mpeg|mp3|wav|ogg|webm|mp4|aac|flac));base64,[A-Za-z0-9+/=\s]+$/i;
@@ -164,9 +164,10 @@ function collectNodeFactsForAsset(nodes, assetId) {
     const roleId = typeof node.role_id === 'string' ? node.role_id : nodeId;
     if (!nodeId) continue;
 
-    const hasActualInputs = Array.isArray(node.actual_inputs) && node.io_fact_source !== 'unknown';
+    const hasActualInputs = Array.isArray(node.actual_inputs) && !['unknown', 'planned'].includes(node.io_fact_source);
     const inputList = hasActualInputs
       ? node.actual_inputs
+      : node.io_fact_source === 'unknown' || node.io_fact_source === 'actual' ? []
       : Array.isArray(node.claimed_inputs) && node.claimed_inputs.length > 0
         ? node.claimed_inputs
         : safeArray(node.bound_assets).map((b) => ({
@@ -839,7 +840,7 @@ export function collectNodeAssetSummary(node) {
   }
   const nodeId = node.node_id || node.role_id || '';
   const roleId = node.role_id || nodeId;
-  const hasActual = Array.isArray(node.actual_inputs) && node.io_fact_source !== 'unknown';
+  const hasActual = Array.isArray(node.actual_inputs) && !['unknown', 'planned'].includes(node.io_fact_source);
   const hasClaimed = Array.isArray(node.claimed_inputs) && node.claimed_inputs.length > 0;
   const hasBound = Array.isArray(node.bound_assets) && node.bound_assets.length > 0;
 
@@ -848,7 +849,9 @@ export function collectNodeAssetSummary(node) {
   if (hasActual) {
     inputSource = 'actual';
     rawInputs = node.actual_inputs;
-  } else if (node.io_fact_source === 'unknown') {
+  } else if (node.io_fact_source === 'actual' && node.cache_source === 'deterministic_cache') {
+    inputSource = 'actual';
+  } else if (node.io_fact_source === 'unknown' || node.io_fact_source === 'actual') {
     inputSource = 'unknown';
     rawInputs = [];
   } else if (hasClaimed) {

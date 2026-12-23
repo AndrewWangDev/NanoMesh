@@ -3,29 +3,29 @@ import {
   t, setLocale, getLocale, 
   getCompactRoleName, getCompactModelName, 
   getCompactIntentName, getCompactArbitrationText, formatMeasuredDuration
-} from './i18n.js?v=20261222-ui3';
-import { createWorkspaceView } from './workspace-view.js?v=20261222-ui3';
+} from './i18n.js?v=20261223-ui1';
+import { createWorkspaceView } from './workspace-view.js?v=20261223-ui1';
 import {
   buildDagEdgeModel,
   projectDagEdgesToVisible,
   formatEdgeLabelSummary,
   formatEdgeTooltipSummary,
   computeEdgeLabelPlacement
-} from './dag-edges.js?v=20261222-ui3';
+} from './dag-edges.js?v=20261223-ui1';
 import {
   isHistoryRoundFailed,
   createSessionHistoryCache,
   mergeRoundsIntoHistoryCache,
   resolveCommitHistoryRuns,
   resolveAssetOriginCommit
-} from './history-dag.js?v=20261222-ui3';
+} from './history-dag.js?v=20261223-ui1';
 import {
   computeSessionAssetPrefixes,
   resolveAuthorizedAssetUrl,
   buildSessionAssetCatalog,
   computeSurfaceAssetHits,
   collectNodeAssetSummary
-} from './asset-inspector.js?v=20261222-ui3';
+} from './asset-inspector.js?v=20261223-ui1';
 
 function localToast(message, type = 'error') {
   const container = document.getElementById('toast-container');
@@ -40,6 +40,15 @@ function localToast(message, type = 'error') {
   }, 3000);
 }
 
+function readPreference(key) {
+  try { return localStorage.getItem(key); }
+  catch (error) { console.warn('Preference unavailable', error); return null; }
+}
+function savePreference(key, value) {
+  try { localStorage.setItem(key, value); }
+  catch (error) { console.warn('Preference not saved', error); }
+}
+let volatileHistory = null;
 let user = null;
 let selectedFiles = [];
 const MAX_FILES = 5;
@@ -501,7 +510,7 @@ function base64UrlToBuffer(base64url) {
 }
 
 function getDefaultDeviceName() {
-  const isEn = (localStorage.getItem('nanomesh-lang') || (window.i18n ? window.i18n.getLocale() : 'zh')) === 'en';
+  const isEn = (readPreference('nanomesh-lang') || (window.i18n ? window.i18n.getLocale() : 'zh')) === 'en';
   const ua = navigator.userAgent;
   if (/iPhone|iPad|iPod/.test(ua)) return isEn ? 'Apple Device' : '苹果设备';
   if (/Mac OS X/.test(ua)) return isEn ? 'MacBook / Mac' : 'Mac 设备';
@@ -513,7 +522,7 @@ function getDefaultDeviceName() {
 
 function promptPasskeyName(defaultName) {
   return new Promise((resolve) => {
-    const isEn = (localStorage.getItem('nanomesh-lang') || (window.i18n ? window.i18n.getLocale() : 'zh')) === 'en';
+    const isEn = (readPreference('nanomesh-lang') || (window.i18n ? window.i18n.getLocale() : 'zh')) === 'en';
     const title = isEn ? 'Name Your Passkey' : '设置密钥名称';
     const desc = isEn 
       ? 'Set a recognizable name for this device before registering:' 
@@ -576,7 +585,7 @@ function promptPasskeyName(defaultName) {
 
 function confirmPasskeyDelete(deviceName) {
   return new Promise((resolve) => {
-    const isEn = (localStorage.getItem('nanomesh-lang') || (window.i18n ? window.i18n.getLocale() : 'zh')) === 'en';
+    const isEn = (readPreference('nanomesh-lang') || (window.i18n ? window.i18n.getLocale() : 'zh')) === 'en';
     const title = isEn ? 'Delete Passkey' : '删除通行密钥';
     const safeName = escapeHtml(deviceName || (isEn ? 'Passkey' : '通行密钥'));
     const bodyHtml = `
@@ -614,7 +623,7 @@ window.refreshPasskeys = async function() {
   if (!reqAccountId) return;
   const reqSeq = ++passkeysReqSeq;
 
-  const isEn = (localStorage.getItem('nanomesh-lang') || (window.i18n ? window.i18n.getLocale() : 'zh')) === 'en';
+  const isEn = (readPreference('nanomesh-lang') || (window.i18n ? window.i18n.getLocale() : 'zh')) === 'en';
   const emptyText = isEn ? 'No passkeys registered yet. Click the button above to add one.' : '暂未绑定通行密钥，点击右上角添加';
   const addedLabel = isEn ? 'Added' : '添加于';
   const lastUsedLabel = isEn ? 'Last used' : '最后使用';
@@ -707,7 +716,7 @@ window.refreshPasskeys = async function() {
 };
 
 window.handleAddPasskey = async function() {
-  const isEn = (localStorage.getItem('nanomesh-lang') || (window.i18n ? window.i18n.getLocale() : 'zh')) === 'en';
+  const isEn = (readPreference('nanomesh-lang') || (window.i18n ? window.i18n.getLocale() : 'zh')) === 'en';
 
   if (!window.PublicKeyCredential) {
     localToast(t('auth.passkeyUnsupported'));
@@ -1284,14 +1293,14 @@ document.addEventListener('DOMContentLoaded', () => {
   let historyListStatus = null;
   const historyUpdates = new Map();
   const historyUpdateKey = (account, session) => JSON.stringify([account, session]);
-  const savedTheme = localStorage.getItem('nanomesh-theme') || 'dark';
+  const savedTheme = readPreference('nanomesh-theme') || 'dark';
   document.documentElement.setAttribute('data-theme', savedTheme);
   
   document.getElementById('theme-toggle')?.addEventListener('click', () => {
     const currentTheme = document.documentElement.getAttribute('data-theme');
     const newTheme = currentTheme === 'dark' ? 'light' : 'dark';
     document.documentElement.setAttribute('data-theme', newTheme);
-    localStorage.setItem('nanomesh-theme', newTheme);
+    savePreference('nanomesh-theme', newTheme);
   });
 
   document.getElementById('lang-toggle')?.addEventListener('click', () => {
@@ -1433,6 +1442,7 @@ document.addEventListener('DOMContentLoaded', () => {
         if (window.historyAccountId && window.historyAccountId !== data.user_id) {
           authCheckSeq++;
           window.historyAccountId = null;
+          volatileHistory = null;
           historyFetchSeq++;
           historyFetchInFlight = null;
           restoredLegacyConfirmedTurns = 0;
@@ -1503,6 +1513,7 @@ document.addEventListener('DOMContentLoaded', () => {
         user = null;
         window.currentUser = null;
         window.historyAccountId = null;
+        volatileHistory = null;
         historyListStatus = null;
         historyFetchSeq++;
         historyFetchInFlight = null;
@@ -1513,6 +1524,7 @@ document.addEventListener('DOMContentLoaded', () => {
         user = null;
         window.currentUser = null;
         window.historyAccountId = null;
+        volatileHistory = null;
         historyListStatus = null;
         historyFetchSeq++;
         historyFetchInFlight = null;
@@ -1526,6 +1538,7 @@ document.addEventListener('DOMContentLoaded', () => {
       user = null;
       window.currentUser = null;
       window.historyAccountId = null;
+      volatileHistory = null;
       historyListStatus = null;
       historyFetchSeq++;
       historyFetchInFlight = null;
@@ -1555,6 +1568,7 @@ document.addEventListener('DOMContentLoaded', () => {
     user = null;
     window.currentUser = null;
     window.historyAccountId = null;
+    volatileHistory = null;
     historyFetchSeq++;
     historyFetchInFlight = null;
     historySelection = null;
@@ -1595,6 +1609,7 @@ document.addEventListener('DOMContentLoaded', () => {
       }
     } else {
       window.historyAccountId = null;
+      volatileHistory = null;
       restoredLegacyConfirmedTurns = 0;
       resetHistoryDagPreviewAndCache({ clearCache: true });
       workspaceView.reset();
@@ -2020,13 +2035,20 @@ document.addEventListener('DOMContentLoaded', () => {
         processedBlob = await downsampleImage(file);
       } else if (modality === 'audio') {
         const audioUrl = URL.createObjectURL(file);
-        const tempAudio = new Audio(audioUrl);
+        const tempAudio = new Audio();
+        const release = () => {
+          tempAudio.onloadedmetadata = tempAudio.onerror = null;
+          URL.revokeObjectURL(audioUrl);
+        };
+        tempAudio.onerror = release;
         tempAudio.onloadedmetadata = () => {
           if (tempAudio.duration > 600) {
             localToast('音频时长超过 10 分钟，模型推理时可能会自动截断。', 'info');
           }
-          URL.revokeObjectURL(audioUrl);
+          release();
         };
+        tempAudio.preload = 'metadata';
+        tempAudio.src = audioUrl;
       } else {
         // Document / Text / PDF
         const fileNameLower = (file.name || '').toLowerCase();
@@ -2803,6 +2825,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const effectiveLocked = !!isLocked || !!isAwaitingCommitResolution || isAwaitingRunResult || cancellingDownload;
     isWorkflowExecuting = !!isLocked || isAwaitingRunResult || cancellingDownload;
     window.isWorkflowExecuting = effectiveLocked;
+    updateEstimation();
     if (effectiveLocked) {
       historySelection = null;
       if (typeof clearHistoryOpeningTarget === 'function') clearHistoryOpeningTarget();
@@ -3331,10 +3354,12 @@ document.addEventListener('DOMContentLoaded', () => {
 
   function historyRunKeys(prefix) {
     const keys = [];
+    try {
     for (let i = 0; i < localStorage.length; i++) {
       const key = localStorage.key(i);
       if (key?.startsWith(prefix)) keys.push(key);
     }
+    } catch (error) { console.warn('Local history keys unavailable', error); }
     return keys;
   }
 
@@ -3399,7 +3424,16 @@ document.addEventListener('DOMContentLoaded', () => {
 
   function readLocalHistory(accountId = window.historyAccountId) {
     if (!accountId) return [];
-    const items = JSON.parse(localStorage.getItem('nanomesh_trace_history:' + accountId) || '[]');
+    let items = volatileHistory?.accountId === accountId ? volatileHistory.items : null;
+    if (!items) {
+      try {
+        const stored = JSON.parse(localStorage.getItem('nanomesh_trace_history:' + accountId) || '[]');
+        items = Array.isArray(stored) ? stored.filter(item => item && typeof item === 'object') : [];
+      } catch (error) {
+        console.warn('Local history unavailable', error);
+        items = [];
+      }
+    }
     const bySession = new Map(items.filter(item => item.sessionId).map(item => [item.sessionId, item]));
     for (const { round, conflictingCloudRound, historyConflict, ...item } of readPendingHistoryRuns(accountId)) {
       if (!bySession.has(item.sessionId)) bySession.set(item.sessionId, item);
@@ -3409,7 +3443,13 @@ document.addEventListener('DOMContentLoaded', () => {
 
   function writeLocalHistory(history, accountId = window.historyAccountId) {
     if (!accountId || window.historyAccountId !== accountId) return;
-    localStorage.setItem('nanomesh_trace_history:' + accountId, JSON.stringify(history));
+    try {
+      localStorage.setItem('nanomesh_trace_history:' + accountId, JSON.stringify(history));
+      volatileHistory = null;
+    } catch (error) {
+      volatileHistory = { accountId, items: history };
+      console.warn('History metadata kept in memory', error);
+    }
   }
 
   function mergeHistoryRounds(older, newer) {
@@ -3589,7 +3629,7 @@ document.addEventListener('DOMContentLoaded', () => {
   function removeDeletedSessionFromLocalHistory(accountId, sessionId) {
     if (!accountId || !sessionId || typeof readLocalHistory !== 'function' || typeof writeLocalHistory !== 'function') return;
     try {
-      const stored = JSON.parse(localStorage.getItem('nanomesh_trace_history:' + accountId) || '[]');
+      const stored = readLocalHistory(accountId);
       const filtered = Array.isArray(stored) ? stored.filter(item => item?.sessionId !== sessionId) : [];
       writeLocalHistory(filtered, accountId);
       if (typeof renderHistoryList === 'function') renderHistoryList();
@@ -3809,6 +3849,8 @@ document.addEventListener('DOMContentLoaded', () => {
                 userPrompt: result.user_prompt ?? head.commit?.user_prompt ?? '',
                 assistantOutput: sanitizePromptLeakage(result.final_output),
                 generatedImageIds: (result.generated_media || []).filter(a => a.modality === 'image').map(a => a.asset_id),
+                generatedAssetIds: (result.generated_media || []).map(a => a.asset_id),
+                generatedAudioIds: (result.generated_media || []).filter(a => a.modality === 'audio').map(a => a.asset_id),
                 nodes: []
               }]);
             }
@@ -4000,6 +4042,8 @@ document.addEventListener('DOMContentLoaded', () => {
               userPrompt: result.user_prompt ?? head.commit?.user_prompt ?? '',
               assistantOutput: sanitizePromptLeakage(result.final_output),
               generatedImageIds: (result.generated_media || []).filter(a => a.modality === 'image').map(a => a.asset_id),
+              generatedAssetIds: (result.generated_media || []).map(a => a.asset_id),
+              generatedAudioIds: (result.generated_media || []).filter(a => a.modality === 'audio').map(a => a.asset_id),
               nodes: []
             }]);
           }
@@ -4215,6 +4259,8 @@ document.addEventListener('DOMContentLoaded', () => {
           userPrompt: result.user_prompt || '', assistantOutput: sanitizePromptLeakage(result.final_output),
           assets: restoredRunAssets(result.state, commit),
           generatedImageIds: (result.generated_media || []).filter(a => a.modality === 'image').map(a => a.asset_id),
+          generatedAssetIds: (result.generated_media || []).map(a => a.asset_id),
+          generatedAudioIds: (result.generated_media || []).filter(a => a.modality === 'audio').map(a => a.asset_id),
           branchId: commit.branch_id, nodes: [], candidateTemplates: []
         };
         const record = { sessionId, title: round.userPrompt.slice(0, 30) || t('ui.untitled'), round };
@@ -5043,6 +5089,7 @@ document.addEventListener('DOMContentLoaded', () => {
       nodeId: entry.nodeId,
       handshakeId: entry.handshakeId || '',
       actual_inputs: entry.actual_inputs,
+      omitted_inputs_count: entry.omitted_inputs_count,
       duration_ms: entry.duration_ms,
       model_id: entry.model_id,
       model_name: entry.model_name,
@@ -5295,7 +5342,7 @@ document.addEventListener('DOMContentLoaded', () => {
       ALLOWED_NODE_IO_FACT_SOURCES.has(rawNode.io_fact_source)
     ) {
       base.io_fact_source = rawNode.io_fact_source;
-    } else if (actualIn.items !== undefined || actualOut.items !== undefined) {
+    } else if (actualIn.items !== undefined) {
       base.io_fact_source = 'actual';
     } else if (claimed.items !== undefined) {
       base.io_fact_source = 'planned';
@@ -5540,10 +5587,11 @@ document.addEventListener('DOMContentLoaded', () => {
     void syncSaveHistoryToCloud({ ...item, round: finalRound }, accountId);
     try {
       writeLocalHistory([item, ...history.filter(entry => entry.sessionId !== sessionId)], accountId);
+      renderHistoryList();
       if (localStorage.getItem(historyRunPrefix(accountId, sessionId) + encodeURIComponent(finalRound.runId))) {
         clearFirstRun(accountId, sessionId, finalRound.runId);
       }
-      renderHistoryList();
+
     } catch (e) {
       console.warn('Failed to save history metadata:', e);
     }
@@ -5642,6 +5690,42 @@ document.addEventListener('DOMContentLoaded', () => {
     card.appendChild(footer);
   }
 
+  function appendGeneratedMedia(gallery, item) {
+    if (item.modality !== 'audio') {
+      appendGeneratedImage(gallery, item);
+      return;
+    }
+    const { id, runId, url, name } = item;
+    const card = document.createElement('div');
+    card.className = 'generated-audio-card';
+    card.dataset.assetId = id;
+    if (runId) card.dataset.runId = runId;
+    const isEn = getLocale() === 'en';
+    const player = document.createElement(url ? 'audio' : 'span');
+    if (url) {
+      player.controls = true;
+      player.style.width = '100%';
+      player.src = url;
+    } else player.textContent = isEn ? 'Audio unavailable' : '音频不可用';
+    card.appendChild(player);
+    const footer = document.createElement('div');
+    footer.className = 'generated-audio-footer';
+    const label = document.createElement('span');
+    label.textContent = name || (isEn ? 'Generated audio' : '生成音频');
+    footer.appendChild(label);
+    const trace = document.createElement('button');
+    trace.type = 'button';
+    trace.className = 'msg-asset-trace-btn';
+    trace.dataset.action = 'trace-asset';
+    trace.dataset.assetId = id;
+    if (runId) trace.dataset.runId = runId;
+    trace.title = t('workspace.asset.trace_title');
+    trace.textContent = t('workspace.asset.trace_btn');
+    footer.appendChild(trace);
+    card.appendChild(footer);
+    gallery.appendChild(card);
+  }
+
   function renderHistoryMedia(entries, ledger, commits, generatedByRun = {}) {
     const byId = new Map(ledger.map(asset => [asset.assetId || asset.asset_id || asset.id, asset]));
     const byKey = new Map(ledger.filter(asset => asset.r2Key || asset.r2_key)
@@ -5708,7 +5792,8 @@ document.addEventListener('DOMContentLoaded', () => {
           Boolean(round.runId) &&
           Object.prototype.hasOwnProperty.call(generatedByRun, round.runId) &&
           Array.isArray(generatedByRun[round.runId]);
-        const hasLocalMediaIds = Array.isArray(round.generatedImageIds);
+        const localIds = round.generatedAssetIds || round.generatedImageIds;
+        const hasLocalMediaIds = Array.isArray(localIds);
         const commitEntry = round.runId ? commits[round.runId] : null;
         const roundRev = Number(round.revision || 1);
         const canFallbackToCommit =
@@ -5718,16 +5803,18 @@ document.addEventListener('DOMContentLoaded', () => {
         const ids = hasRunMediaMap
           ? generatedByRun[round.runId]
           : hasLocalMediaIds
-            ? round.generatedImageIds
+            ? localIds
             : canFallbackToCommit
               ? commitEntry.generated_asset_ids
               : [];
         if (!Array.isArray(ids)) continue;
         for (const id of new Set(ids.filter(id => typeof id === 'string'))) {
           const asset = byId.get(id);
-          if (!asset && !round.generatedImageIds?.includes(id)) continue;
-          if (asset && (asset.origin !== 'generated' || !isImage(asset))) continue;
-          appendGeneratedImage(gallery, {
+          if (!asset && !localIds?.includes(id)) continue;
+          const modality = asset?.modality || (round.generatedAudioIds?.includes(id) ? 'audio' : 'image');
+          if (asset && (asset.origin !== 'generated' || (!isImage(asset) && modality !== 'audio'))) continue;
+          appendGeneratedMedia(gallery, {
+            modality,
             id: String(id),
             url: historyAssetUrl(asset),
             name: asset?.name || asset?.filename,
@@ -5738,12 +5825,6 @@ document.addEventListener('DOMContentLoaded', () => {
         }
       }
     }
-  }
-
-  function currentGeneratedImageIds() {
-    return (window._currentRoundGeneratedAssets || [])
-      .filter(asset => asset.modality === 'image' && asset.assetId)
-      .map(asset => asset.assetId);
   }
 
   function nodeDuration(node) {
@@ -5859,7 +5940,7 @@ document.addEventListener('DOMContentLoaded', () => {
         if (window.DOMPurify && typeof window.DOMPurify.sanitize === 'function') {
           return window.DOMPurify.sanitize(String(rawHtml), {
             ALLOWED_TAGS: ['span', 'b', 'strong', 'i', 'em', 'small'],
-            ALLOWED_ATTR: ['class', 'style']
+            ALLOWED_ATTR: ['class']
           });
         }
         return escapeHtml(String(rawHtml));
@@ -6004,6 +6085,8 @@ document.addEventListener('DOMContentLoaded', () => {
     // Never borrow another run's record.nodes when this round lacks trusted node records.
     const nodesToRender = Array.isArray(lastRound.nodes) ? lastRound.nodes : [];
     activeDagNodes = JSON.parse(JSON.stringify(nodesToRender));
+    window._activeDagRunId = lastRound.runId || null;
+    window._activeServerRunId = window._activeDagRunId;
 
     window.activeRoundPayload = {
       prompt: lastRound.userPrompt || (head ? head.commit?.user_prompt : record.title) || '',
@@ -6162,8 +6245,8 @@ document.addEventListener('DOMContentLoaded', () => {
       userText: firstOfLastGroup.userPrompt || window.lastUserPrompt || '',
       selectedFiles: JSON.parse(JSON.stringify(firstOfLastGroup.assets || [])),
       frozenAssets: JSON.parse(JSON.stringify(firstOfLastGroup.assets || [])),
-      targetLanguage: lastRound.targetLanguage || firstOfLastGroup.targetLanguage || localStorage.getItem('nanomesh_lang') || 'auto',
-      outputStyle: lastRound.outputStyle || firstOfLastGroup.outputStyle || localStorage.getItem('nanomesh_style') || 'concise',
+      targetLanguage: lastRound.targetLanguage || firstOfLastGroup.targetLanguage || readPreference('nanomesh_lang') || 'auto',
+      outputStyle: lastRound.outputStyle || firstOfLastGroup.outputStyle || readPreference('nanomesh_style') || 'concise',
       baseSummary: window.currentDagBaseSummary || '',
       roundIndex: window.chatRoundIndex,
       baseRunId: firstOfLastGroup.baseRunId || firstOfLastGroup.runId,
@@ -8479,8 +8562,9 @@ document.addEventListener('DOMContentLoaded', () => {
     const vault = window.gitState?.assetVault || {};
     const round = candidate?.round || null;
     const ids = new Set();
-    if (Array.isArray(round?.generatedImageIds)) {
-      for (const id of round.generatedImageIds) {
+    const savedMedia = round?.generatedAssetIds || round?.generatedImageIds;
+    if (Array.isArray(savedMedia)) {
+      for (const id of savedMedia) {
         if (typeof id === 'string' && id) ids.add(id);
       }
     }
@@ -8497,7 +8581,7 @@ document.addEventListener('DOMContentLoaded', () => {
       candidate &&
       !candidate.failed &&
       Number(candidate.revision || 1) === Number(commitRow?.revision || 1) &&
-      !Array.isArray(round?.generatedImageIds) &&
+      !Array.isArray(savedMedia) &&
       Array.isArray(commitRow?.generatedAssets)
     ) {
       for (const a of commitRow.generatedAssets) {
@@ -8833,6 +8917,10 @@ document.addEventListener('DOMContentLoaded', () => {
     }
     historyDagPreviewState.lastResolution = resolution;
     workspaceView.showHistoryDag(true);
+    for (const id of ['history-dag-back-tree', 'history-dag-locate-current']) {
+      const button = document.getElementById(id);
+      if (button) button.hidden = !workspaceView.isSwitcherVisible();
+    }
 
     if (highlightAssetId) {
       assetInspectorState.assetId = highlightAssetId;
@@ -8894,7 +8982,7 @@ document.addEventListener('DOMContentLoaded', () => {
       currentRoundAssets: window.currentRoundAssets,
       generatedAssets: window._currentRoundGeneratedAssets,
       activeNodes: activeDagNodes,
-      activeRunId: currentActiveRunId
+      activeRunId: window._activeServerRunId || window._activeDagRunId || ''
     });
   }
 
@@ -9699,7 +9787,7 @@ document.addEventListener('DOMContentLoaded', () => {
       if (facts.length === 0) {
         const empty = document.createElement('p');
         empty.className = 'asset-detail-note';
-        empty.textContent = t('workspace.asset.node_empty');
+        empty.textContent = t(stateHint === 'unknown' ? 'dag.edge.state.unknown' : 'workspace.asset.node_empty');
         sec.appendChild(empty);
       } else {
         const ul = document.createElement('ul');
@@ -9760,7 +9848,7 @@ document.addEventListener('DOMContentLoaded', () => {
       t('workspace.asset.node_inputs'),
       summary.inputs,
       summary.omittedInputsCount,
-      summary.inputSource === 'planned' ? 'planned' : null
+      summary.inputSource === 'actual' ? null : summary.inputSource
     );
     appendFactSection(
       t('workspace.asset.node_outputs'),
@@ -10427,6 +10515,7 @@ document.addEventListener('DOMContentLoaded', () => {
         return `
           <option value="${escapeHtml(m.model_id)}" ${m.model_id === currentModelId ? 'selected' : ''}>
             ${icon} ${escapeHtml(mLabel)} (${tag})
+              ${!isLocal && Number.isFinite(m.estimated_cost) ? escapeHtml(`${Number(m.cost_per_1k_tokens ?? m.cost ?? 0)} ⚡/1K · ${Number(m.cost_per_invocation ?? 0)} ⚡/${isEn ? 'call' : '次'} · ${t('chat.estCost',{ n: m.estimated_cost })}`) : ''}
           </option>
         `;
       }).join('');
@@ -10462,6 +10551,7 @@ document.addEventListener('DOMContentLoaded', () => {
       }
 
       updateNodeDirtyState(nodeKey);
+      updateEstimation();
     }
 
     if (selectEl) {
@@ -10676,9 +10766,11 @@ document.addEventListener('DOMContentLoaded', () => {
       saveIfDetached(snap) {
         if (scope.current()) return false;
         if (scope.accountId && scope.accountId === window.historyAccountId && scope.sessionId) {
-          const confirmed = new Set(snap?.committed_generated_asset_ids || copy.generatedImageIds);
+          const confirmed = new Set(snap?.committed_generated_asset_ids || copy.generatedAssetIds || copy.generatedImageIds);
           markCommittedNodeMedia(copy.nodes, confirmed);
           copy.generatedImageIds = copy.generatedImageIds.filter(id => confirmed.has(id));
+          if (copy.generatedAssetIds) copy.generatedAssetIds = copy.generatedAssetIds.filter(id => confirmed.has(id));
+          if (copy.generatedAudioIds) copy.generatedAudioIds = copy.generatedAudioIds.filter(id => confirmed.has(id));
           for (const asset of copy.assets) asset.isNew = false;
           saveTraceToHistory({
             sessionId: scope.sessionId, title, cost: copy.cost, duration: copy.duration,
@@ -10694,7 +10786,9 @@ document.addEventListener('DOMContentLoaded', () => {
     const frozen = window._currentRoundFrozenInput;
     const constraints = window._lastChatEnvelope?.constraint_context;
     const sourceNodes = Array.isArray(data.nodes) ? data.nodes : (activeDagNodes || []);
+    const audioIds = data.isFastFailed ? [] : (data.generatedAudioIds || getRunScopedGeneratedAssetIds(data.runId, 'audio'));
     return {
+      ...(audioIds.length ? { generatedAudioIds: audioIds, generatedAssetIds: [...(data.generatedImageIds || []), ...audioIds] } : {}),
       runId: data.runId,
       baseRunId: data.baseRunId || data.runId,
       revision: data.revision || 1,
@@ -10789,6 +10883,7 @@ document.addEventListener('DOMContentLoaded', () => {
           runId: result.run_id, baseRunId: result.base_run_id, revision: result.revision,
           roundIndex: result.round_index, userPrompt: context.restored ? (result.user_prompt ?? userText) : userText, finalOutput: output,
           generatedImageIds: media.filter(asset => asset.modality === 'image').map(asset => asset.asset_id),
+          generatedAudioIds: media.filter(asset => asset.modality === 'audio').map(asset => asset.asset_id),
           nodes: useActiveNodes ? activeDagNodes : []
         });
         if (context.restored) {
@@ -10810,17 +10905,11 @@ document.addEventListener('DOMContentLoaded', () => {
             const gallery = document.createElement('div');
             gallery.className = 'chat-multimodal-gallery';
             for (const asset of media) {
-              const url = historyAssetUrl(asset);
-              if (asset.modality === 'image') {
-                appendGeneratedImage(gallery, {
-                  id: asset.asset_id, url, name: asset.filename, mimeType: asset.mime_type
-                });
-              } else if (asset.modality === 'audio' && url) {
-                const audio = document.createElement('audio');
-                audio.controls = true;
-                audio.src = url;
-                gallery.appendChild(audio);
-              }
+              if (asset.modality !== 'image' && asset.modality !== 'audio') continue;
+              appendGeneratedMedia(gallery, {
+                id: asset.asset_id, url: historyAssetUrl(asset), name: asset.filename, mimeType: asset.mime_type,
+                runId: result.run_id, modality: asset.modality
+              });
             }
             response.appendChild(gallery);
           }
@@ -10988,11 +11077,7 @@ document.addEventListener('DOMContentLoaded', () => {
       return;
     }
 
-    if (user.credits <= 0) {
-      if (reRouteOptions.isSwitch) rollbackStagedCanvasDraft();
-      window.showZeroBalanceModal();
-      return;
-    }
+    // Only the server can determine whether this request needs paid inference.
 
     if (isWorkflowExecuting || isAwaitingCommitResolution) {
       return;
@@ -11103,8 +11188,8 @@ document.addEventListener('DOMContentLoaded', () => {
       updateRerouteButtonState();
       window.lastUserPrompt = userText;
       window.currentDagBaseSummary = window.lastRoundSummary || '';
-      const currentTargetLang = localStorage.getItem('nanomesh_lang') || 'auto';
-      const currentOutputStyle = localStorage.getItem('nanomesh_style') || 'concise';
+      const currentTargetLang = readPreference('nanomesh_lang') || 'auto';
+      const currentOutputStyle = readPreference('nanomesh_style') || 'concise';
       // Freeze input baseline for potential re-runs / micro-tuning revisions on this exact round
       window._currentRoundFrozenInput = {
         userText: userText,
@@ -11468,10 +11553,10 @@ document.addEventListener('DOMContentLoaded', () => {
       : (window.currentDagBaseSummary || '');
     const effectiveTargetLang = (reRouteOptions.isSwitch && window._currentRoundFrozenInput?.targetLanguage)
       ? window._currentRoundFrozenInput.targetLanguage
-      : (localStorage.getItem('nanomesh_lang') || 'auto');
+      : (readPreference('nanomesh_lang') || 'auto');
     const effectiveOutputStyle = (reRouteOptions.isSwitch && window._currentRoundFrozenInput?.outputStyle)
       ? window._currentRoundFrozenInput.outputStyle
-      : (localStorage.getItem('nanomesh_style') || 'concise');
+      : (readPreference('nanomesh_style') || 'concise');
     const currentRoundIdx = requestRoundIdx;
 
     // Build Unified Protocol Envelope
@@ -11873,6 +11958,7 @@ document.addEventListener('DOMContentLoaded', () => {
         });
       }
       // Only record browser intermediate completion when server explicitly confirms completed_browser_node.
+      updateEstimation();
       if (data.completed_browser_node && typeof data.completed_browser_node === 'object') {
         const cb = data.completed_browser_node;
         const completedNode = findActiveDagNode(activeDagNodes, {
@@ -11882,7 +11968,7 @@ document.addEventListener('DOMContentLoaded', () => {
         if (completedNode) {
           const resolvedNodeId = completedNode.node_id || completedNode.role_id;
           completedNode.exec_mode = 'browser';
-          completedNode.io_fact_source = 'actual';
+          completedNode.cost = 0;
           if (cb.model_id) {
             completedNode.selected_model = {
               ...(completedNode.selected_model || {}),
@@ -12016,6 +12102,7 @@ document.addEventListener('DOMContentLoaded', () => {
           });
         return n;
       });
+      updateEstimation();
       currentCandidateTemplates = data.candidate_templates || [];
       window.currentRunningTemplateId = data.template?.template_id;
       window.currentRunningTemplateObj = data.template || null;
@@ -12418,7 +12505,7 @@ document.addEventListener('DOMContentLoaded', () => {
       }
       window._activeLocalRunnerPromise = new Promise((resolve, reject) => {
         try {
-          const createLocalWorker = () => new Worker('/local-runner.js?v=20261222-ui3', { type: 'module' });
+          const createLocalWorker = () => new Worker('/local-runner.js?v=20261223-ui1', { type: 'module' });
           if (!window._localWorker) window._localWorker = createLocalWorker();
           let worker = window._localWorker;
           let generationPayload;
@@ -12776,6 +12863,7 @@ document.addEventListener('DOMContentLoaded', () => {
               });
               if (isTailNode && matchedHandoverNode) {
                 matchedHandoverNode.exec_mode = 'browser';
+                matchedHandoverNode.cost = 0;
                 matchedHandoverNode.duration_ms = typeof msg.duration_ms === 'number' ? Math.round(msg.duration_ms) : matchedHandoverNode.duration_ms;
                 if (data.was_failover) matchedHandoverNode.was_failover = true;
                 if (data.model_id) {
@@ -12931,7 +13019,8 @@ document.addEventListener('DOMContentLoaded', () => {
                   runId: serverRunId, baseRunId, revision: candidateRev, userPrompt: promptText,
                   finalOutput: sanitizePromptLeakage(fullText),
                   generatedImageIds: getRunScopedGeneratedAssetIds(serverRunId, 'image'),
-                  cost: '0', duration: msg.duration_ms ? (msg.duration_ms / 1000).toFixed(1) + 's' : '1.2s'
+                  generatedAudioIds: getRunScopedGeneratedAssetIds(serverRunId, 'audio'),
+                  cost: runCost(0), duration: msg.duration_ms ? (msg.duration_ms / 1000).toFixed(1) + 's' : '1.2s'
                 }), promptText.slice(0, 30) || '端侧 WebGPU 任务');
 
                 const finalizeCommittedClientTail = (serverSnap) => {
@@ -12949,6 +13038,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     confirmedAssetIds: confirmedIds
                   });
                   const generatedImageIds = getRunScopedGeneratedAssetIds(serverRunId, 'image');
+                  const generatedAudioIds = getRunScopedGeneratedAssetIds(serverRunId, 'audio');
                   if (window._currentRoundFrozenInput) {
                     if (window._currentRoundFrozenInput.candidateRevision) {
                       window._currentRoundFrozenInput.committedRevision = window._currentRoundFrozenInput.candidateRevision;
@@ -12987,7 +13077,7 @@ document.addEventListener('DOMContentLoaded', () => {
                   saveTraceToHistory({
                     sessionId: window.chatSessionId,
                     title: promptText.slice(0, 30) || '端侧 WebGPU 任务',
-                    cost: '0',
+                    cost: runCost(0),
                     duration: (msg.duration_ms ? (msg.duration_ms / 1000).toFixed(1) + 's' : '1.2s'),
                     nodesCount: totalNodes,
                     cached: false,
@@ -12999,7 +13089,8 @@ document.addEventListener('DOMContentLoaded', () => {
                       userPrompt: promptText,
                       finalOutput: sanitizePromptLeakage(fullText),
                       generatedImageIds,
-                      cost: '0',
+                      generatedAudioIds,
+                      cost: runCost(0),
                       duration: (msg.duration_ms ? (msg.duration_ms / 1000).toFixed(1) + 's' : '1.2s')
                     })
                   });
@@ -13265,8 +13356,9 @@ document.addEventListener('DOMContentLoaded', () => {
       const assetId = data.asset_id;
       const modality = data.modality;
       const r2Key = data.r2_key;
+      const mediaRunId = data.run_id || window._activeServerRunId || window._activeDagRunId || '';
       const previewUrl = data.preview_url || `/api/assets/${assetId}?key=${encodeURIComponent(r2Key || '')}`;
-      const imageExtension = generatedImageExtension(data.mime_type);
+      const imageExtension = modality === 'audio' ? 'wav' : generatedImageExtension(data.mime_type);
       const matchedAssetNode = findActiveDagNode(activeDagNodes, {
         nodeId: data.node_id,
         roleId
@@ -13290,7 +13382,7 @@ document.addEventListener('DOMContentLoaded', () => {
         window._currentRoundGeneratedAssets.push({
           id: assetId,
           assetId: assetId,
-          runId: data.run_id || window._activeServerRunId || currentActiveRunId || '',
+          runId: mediaRunId,
           nodeId: resolvedAssetNodeId,
           assetStatus: assetStatus,
           name: shortFilename,
@@ -13338,42 +13430,11 @@ document.addEventListener('DOMContentLoaded', () => {
           }
         }
 
-        if (modality === 'image') {
-          appendGeneratedImage(mediaGallery, {
-            url: previewUrl,
-            id: assetId,
-            name: data.filename || data.role_name,
-            mimeType: data.mime_type,
-            runId: currentActiveRunId || ''
+        if (modality === 'image' || modality === 'audio') {
+          appendGeneratedMedia(mediaGallery, {
+            url: previewUrl, id: assetId, name: data.filename || data.role_name,
+            mimeType: data.mime_type, modality, runId: mediaRunId
           });
-        } else if (modality === 'audio') {
-          const audioCard = document.createElement('div');
-          audioCard.className = 'generated-audio-card';
-          if (assetId) audioCard.dataset.assetId = String(assetId);
-          if (currentActiveRunId) audioCard.dataset.runId = String(currentActiveRunId);
-          const audioEl = document.createElement('audio');
-          audioEl.controls = true;
-          audioEl.src = previewUrl;
-          audioEl.style.width = '100%';
-          audioCard.appendChild(audioEl);
-          const audioFooter = document.createElement('div');
-          audioFooter.className = 'generated-audio-footer';
-          const audioTitle = document.createElement('span');
-          audioTitle.textContent = `🎙️ ${data.filename || data.role_name || (getLocale() === 'en' ? 'Generated Audio' : 'AI 生成音频')}`;
-          audioFooter.appendChild(audioTitle);
-          if (assetId) {
-            const traceBtn = document.createElement('button');
-            traceBtn.type = 'button';
-            traceBtn.className = 'msg-asset-trace-btn';
-            traceBtn.dataset.action = 'trace-asset';
-            traceBtn.dataset.assetId = String(assetId);
-            if (currentActiveRunId) traceBtn.dataset.runId = String(currentActiveRunId);
-            traceBtn.title = t('workspace.asset.trace_title');
-            traceBtn.textContent = t('workspace.asset.trace_btn');
-            audioFooter.appendChild(traceBtn);
-          }
-          audioCard.appendChild(audioFooter);
-          mediaGallery.appendChild(audioCard);
         }
       }
       scheduleDagConnectorsRefresh();
@@ -13448,6 +13509,7 @@ document.addEventListener('DOMContentLoaded', () => {
       // Record runtime facts & metrics into activeDagNodes (idempotent against duplicate events)
       if (completedNode) {
         completedNode.duration_ms = data.duration_ms;
+        if (Number.isFinite(data.cost)) completedNode.cost = data.cost;
         completedNode.cache_hit = !!data.cache_hit;
         if (data.output) completedNode.output = data.output;
         if (typeof data.exec_mode === 'string' && ALLOWED_NODE_EXEC_MODES.has(data.exec_mode)) {
@@ -13462,6 +13524,7 @@ document.addEventListener('DOMContentLoaded', () => {
         if (data.model_id) {
           completedNode.selected_model = {
             ...(completedNode.selected_model || {}),
+            ...completedNode._allCandidateModels?.find(m => m.model_id === data.model_id),
             model_id: data.model_id,
             display_name: data.model_name || completedNode.selected_model?.display_name || data.model_id
           };
@@ -13483,9 +13546,9 @@ document.addEventListener('DOMContentLoaded', () => {
           setNodeOmittedOutputsCount(completedNode, incomingOmittedOut + sanitizedOut.omittedCount);
         }
         completedNode.io_fact_source =
-          Array.isArray(data.actual_inputs) || Array.isArray(data.actual_outputs)
+          Array.isArray(data.actual_inputs)
             ? 'actual'
-            : (completedNode.io_fact_source || 'unknown');
+            : 'unknown';
         updateNodeCardTruthfulReceipt(nodeCard, completedNode);
       }
       scheduleDagConnectorsRefresh();
@@ -13535,6 +13598,7 @@ document.addEventListener('DOMContentLoaded', () => {
         if (data.fallback_model_id) {
           targetNode.selected_model = {
             ...(targetNode.selected_model || {}),
+            ...targetNode._allCandidateModels?.find(m => m.model_id === data.fallback_model_id),
             model_id: data.fallback_model_id,
             display_name: data.fallback_model || data.fallback_model_id
           };
@@ -13549,6 +13613,7 @@ document.addEventListener('DOMContentLoaded', () => {
       );
       if (targetNode) {
         updateNodeCardTruthfulReceipt(nodeCard, targetNode);
+        updateEstimation();
       }
       scheduleDagConnectorsRefresh();
       if (data.fallback_model_id && targetNodeId) {
@@ -13667,7 +13732,9 @@ document.addEventListener('DOMContentLoaded', () => {
       const awaitsRetryResolution = commitFailed && !!data.can_retry_commit;
       const retryInput = awaitsRetryResolution ? { ...window._currentRoundFrozenInput } : null;
       const retryRevision = retryInput?.candidateRevision || retryInput?.committedRevision || 1;
-      const generatedImageIds = currentGeneratedImageIds();
+      const resolvedRunId = data.run_id || window._activeServerRunId || currentActiveRunId;
+      const generatedImageIds = getRunScopedGeneratedAssetIds(resolvedRunId, 'image');
+      const generatedAudioIds = getRunScopedGeneratedAssetIds(resolvedRunId, 'audio');
       const retryCanvas = awaitsRetryResolution && window._stagedCanvasDraft ? {
         template: window.currentRunningTemplateObj,
         candidates: currentCandidateTemplates,
@@ -13740,7 +13807,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
       const totalNodes = activeDagNodes.length || 1;
       const anyCached = activeDagNodes.some(n => n.cache_hit);
-      const costStr = isFastFailed ? '0' : (data.total_cost != null ? String(data.total_cost) : '—');
+      const costStr = isFastFailed ? '0' : runCost(data.total_cost);
       const durStr = Number.isFinite(data.total_duration_ms) ? (data.total_duration_ms / 1000).toFixed(1) + 's' : '—';
       const promptText = window.lastUserPrompt || userPrompt || '';
 
@@ -13757,7 +13824,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
       const buildRoundRecord = (revision, runId, baseRunId) => buildHistoryRound({
         revision, runId, baseRunId, userPrompt: promptText, finalOutput: finalAssistantOutput,
-        generatedImageIds, cost: costStr, duration: durStr, cached: anyCached,
+        generatedImageIds, generatedAudioIds, cost: costStr, duration: durStr, cached: anyCached,
         steps: stepsList, isFastFailed
       });
 
@@ -13973,8 +14040,30 @@ document.addEventListener('DOMContentLoaded', () => {
     } else if (event === 'dag_error') {
       if (!isMatchingActiveRunEvent(data, assistantId)) return;
       const failedAssistantEl = document.getElementById(assistantId);
-      if (failedAssistantEl) failedAssistantEl.dataset.failed = '1';
+      const isQuotaError = data?.error_code === 'insufficient_quota' || data?.code === 'insufficient_quota';
       clearBrowserLocalNodeExecCache();
+      if (isQuotaError) {
+        rollbackTurnToPreFlight({ assistantId, restoreFrozenInput: true });
+        setWorkflowExecutionLocked(false);
+        scheduleDagConnectorsRefresh();
+        if (streamingRafMap.has(assistantId)) {
+          cancelAnimationFrame(streamingRafMap.get(assistantId));
+          streamingRafMap.delete(assistantId);
+        }
+        streamingTextBuffers.delete(assistantId);
+        markRoutingFailed(currentActiveRunId);
+        document.querySelectorAll('.dag-node-card.running, .dag-node-card.is-parallel-running').forEach(card => {
+          card.classList.remove('running', 'is-parallel-running');
+        });
+        if (failedAssistantEl) failedAssistantEl.remove();
+        const sendBtnEl = document.getElementById('send-btn');
+        if (sendBtnEl) sendBtnEl.disabled = false;
+        if (typeof window.showZeroBalanceModal === 'function') {
+          window.showZeroBalanceModal();
+        }
+        return;
+      }
+      if (failedAssistantEl) failedAssistantEl.dataset.failed = '1';
       rollbackTurnToPreFlight({ assistantId });
       if (window._currentRoundFrozenInput && assistantId === currentActiveAssistantId) {
         window._currentRoundFrozenInput.failedAssistantId = assistantId;
@@ -14275,8 +14364,8 @@ document.addEventListener('DOMContentLoaded', () => {
     if (!settingsBtn || !settingsMenu) return;
 
     // Load initial preferences
-    const savedLang = localStorage.getItem('nanomesh_lang') || 'auto';
-    const savedStyle = localStorage.getItem('nanomesh_style') || 'concise';
+    const savedLang = readPreference('nanomesh_lang') || 'auto';
+    const savedStyle = readPreference('nanomesh_style') || 'concise';
 
     function updateLangDisplay(val) {
       if (!langDisplay) return;
@@ -14351,7 +14440,7 @@ document.addEventListener('DOMContentLoaded', () => {
         opt.addEventListener('click', (e) => {
           e.stopPropagation();
           const val = opt.getAttribute('data-value') || 'auto';
-          localStorage.setItem('nanomesh_lang', val);
+          savePreference('nanomesh_lang', val);
           updateLangDisplay(val);
           langOptions.style.display = 'none';
         });
@@ -14371,7 +14460,7 @@ document.addEventListener('DOMContentLoaded', () => {
         opt.addEventListener('click', (e) => {
           e.stopPropagation();
           const val = opt.getAttribute('data-value') || 'auto';
-          localStorage.setItem('nanomesh_style', val);
+          savePreference('nanomesh_style', val);
           updateStyleDisplay(val);
           styleOptions.style.display = 'none';
         });
@@ -14398,7 +14487,7 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   // Stage 4.5: Local Model Inference Toggle Button Logic (Disable Local Inference)
-  window.disableLocalInference = localStorage.getItem('nanomesh_disable_local_inference') === 'true';
+  window.disableLocalInference = readPreference('nanomesh_disable_local_inference') === 'true';
 
   function updateLocalInferenceToggleUI() {
     window.updateLocalInferenceToggleUI = updateLocalInferenceToggleUI;
@@ -14434,7 +14523,7 @@ document.addEventListener('DOMContentLoaded', () => {
     btn.addEventListener('click', (e) => {
       e.stopPropagation();
       window.disableLocalInference = !window.disableLocalInference;
-      localStorage.setItem('nanomesh_disable_local_inference', window.disableLocalInference ? 'true' : 'false');
+      savePreference('nanomesh_disable_local_inference', window.disableLocalInference ? 'true' : 'false');
       updateLocalInferenceToggleUI();
 
       const isEn = (typeof getLocale === 'function' ? getLocale() : 'zh') === 'en';
@@ -14578,15 +14667,22 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   // Auto-resize textarea & Cost Estimation
+  function runCost(lastPhase) {
+    if (activeDagNodes.length && activeDagNodes.every(n => Number.isFinite(n.cost))) {
+      return String(activeDagNodes.reduce((sum, n) => sum + n.cost, 0));
+    }
+    return lastPhase != null ? String(lastPhase) : '—';
+  }
+
   function updateEstimation() {
     if (!chatInput) return;
-    const textLen = chatInput.value.length;
-    const filesCount = selectedFiles ? selectedFiles.length : 0;
-    const est = Math.max(0, Math.ceil(textLen / 50)) + (filesCount * 15);
-    const estEl = document.getElementById('est-cost');
-    if (estEl && typeof t === 'function') {
-      estEl.textContent = t('chat.estCost', { n: est });
-    }
+    const el = document.getElementById('est-cost');
+    if (!el) return;
+    const models = ((window.isWorkflowExecuting && window._activeServerRunId) || window.pendingModifiedRoleIds?.size)
+      ? activeDagNodes.filter(n => !n.is_reducer && !n.perceptual_cache_hit).map(n => n.selected_model) : [];
+    el.textContent = models.length && models.every(m => Number.isFinite(m?.estimated_cost))
+      ? t('chat.estCost', { n: models.reduce((sum, m) => sum + m.estimated_cost, 0) })
+      : t('chat.est_cost');
   }
 
   if (chatInput) {

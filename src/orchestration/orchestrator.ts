@@ -4,7 +4,8 @@ import { BranchCatalogItem, classifyMultiRoundIntent, IntentState } from "./inte
 import {
   hardFilterModels,
   filterTemplatesBySubsistence,
-  estimateInputTokensFromTexts
+  estimateInputTokensFromTexts,
+  inputTokenBudget
 } from "./subsistence";
 import {
   rankCandidateTemplates,
@@ -12,7 +13,7 @@ import {
   SENTINEL_UNREACHABLE_TEMPLATE_ID,
   SENTINEL_UNREACHABLE_TEMPLATE
 } from "./competence";
-import { generatePromptEmbedding, scoreAndRankRoleModels } from "./scoring";
+import { generatePromptEmbedding, hasScoringAnchors, scoreAndRankRoleModels } from "./scoring";
 import { performBoundedGatewaySafetyAudit, type SafetyAuditBudget } from "./safety";
 import {
   AssetBindingDecision,
@@ -34,6 +35,7 @@ import {
 export class TemplateMediaError extends Error {}
 
 export interface OrchestrationOptions {
+  isReRun?: boolean;
   reRouteMode?: "normal" | "switch_template" | "switch_model";
   continuationMode?: boolean;
   chosenTemplateId?: string;
@@ -322,7 +324,7 @@ async function instantiateNodeWithCompetence(
   role: DAGRole,
   candidateModels: ModelMetadata[],
   env: Env,
-  promptEmbedding: number[] | null,
+  promptEmbedding: (pool: ModelMetadata[]) => Promise<number[] | null>,
   pureDirective: string,
   envelope: UnifiedProtocolEnvelope,
   options: OrchestrationOptions,
@@ -331,13 +333,9 @@ async function instantiateNodeWithCompetence(
   stageGroup: TopologyStageGroup,
   dependsOn: string[],
   claimedAssets: AssetDescriptor[] = [],
-  extraProps: Partial<InstantiatedDAGNode> = {}
+  extraProps: Partial<InstantiatedDAGNode> = {},
+  estimatedTokens = envelope.metadata?.estimated_input_tokens || 512
 ): Promise<InstantiatedDAGNode> {
-  const roleResolution = resolveRoleCompetence(role, candidateModels);
-  if (roleResolution.downgradeEvent) {
-    downgradeEvents.push({ role_id: role.role_id, ...roleResolution.downgradeEvent });
-  }
-
   const chosenModelId =
     options.chosenRoleModels?.[nodeId] || options.chosenRoleModels?.[role.role_id];
   const nodeCustomPrompt =
@@ -348,6 +346,54 @@ async function instantiateNodeWithCompetence(
         : options.customNodePrompt && !options.customRolePrompts
           ? options.customNodePrompt
           : "";
+
+  const masked =
+    role.in_degree === 0 &&
+    role.out_degree > 0 &&
+    role.in_modalities.some((m) => m === "image" || m === "audio");
+  const baseTokens = masked || extraProps.perceptual_cache_hit ? 0 : estimatedTokens;
+  const required = (compensation?: string) =>
+    baseTokens +
+    estimateInputTokensFromTexts([
+      role.name_zh,
+      nodeCustomPrompt,
+      extraProps.focus_hint,
+      compensation
+    ]);
+  const modelBudget = (m: ModelMetadata) =>
+    inputTokenBudget(m.context_window, m.inference_target === "browser" ? 512 : 1024);
+  const compatible = (tokens: number) =>
+    candidateModels.filter((m) => extraProps.perceptual_cache_hit || modelBudget(m) >= tokens);
+  const resolveWithWindowFallback = (tokens: number) => {
+    const filtered = compatible(tokens);
+    try {
+      return resolveRoleCompetence(role, filtered);
+    } catch (windowErr) {
+      // If no competent model's full window accommodates an overlong input, fall back to the
+      // widest-window competent models so dispatcher.ts can apply Attention-Sink compaction safely.
+      if (filtered.length === candidateModels.length) throw windowErr;
+      const allCompetent = resolveRoleCompetence(role, candidateModels);
+      const maxBudget = Math.max(...allCompetent.selectedModels.map(modelBudget));
+      const widestModels = allCompetent.selectedModels.filter((m) => modelBudget(m) === maxBudget);
+      if (chosenModelId) {
+        const chosenCompetent = allCompetent.selectedModels.find(
+          (m) => m.model_id === chosenModelId
+        );
+        if (chosenCompetent && !widestModels.some((m) => m.model_id === chosenModelId)) {
+          widestModels.push(chosenCompetent);
+        }
+      }
+      return {
+        ...allCompetent,
+        selectedModels: widestModels
+      };
+    }
+  };
+  let roleResolution = resolveWithWindowFallback(required());
+  if (roleResolution.compensationPrompt)
+    roleResolution = resolveWithWindowFallback(required(roleResolution.compensationPrompt));
+  if (roleResolution.downgradeEvent)
+    downgradeEvents.push({ role_id: role.role_id, ...roleResolution.downgradeEvent });
 
   if (options.reRouteMode === "switch_model") {
     let primaryModel: ModelMetadata;
@@ -397,10 +443,10 @@ async function instantiateNodeWithCompetence(
   const scoredModels = await scoreAndRankRoleModels(
     env,
     roleResolution.selectedModels,
-    promptEmbedding,
+    await promptEmbedding(roleResolution.selectedModels),
     pureDirective,
     envelope.session_id,
-    envelope.metadata?.estimated_input_tokens || 512
+    required(roleResolution.compensationPrompt)
   );
 
   if (scoredModels.length === 0) {
@@ -636,9 +682,7 @@ export async function runOrchestrationPipeline(
   let candidatePoolSize = 0;
   let deliveryConfidence: "clear" | "ambiguous" = "clear";
 
-  const isReRoute =
-    !options.continuationMode &&
-    (options.reRouteMode === "switch_template" || options.reRouteMode === "switch_model");
+  const isReRoute = !options.continuationMode && (options.isReRun ?? !!options.frozenResolvedPlan);
 
   // Deep clone assets manifest and normalize document modality ('pdf' -> 'text_doc') upfront
   envelope.assets_manifest = Array.isArray(envelope.assets_manifest)
@@ -776,10 +820,18 @@ export async function runOrchestrationPipeline(
         a.in_memory_text.length > 0
     )
     .map((a) => a.in_memory_text!);
-  if (mountedDocTexts.length > 0) {
+  if (
+    mountedDocTexts.length ||
+    inheritedContextSlices.length ||
+    envelope.assets_manifest.some((a) => a.bind_mode === "CACHED_TEXT")
+  ) {
     const hydratedEstimatedTokens = estimateInputTokensFromTexts([
       pureDirective,
-      ...mountedDocTexts
+      ...mountedDocTexts,
+      ...inheritedContextSlices.map((s) => s.summary),
+      ...envelope.assets_manifest
+        .filter((a) => a.bind_mode === "CACHED_TEXT" && !a.in_memory_text)
+        .map((a) => a.cached_perceptual_text)
     ]);
     if (!envelope.metadata || typeof envelope.metadata !== "object") {
       envelope.metadata = {} as any;
@@ -949,11 +1001,12 @@ export async function runOrchestrationPipeline(
     api_format: r.api_format || "workers_ai"
   }));
 
-  const candidateModels = hardFilterModels(
-    allModels,
-    envelope.metadata?.estimated_input_tokens,
-    !!options.disableBrowserInference
-  );
+  const candidateModels = hardFilterModels(allModels, 0, !!options.disableBrowserInference);
+  let embedding: Promise<number[] | null> | undefined;
+  const promptEmbedding = async (pool: ModelMetadata[]) => {
+    if (options.reRouteMode === "switch_model" || !hasScoringAnchors(pool)) return null;
+    return (embedding ??= generatePromptEmbedding(env, pureDirective));
+  };
 
   function mediaProblem(tpl: DAGTemplate): string | undefined {
     const claimed = new Set<string>();
@@ -985,7 +1038,11 @@ export async function runOrchestrationPipeline(
     ? allTemplates
     : allTemplates.filter((t) => {
         const problem = mediaProblem(t);
-        if (problem && options.chosenTemplateId === t.template_id && isReRoute)
+        if (
+          problem &&
+          options.chosenTemplateId === t.template_id &&
+          options.reRouteMode !== "normal"
+        )
           throw new TemplateMediaError(problem);
         return !problem;
       });
@@ -1046,11 +1103,6 @@ export async function runOrchestrationPipeline(
         traceBase
       );
     }
-
-    const promptEmbedding =
-      options.reRouteMode === "switch_model"
-        ? null
-        : await generatePromptEmbedding(env, pureDirective);
 
     const downgradeEvents: Array<{ role_id: string; original_tag: string; fallback_tag: string }> =
       [];
@@ -1282,19 +1334,13 @@ export async function runOrchestrationPipeline(
     );
   }
 
-  const promptEmbedding =
-    options.reRouteMode === "switch_model"
-      ? null
-      : await generatePromptEmbedding(env, pureDirective);
-
   const instantiatedNodes: InstantiatedDAGNode[] = [];
   const downgradeEvents: Array<{ role_id: string; original_tag: string; fallback_tag: string }> =
     [];
-  const directiveOnlyTokens = estimateInputTokensFromTexts([pureDirective]);
-  const downstreamCandidatesAfterDocConsumed =
-    selectedTemplate.roles.length > 1 && symbolicAssets.length > 0
-      ? hardFilterModels(allModels, directiveOnlyTokens, !!options.disableBrowserInference)
-      : candidateModels;
+  const downstreamTokens = estimateInputTokensFromTexts([
+    pureDirective,
+    ...inheritedContextSlices.map((s) => s.summary)
+  ]);
   let docConsumedByUpstreamTextNode = false;
 
   for (let roleIdx = 0; roleIdx < selectedTemplate.roles.length; roleIdx++) {
@@ -1303,13 +1349,9 @@ export async function runOrchestrationPipeline(
     const stageGroup: TopologyStageGroup =
       isMultiNode && roleIdx === 0 ? "evidence_prep" : "synthesis_output";
     const depId = roleIdx === 0 ? "__ORIGIN__" : selectedTemplate.roles[roleIdx - 1].role_id;
-    const roleCandidates =
-      roleIdx > 0 && docConsumedByUpstreamTextNode
-        ? downstreamCandidatesAfterDocConsumed
-        : candidateModels;
     const node = await instantiateNodeWithCompetence(
       role,
-      roleCandidates,
+      candidateModels,
       env,
       promptEmbedding,
       pureDirective,
@@ -1319,7 +1361,9 @@ export async function runOrchestrationPipeline(
       role.role_id,
       stageGroup,
       [depId],
-      role.original_media ? rawSensoryAssets.filter((a) => a.modality === role.original_media) : []
+      role.original_media ? rawSensoryAssets.filter((a) => a.modality === role.original_media) : [],
+      {},
+      roleIdx > 0 && docConsumedByUpstreamTextNode ? downstreamTokens : undefined
     );
     instantiatedNodes.push(node);
     const isSensoryHead =

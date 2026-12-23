@@ -1,5 +1,6 @@
 // src/orchestration/dispatcher.ts
 import { Env } from "../types";
+import { estimateInputTokensFromTexts, inputTokenBudget } from "./subsistence";
 import {
   DispatchedBrowserHandshakeMeta,
   extractHandoverBundleFromStepOutputs,
@@ -559,7 +560,8 @@ export function normalizeGoogleAiEndpoint(
 
 export async function readResponseTextWithLimit(
   response: Response,
-  maxBytes: number
+  maxBytes: number,
+  signal?: AbortSignal
 ): Promise<string> {
   const declaredLen = Number(response.headers?.get?.("content-length") || "0");
   if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
@@ -581,7 +583,7 @@ export async function readResponseTextWithLimit(
   let total = 0;
   try {
     while (true) {
-      const { done, value } = await reader.read();
+      const { done, value } = await callWithTimeout(() => reader.read(), 45000, signal);
       if (done) break;
       if (!value || value.byteLength === 0) continue;
       total += value.byteLength;
@@ -593,6 +595,9 @@ export async function readResponseTextWithLimit(
       }
       chunks.push(value);
     }
+  } catch (err) {
+    void reader.cancel().catch(() => {});
+    throw err;
   } finally {
     try {
       reader.releaseLock();
@@ -843,6 +848,8 @@ function computeAttentionSinkRanges(
   return ranges;
 }
 
+const foldNotice =
+  "[...前序冗余历史上下文已自动滑窗折叠，保留核心提炼实体与当轮最高优先级指令...]\n";
 function computeContextWindowKeptRange(
   systemPrompt: string,
   promptContent: string,
@@ -850,18 +857,21 @@ function computeContextWindowKeptRange(
   reserveOutputTokens: number = 1024
 ): [number, number] {
   if (!promptContent) return [0, 0];
-  const maxAllowedInputChars = Math.max(
-    1000,
-    Math.floor((contextWindow - reserveOutputTokens) * 3.5)
-  );
-  if (systemPrompt.length + promptContent.length <= maxAllowedInputChars) {
+  const limit = inputTokenBudget(contextWindow, reserveOutputTokens);
+  if (estimateInputTokensFromTexts([systemPrompt, promptContent]) <= limit)
     return [0, promptContent.length];
+  if (estimateInputTokensFromTexts([systemPrompt, foldNotice]) >= limit)
+    throw new Error("模型上下文不足，无法容纳系统提示词");
+  let lo = 0,
+    hi = promptContent.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (estimateInputTokensFromTexts([systemPrompt, foldNotice, promptContent.slice(mid)]) <= limit)
+      hi = mid;
+    else lo = mid + 1;
   }
-  const availableForPrompt = Math.max(500, maxAllowedInputChars - systemPrompt.length);
-  if (promptContent.length > availableForPrompt) {
-    return [promptContent.length - availableForPrompt, promptContent.length];
-  }
-  return [0, promptContent.length];
+  if (/[\uDC00-\uDFFF]/.test(promptContent.charAt(lo))) lo++;
+  return [lo, promptContent.length];
 }
 
 function evaluateSpanCoverage(
@@ -1149,30 +1159,16 @@ export function applyContextWindowGuard(
   contextWindow: number = 4096,
   reserveOutputTokens: number = 1024
 ): { systemPrompt: string; promptContent: string } {
-  // Approximate 1 token ~= 3.5 characters for mixed multilingual/code
-  const maxAllowedInputChars = Math.max(
-    1000,
-    Math.floor((contextWindow - reserveOutputTokens) * 3.5)
+  const [start] = computeContextWindowKeptRange(
+    systemPrompt,
+    promptContent,
+    contextWindow,
+    reserveOutputTokens
   );
-  const currentTotalChars = systemPrompt.length + promptContent.length;
-
-  if (currentTotalChars <= maxAllowedInputChars) {
-    return { systemPrompt, promptContent };
-  }
-
-  // System prompt is untouchable (contains role boundaries and core directives)
-  const availableForPrompt = Math.max(500, maxAllowedInputChars - systemPrompt.length);
-
-  if (promptContent.length > availableForPrompt) {
-    // Preserve the tail (most recent instructions) rather than the head
-    const truncatedHead = promptContent.slice(promptContent.length - availableForPrompt);
-    const guardedPrompt =
-      `[...前序冗余历史上下文已自动滑窗折叠，保留核心提炼实体与当轮最高优先级指令...]\n` +
-      truncatedHead;
-    return { systemPrompt, promptContent: guardedPrompt };
-  }
-
-  return { systemPrompt, promptContent };
+  return {
+    systemPrompt,
+    promptContent: start ? foldNotice + promptContent.slice(start) : promptContent
+  };
 }
 
 /**
@@ -1484,7 +1480,7 @@ async function parseAIResponse(
         } catch (e) {}
       }
     } catch (streamErr) {
-      await reader.cancel().catch(() => {});
+      void reader.cancel().catch(() => {});
       console.warn(
         `Error reading stream from AI endpoint (elapsedMs=${Date.now() - streamStartedAt}, receivedDone=${receivedDone}, finishReason=${finishReason || "none"}, textLen=${text.length}):`,
         streamErr
@@ -1561,7 +1557,23 @@ export function calculateExpectedNodeCost(model: ModelMetadata): number {
   const invocationCost = Math.max(0, Math.round(model.cost_per_invocation ?? 0));
   return Math.max(1, tokenCost + invocationCost);
 }
-
+function publicPrice(model: ModelMetadata) {
+  return {
+    cost: model.cost_per_1k_tokens,
+    cost_per_1k_tokens: model.cost_per_1k_tokens,
+    cost_per_invocation: model.cost_per_invocation ?? 0,
+    estimated_cost: calculateExpectedNodeCost(model)
+  };
+}
+function suspiciousOutput(nodeOutput: string) {
+  return (
+    nodeOutput.includes("Please provide the") ||
+    nodeOutput.includes("ready to assist you") ||
+    nodeOutput.includes("What's the task") ||
+    nodeOutput.startsWith("[执行未响应") ||
+    nodeOutput.startsWith("已基于输入完成")
+  );
+}
 /**
  * Executes an instantiated DAG via SSE (Server-Sent Events) Stream
  */
@@ -1585,7 +1597,9 @@ export async function executeDAGStream(
   let isLedgerSettled = false;
   let isSettlementUnconfirmed = false;
   let totalCost = 0;
+  const phasePrepaid = !!options.hasPreDeducted;
   let exhaustedPool: { role: string; models: string[]; streamInterrupted?: boolean } | undefined;
+  let quotaFailure: { code: "insufficient_quota"; status: 403; message: string } | undefined;
   const billingPhaseKey =
     options.billingPhaseLabel ||
     (options.continuationHandshakeId
@@ -1772,7 +1786,7 @@ export async function executeDAGStream(
               selected_model: {
                 model_id: n.selected_model.model_id,
                 display_name: n.selected_model.display_name,
-                cost: n.selected_model.cost_per_1k_tokens,
+                ...publicPrice(n.selected_model),
                 inference_target: n.selected_model.inference_target || "cloud",
                 browser_runtime: n.selected_model.browser_runtime,
                 download_size_bytes: n.selected_model.download_size_bytes
@@ -1780,7 +1794,7 @@ export async function executeDAGStream(
               standby_models: (n.standby_models || []).map((m) => ({
                 model_id: m.model_id,
                 display_name: m.display_name,
-                cost: m.cost_per_1k_tokens,
+                ...publicPrice(m),
                 inference_target: m.inference_target || "cloud",
                 browser_runtime: m.browser_runtime,
                 download_size_bytes: m.download_size_bytes
@@ -1826,6 +1840,7 @@ export async function executeDAGStream(
                 selected_model: {
                   model_id: resolvedSelectedModel.model_id,
                   display_name: resolvedSelectedModel.display_name,
+                  ...publicPrice(resolvedSelectedModel),
                   inference_target: resolvedSelectedModel.inference_target || "cloud"
                 },
                 ...(completedBrowser?.was_failover ? { was_failover: true } : {})
@@ -2197,13 +2212,14 @@ export async function executeDAGStream(
         async function fetchAuthorizedR2MediaBytes(
           asset: AssetDescriptor | undefined,
           label: string,
-          maxBytes: number
+          maxBytes: number,
+          signal: AbortSignal
         ): Promise<{ bytes: Uint8Array; reservedBytes: number } | null> {
           if (!asset?.r2_key || !env.R2) return null;
           await assertAssetAuthorized(asset);
           let reservedBytes = 0;
           try {
-            const r2Obj = await env.R2.get(asset.r2_key);
+            const r2Obj = await callWithTimeout(() => env.R2.get(asset.r2_key!), 45000, signal);
             if (!r2Obj) {
               console.error(
                 `[Dispatcher] ${label} object not found in R2 for key: ${asset.r2_key}`
@@ -2233,7 +2249,7 @@ export async function executeDAGStream(
               reservedBytes = r2Obj.size;
               activeBatchMediaBytes += reservedBytes;
             }
-            const buf = await r2Obj.arrayBuffer();
+            const buf = await callWithTimeout(() => r2Obj.arrayBuffer(), 45000, signal);
             if (buf.byteLength > maxBytes) {
               const limitMb = Math.round(maxBytes / (1024 * 1024));
               throw new Error(
@@ -2254,6 +2270,7 @@ export async function executeDAGStream(
               activeBatchMediaBytes = Math.max(0, activeBatchMediaBytes - reservedBytes);
               reservedBytes = 0;
             }
+            if (signal.aborted) throw r2Err;
             if (String(r2Err?.message || "").includes("安全")) throw r2Err;
             console.error(`[Dispatcher] R2 ${label} retrieval error:`, r2Err);
             return null;
@@ -2263,8 +2280,7 @@ export async function executeDAGStream(
         async function executeSingleDagNode(
           node: InstantiatedDAGNode,
           idx: number,
-          isParallelMember: boolean,
-          stepUpstreamOutput: string
+          isParallelMember: boolean
         ): Promise<{ output: string; handedOver?: boolean }> {
           const assertBatchRunning = () => {
             if (parallelBatchFailed) throw new Error("同批并行节点已失败");
@@ -2273,16 +2289,29 @@ export async function executeDAGStream(
           const nodeId = node.node_id || node.role.role_id;
           const fetchAbortSignal =
             isParallelMember && currentBatchAbortSignal
-              ? (AbortSignal as any).any
-                ? (AbortSignal as any).any([abortController.signal, currentBatchAbortSignal])
-                : abortController.signal
+              ? currentBatchAbortSignal
               : abortController.signal;
-          const parentNode =
-            node.stage_group === "evidence_prep"
-              ? undefined
-              : idx > 0
-                ? dag.nodes[idx - 1]
-                : undefined;
+          const previous = idx > 0 ? dag.nodes[idx - 1] : undefined;
+          const dependencies =
+            node.depends_on ??
+            (node.stage_group !== "evidence_prep" && previous
+              ? [previous.node_id || previous.role.role_id]
+              : []);
+          const parents = dependencies.filter((id) => id !== "__ORIGIN__");
+          const parentNode = parents.length
+            ? nodeOutputs.get(parents[0])?.node ||
+              dag.nodes.find((n) => (n.node_id || n.role.role_id) === parents[0])
+            : undefined;
+          const stepUpstreamOutput = parents
+            .map(
+              (id) =>
+                nodeOutputs.get(id)?.text ??
+                (idx === startIdx && previous && id === (previous.node_id || previous.role.role_id)
+                  ? options.injectedUpstreamText
+                  : "")
+            )
+            .filter(Boolean)
+            .join("\n\n");
           const parentRoleName = parentNode ? parentNode.role.name_zh : undefined;
           const nodeStartTime = Date.now();
 
@@ -2495,12 +2524,15 @@ export async function executeDAGStream(
           }
 
           // Envelope slicing with instruction masking and downstream metadata
+          const consumedBefore = runEnvelope.assets_manifest
+            .filter((a) => a.consumed)
+            .map((a) => a.asset_id);
           const nodeCtx = sliceEnvelopeForNode(
             node,
             runEnvelope,
             stepUpstreamOutput,
             parentRoleName,
-            currentBundle,
+            { ...currentBundle, text_context: stepUpstreamOutput },
             downstreamModalities
           );
 
@@ -2780,16 +2812,36 @@ export async function executeDAGStream(
             }
           }
 
+          const buildCompactedSystemPrompt = (baseSys: string, model: ModelMetadata): string => {
+            const modelWindow = model.context_window || 4096;
+            const reserveOut = model.inference_target === "browser" ? 512 : 1024;
+            if (
+              estimateInputTokensFromTexts([baseSys]) + 128 >
+              inputTokenBudget(modelWindow, reserveOut)
+            ) {
+              return [
+                "NanoMesh: " + node.role.name_zh,
+                "按指定语言直接输出本岗位结果，省略内部说明。",
+                nodeCtx.compensation_prompt,
+                buildConstraintDirective(nodeCtx.target_language, nodeCtx.output_style)
+              ]
+                .filter(Boolean)
+                .join("\n");
+            }
+            return baseSys;
+          };
+          const rawSystemPrompt = systemPrompt;
+          systemPrompt = buildCompactedSystemPrompt(rawSystemPrompt, node.selected_model);
           const currentRoundGeneratedMap = new Map(
             currentBundle.generated_media.map((gm) => [gm.asset_id, gm])
           );
           const upstreamTextSourceNodeIds: string[] = [];
           if (nodeCtx.is_downstream && nodeCtx.upstream_text && nodeCtx.upstream_text.trim()) {
-            if (Array.isArray(node.depends_on) && node.depends_on.length > 0) {
-              upstreamTextSourceNodeIds.push(...node.depends_on);
-            } else if (parentNode) {
-              upstreamTextSourceNodeIds.push(parentNode.node_id || parentNode.role.role_id);
-            }
+            upstreamTextSourceNodeIds.push(
+              ...parents.filter(
+                (id) => nodeOutputs.get(id)?.text || (parents.length === 1 && stepUpstreamOutput)
+              )
+            );
           }
 
           const claimedInputsList: NodeInputFact[] = [];
@@ -2848,6 +2900,7 @@ export async function executeDAGStream(
             targetLanguage: nodeCtx.target_language,
             outputStyle: nodeCtx.output_style
           };
+          let prepaidHandover = false;
           let cacheKey = await computeDeterministicSignature(
             node.role.role_id,
             node.selected_model.model_id,
@@ -2966,12 +3019,13 @@ export async function executeDAGStream(
 
           const buildPromptTextActualInputs = (
             contextWindow: number,
-            maxOutputTokens: number
+            maxOutputTokens: number,
+            effectiveSystemPrompt: string = systemPrompt
           ): NodeInputFact[] => {
             const facts: NodeInputFact[] = [];
             const keptPromptRanges: Array<[number, number]> = [
               computeContextWindowKeptRange(
-                systemPrompt,
+                effectiveSystemPrompt,
                 promptContent,
                 contextWindow,
                 maxOutputTokens
@@ -3013,17 +3067,35 @@ export async function executeDAGStream(
             return dedupeNodeInputFacts(facts);
           };
 
+          const canFitSystemPromptInWindow = (
+            model: ModelMetadata,
+            reserveOutputTokens: number
+          ): { ok: boolean; systemPrompt: string } => {
+            const candidateSys = buildCompactedSystemPrompt(rawSystemPrompt, model);
+            const limit = inputTokenBudget(model.context_window || 4096, reserveOutputTokens);
+            if (
+              promptContent &&
+              estimateInputTokensFromTexts([candidateSys, promptContent]) > limit &&
+              estimateInputTokensFromTexts([candidateSys, foldNotice]) >= limit
+            ) {
+              return { ok: false, systemPrompt: candidateSys };
+            }
+            return { ok: true, systemPrompt: candidateSys };
+          };
+
           async function dispatchBrowserNodeExecution(
             browserModel: ModelMetadata,
             isFailoverDispatch: boolean,
             remainingStandbyCount: number
           ): Promise<{ handedOver: boolean }> {
             const browserContextWindow = browserModel.context_window || 4096;
+            const browserSysPrompt = buildCompactedSystemPrompt(rawSystemPrompt, browserModel);
             const { systemPrompt: guardedBrowserSysPrompt, promptContent: guardedBrowserPrompt } =
-              applyContextWindowGuard(systemPrompt, promptContent, browserContextWindow, 512);
+              applyContextWindowGuard(browserSysPrompt, promptContent, browserContextWindow, 512);
             const browserPromptActualInputs = buildPromptTextActualInputs(
               browserContextWindow,
-              512
+              512,
+              browserSysPrompt
             );
             const serializedClaimed = nodeCtx.claimed_assets.map((a) => {
               const resolved = resolveAssetInputOrigin(
@@ -3047,6 +3119,7 @@ export async function executeDAGStream(
 
             const dispatchedBrowserMeta: DispatchedBrowserHandshakeMeta = {
               node_id: nodeId,
+              consumed_before: consumedBefore,
               step_index: idx,
               model_id: browserModel.model_id,
               model_name: browserModel.display_name,
@@ -3144,8 +3217,20 @@ export async function executeDAGStream(
             return { handedOver: true };
           }
 
+          let primaryBrowserOverflowError: string | null = null;
           if (node.selected_model.inference_target === "browser") {
-            if (isTailNode) {
+            const primaryBrowserFit = canFitSystemPromptInWindow(node.selected_model, 512);
+            if (!primaryBrowserFit.ok) {
+              const hasViableStandby =
+                options.allowStandbyFailover !== false &&
+                (node.standby_models || []).some(
+                  (m) => m && m.endpoint && m.model_id !== node.selected_model.model_id
+                );
+              if (!hasViableStandby) {
+                throw new Error("模型上下文不足，无法容纳系统提示词");
+              }
+              primaryBrowserOverflowError = "模型上下文不足，无法容纳系统提示词";
+            } else if (isTailNode) {
               const hasCloudStandby =
                 options.allowStandbyFailover !== false &&
                 (node.standby_models || []).some((m) => m.inference_target !== "browser");
@@ -3174,7 +3259,11 @@ export async function executeDAGStream(
                       ))
                     ) {
                       const errMessage = `当前可用积分不足，无法降级调用云端备用模型【${cloudStandby.display_name}】（需 ${standbyCost} 积分），请先充值。`;
-                      sendEvent("error", { message: errMessage });
+                      sendEvent("error", {
+                        code: "insufficient_quota",
+                        error_code: "insufficient_quota",
+                        message: errMessage
+                      });
                       if (options.hasPreDeducted) {
                         await refundReservedCredit();
                       }
@@ -3190,6 +3279,7 @@ export async function executeDAGStream(
                     }
                   }
 
+                  prepaidHandover = true;
                   node.selected_model = cloudStandby;
                   cacheKey = await computeDeterministicSignature(
                     node.role.role_id,
@@ -3199,7 +3289,10 @@ export async function executeDAGStream(
                     scopedUserId,
                     scopedSessionId,
                     dag.node_cache_version === 2 ? node.selected_model : undefined,
-                    cacheConstraintCtx
+                    {
+                      ...cacheConstraintCtx,
+                      systemPrompt: buildCompactedSystemPrompt(rawSystemPrompt, node.selected_model)
+                    }
                   );
                 } else {
                   const errMessage = `客户端未支持 WebGPU 中间握手协议，且未找到可用的云端备用模型。`;
@@ -3225,6 +3318,7 @@ export async function executeDAGStream(
           }
 
           let nodeOutput = "";
+          let verifiedSensoryInput = false;
           let actualExecutingModel: ModelMetadata = node.selected_model;
           let nodeCost = 0;
           const roleProducesImage = node.role.out_modalities.includes("image");
@@ -3232,7 +3326,7 @@ export async function executeDAGStream(
             roleProducesImage && node.role.out_modalities.every((modality) => modality === "image");
           // The result cache stores text only, so it cannot deliver a generated image.
           const cachedOutput =
-            roleProducesImage || producesImage(node.selected_model)
+            primaryBrowserOverflowError || roleProducesImage || producesImage(node.selected_model)
               ? null
               : await lookupDeterministicCache(env, cacheKey, scopedUserId, scopedSessionId);
 
@@ -3291,7 +3385,8 @@ export async function executeDAGStream(
                 const fetchedImg = await fetchAuthorizedR2MediaBytes(
                   curImgAsset,
                   "图像",
-                  15 * 1024 * 1024
+                  15 * 1024 * 1024,
+                  fetchAbortSignal
                 );
                 if (fetchedImg) {
                   loadedImageAssets.push(curImgAsset);
@@ -3311,7 +3406,12 @@ export async function executeDAGStream(
               // 2b. Fetch audio from R2 bucket if required
               const audioAsset = nodeCtx.claimed_assets.find((a) => a.modality === "audio");
               const fetchedAudio = audioAsset
-                ? await fetchAuthorizedR2MediaBytes(audioAsset, "音频", 25 * 1024 * 1024)
+                ? await fetchAuthorizedR2MediaBytes(
+                    audioAsset,
+                    "音频",
+                    25 * 1024 * 1024,
+                    fetchAbortSignal
+                  )
                 : null;
               const audioBytes = fetchedAudio ? fetchedAudio.bytes : null;
               if (fetchedAudio) {
@@ -3416,13 +3516,14 @@ export async function executeDAGStream(
               actualExecutingModel = node.selected_model;
               const candidateErrors: string[] = [];
               let reservedForCurrentNode =
-                options.hasPreDeducted && node.selected_model.inference_target !== "browser"
+                (prepaidHandover || phasePrepaid) &&
+                node.selected_model.inference_target !== "browser"
                   ? calculateExpectedNodeCost(node.selected_model)
                   : 0;
 
               for (let attemptIdx = 0; attemptIdx < candidateModels.length; attemptIdx++) {
                 assertBatchRunning();
-                if (abortController.signal.aborted) {
+                if (fetchAbortSignal.aborted) {
                   const abortErr = new Error("Aborted");
                   abortErr.name = "AbortError";
                   throw abortErr;
@@ -3432,17 +3533,41 @@ export async function executeDAGStream(
                 const candidateProducesImage = producesImage(currentCandidate);
                 let candidateDidStreamChunks = false;
 
+                if (attemptIdx === 0 && primaryBrowserOverflowError) {
+                  recordNodeFailedModel(nodeId, currentCandidate.model_id);
+                  candidateErrors.push(
+                    `[${currentCandidate.display_name}]: ${primaryBrowserOverflowError}`
+                  );
+                  continue;
+                }
+
                 // Incremental pre-deduction guard for pricier standby cloud models (prevents 1-credit failover abuse)
-                if (attemptIdx > 0 && currentCandidate.inference_target !== "browser") {
+                // and primary on-demand reservation after zero-credit cache-pass-through miss.
+                if (
+                  (attemptIdx > 0 || !!options.billingRunId) &&
+                  currentCandidate.inference_target !== "browser"
+                ) {
                   const candidateCost = calculateExpectedNodeCost(currentCandidate);
                   if (candidateCost > reservedForCurrentNode) {
                     const extraCostNeeded = candidateCost - reservedForCurrentNode;
                     if (
                       !(await reserveAdditional(
                         extraCostNeeded,
-                        "standby:" + nodeId + ":" + currentCandidate.model_id
+                        (attemptIdx ? "standby:" : "primary:") +
+                          nodeId +
+                          ":" +
+                          currentCandidate.model_id
                       ))
                     ) {
+                      if (attemptIdx === 0) {
+                        const quotaMsg = `可用积分不足，执行岗位【${node.role.name_zh}】需预扣 ${extraCostNeeded} 积分，请先充值额度。`;
+                        quotaFailure = {
+                          code: "insufficient_quota",
+                          status: 403,
+                          message: quotaMsg
+                        };
+                        throw new Error(quotaMsg);
+                      }
                       candidateErrors.push(
                         `[${currentCandidate.display_name}]: 可用积分不足（容灾升级需补足 ${extraCostNeeded} 积分）`
                       );
@@ -3472,6 +3597,13 @@ export async function executeDAGStream(
                       : "客户端未声明支持 WebGPU 端侧推理";
                     candidateErrors.push(
                       `[${currentCandidate.display_name}]: ${reason}，跳过该备用模型`
+                    );
+                    continue;
+                  }
+                  if (!canFitSystemPromptInWindow(currentCandidate, 512).ok) {
+                    recordNodeFailedModel(nodeId, currentCandidate.model_id);
+                    candidateErrors.push(
+                      `[${currentCandidate.display_name}]: 模型上下文不足，无法容纳系统提示词`
                     );
                     continue;
                   }
@@ -3535,75 +3667,59 @@ export async function executeDAGStream(
                 try {
                   // 1. Unified full-request context window guard & adaptive budget allocation
                   const candidateContextWindow = currentCandidate.context_window || 4096;
+                  const candidateSysPrompt = buildCompactedSystemPrompt(
+                    rawSystemPrompt,
+                    currentCandidate
+                  );
                   const { systemPrompt: guardedSysPrompt, promptContent: guardedPromptContent } =
                     applyContextWindowGuard(
-                      systemPrompt,
+                      candidateSysPrompt,
                       promptContent,
                       candidateContextWindow,
                       1024
                     );
 
-                  const sanitizedUpstream = sanitizeLLMOutput(
-                    upstreamOutput || nodeCtx.upstream_text
-                  );
-                  const maxHeavyInputChars = Math.max(
-                    2000,
-                    Math.floor((candidateContextWindow - 1024) * 3.5)
-                  );
+                  const sanitizedUpstream = sanitizeLLMOutput(nodeCtx.upstream_text);
                   const rawRefinementBg =
                     isIncrementalRefinement && refinementBackground ? refinementBackground : "";
-                  const fixedOverheadChars =
-                    guardedSysPrompt.length +
-                    initialUserDirective.length +
-                    currentStepDirective.length +
-                    256;
-                  const variableBudgetChars = Math.max(
-                    1200,
-                    maxHeavyInputChars - fixedOverheadChars
+                  const fixedTokens = estimateInputTokensFromTexts([
+                    guardedSysPrompt,
+                    initialUserDirective,
+                    currentStepDirective
+                  ]);
+                  const variableBudget = Math.max(
+                    0,
+                    inputTokenBudget(candidateContextWindow, 1024) - fixedTokens - 128
                   );
-                  const rawDocsLen = (attachedDocsSection || "").length;
-                  const rawUpstreamLen = sanitizedUpstream.length;
-                  const rawBgLen = rawRefinementBg.length;
-                  const totalVariableChars = rawDocsLen + rawUpstreamLen + rawBgLen;
-
-                  let budgetedDocs = attachedDocsSection || "";
-                  let compactedUpstream = sanitizedUpstream;
-                  let budgetedRefinementBg = rawRefinementBg;
-                  if (totalVariableChars > variableBudgetChars) {
-                    const docsBudget =
-                      rawDocsLen > 0
-                        ? Math.max(
-                            400,
-                            Math.floor((variableBudgetChars * rawDocsLen) / totalVariableChars)
-                          )
-                        : 0;
-                    const bgBudget =
-                      rawBgLen > 0
-                        ? Math.max(
-                            300,
-                            Math.floor((variableBudgetChars * rawBgLen) / totalVariableChars)
-                          )
-                        : 0;
-                    const upstreamBudget = Math.max(
-                      400,
-                      variableBudgetChars - docsBudget - bgBudget
-                    );
-                    if (budgetedDocs.length > docsBudget) {
-                      budgetedDocs = applyAttentionSinkCompaction(budgetedDocs, docsBudget);
+                  const combined = estimateInputTokensFromTexts([
+                    attachedDocsSection,
+                    sanitizedUpstream,
+                    rawRefinementBg
+                  ]);
+                  const share = (text: string) =>
+                    Math.floor((variableBudget * estimateInputTokensFromTexts([text])) / combined);
+                  const fitPart = (text: string) => {
+                    if (!text || combined <= variableBudget) return text.length;
+                    const limit = share(text);
+                    let lo = 0,
+                      hi = text.length;
+                    while (lo < hi) {
+                      const mid = Math.ceil((lo + hi) / 2);
+                      if (
+                        estimateInputTokensFromTexts([applyAttentionSinkCompaction(text, mid)]) <=
+                        limit
+                      )
+                        lo = mid;
+                      else hi = mid - 1;
                     }
-                    if (budgetedRefinementBg.length > bgBudget) {
-                      budgetedRefinementBg = applyAttentionSinkCompaction(
-                        budgetedRefinementBg,
-                        bgBudget
-                      );
-                    }
-                    if (compactedUpstream.length > upstreamBudget) {
-                      compactedUpstream = applyAttentionSinkCompaction(
-                        compactedUpstream,
-                        upstreamBudget
-                      );
-                    }
-                  }
+                    return lo;
+                  };
+                  const docsBudget = fitPart(attachedDocsSection);
+                  const compact = (text: string, n: number) =>
+                    n > 0 ? applyAttentionSinkCompaction(text, n) : "";
+                  const budgetedDocs = compact(attachedDocsSection, docsBudget);
+                  const compactedUpstream = compact(sanitizedUpstream, fitPart(sanitizedUpstream));
+                  const budgetedRefinementBg = compact(rawRefinementBg, fitPart(rawRefinementBg));
 
                   const claimedMediaGenerated =
                     !!imageAsset &&
@@ -3690,18 +3806,10 @@ export async function executeDAGStream(
                         facts.push({ source_node_id: "__HISTORY__", kind: "history_context" });
                       }
                       if (attachedDocsSection && docSpansInAttachedSection.length > 0) {
-                        const docRanges =
-                          totalVariableChars > variableBudgetChars && rawDocsLen > 0
-                            ? computeAttentionSinkRanges(
-                                attachedDocsSection,
-                                Math.max(
-                                  400,
-                                  Math.floor(
-                                    (variableBudgetChars * rawDocsLen) / totalVariableChars
-                                  )
-                                )
-                              )
-                            : ([[0, attachedDocsSection.length]] as Array<[number, number]>);
+                        const docRanges = computeAttentionSinkRanges(
+                          attachedDocsSection,
+                          docsBudget
+                        );
                         for (const sp of docSpansInAttachedSection) {
                           const cov = evaluateSpanCoverage([sp.start, sp.end], docRanges);
                           if (!cov) continue;
@@ -3721,7 +3829,13 @@ export async function executeDAGStream(
                         }
                       }
                     } else {
-                      facts.push(...buildPromptTextActualInputs(candidateContextWindow, 1024));
+                      facts.push(
+                        ...buildPromptTextActualInputs(
+                          candidateContextWindow,
+                          1024,
+                          candidateSysPrompt
+                        )
+                      );
                     }
 
                     if (branch === "http_chat" || branch === "http_google_ai") {
@@ -3753,6 +3867,9 @@ export async function executeDAGStream(
                       | "workers_ai_text"
                   ) => {
                     winningActualInputs = buildAttemptActualInputs(branch);
+                    verifiedSensoryInput = winningActualInputs.some(
+                      (f) => f.asset_id && (f.kind === "raw_media" || f.kind === "generated_media")
+                    );
                     winningActualOutputs =
                       attemptGeneratedMedia.length > 0
                         ? dedupeNodeOutputFacts(
@@ -3839,7 +3956,7 @@ export async function executeDAGStream(
                     assertBatchRunning();
                     if (candidateProducesImage) {
                       nodeOutput = await executeImageCandidate(
-                        abortController.signal,
+                        fetchAbortSignal,
                         (reader) =>
                           readCloudGeneratedImage(
                             reader,
@@ -3857,7 +3974,7 @@ export async function executeDAGStream(
                             (artifact) => attemptGeneratedMedia.push(artifact)
                           )
                       );
-                      if (abortController.signal.aborted) {
+                      if (fetchAbortSignal.aborted) {
                         const abortErr = new Error("Aborted");
                         abortErr.name = "AbortError";
                         throw abortErr;
@@ -3888,18 +4005,22 @@ export async function executeDAGStream(
 
                         // Fail-fast on authentication or tampering violations (do not failover on security errors)
                         if (res.status === 401 || res.status === 403) {
-                          const errText = await readResponseTextWithLimit(res, 16 * 1024).catch(
-                            () => ""
-                          );
+                          const errText = await readResponseTextWithLimit(
+                            res,
+                            16 * 1024,
+                            callSignal
+                          ).catch(() => "");
                           throw new Error(
                             `[SECURITY_REJECTED] 算力网关鉴权拒绝 (HTTP ${res.status}): ${errText}`
                           );
                         }
 
                         if (!res.ok) {
-                          const errText = await readResponseTextWithLimit(res, 16 * 1024).catch(
-                            () => ""
-                          );
+                          const errText = await readResponseTextWithLimit(
+                            res,
+                            16 * 1024,
+                            callSignal
+                          ).catch(() => "");
                           throw new Error(`HTTP ${res.status}: ${errText || res.statusText}`);
                         }
 
@@ -3922,7 +4043,7 @@ export async function executeDAGStream(
                       parsed = await parseAIResponse(
                         fRes.body,
                         (chunkText) => {
-                          if (chunkText && !abortController.signal.aborted) {
+                          if (chunkText && !fetchAbortSignal.aborted) {
                             candidateDidStreamChunks = true;
                             didStreamChunks = true;
                             hasEmittedTokens = true;
@@ -3939,17 +4060,18 @@ export async function executeDAGStream(
                           }
                         },
                         {
-                          signal: abortController.signal,
+                          signal: fetchAbortSignal,
                           idleTimeoutMs: 45000,
                           maxTotalMs: 150000
                         }
                       );
                     } else {
                       parsed = await callWithTimeout(
-                        async () => {
+                        async (signal) => {
                           const rawJsonText = await readResponseTextWithLimit(
                             fRes,
-                            2 * 1024 * 1024
+                            2 * 1024 * 1024,
+                            signal
                           );
                           let jsonRes: any = {};
                           try {
@@ -3958,11 +4080,11 @@ export async function executeDAGStream(
                           return await parseAIResponse(jsonRes);
                         },
                         45000,
-                        abortController.signal
+                        fetchAbortSignal
                       );
                     }
 
-                    if (abortController.signal.aborted) {
+                    if (fetchAbortSignal.aborted) {
                       const abortErr = new Error("Aborted");
                       abortErr.name = "AbortError";
                       throw abortErr;
@@ -3992,7 +4114,7 @@ export async function executeDAGStream(
                     }
                   } else if (candidateProducesImage) {
                     nodeOutput = await executeImageCandidate(
-                      abortController.signal,
+                      fetchAbortSignal,
                       (reader) =>
                         readEdgeGeneratedImage(reader, () =>
                           env.AI.run(endpoint as any, { prompt: guardedPromptContent, steps: 4 })
@@ -4007,7 +4129,7 @@ export async function executeDAGStream(
                           (artifact) => attemptGeneratedMedia.push(artifact)
                         )
                     );
-                    if (abortController.signal.aborted) {
+                    if (fetchAbortSignal.aborted) {
                       const abortErr = new Error("Aborted");
                       abortErr.name = "AbortError";
                       throw abortErr;
@@ -4028,19 +4150,19 @@ export async function executeDAGStream(
                           image: lazyImgB64
                         }),
                       35000,
-                      abortController.signal
+                      fetchAbortSignal
                     );
-                    if (abortController.signal.aborted) {
+                    if (fetchAbortSignal.aborted) {
                       const abortErr = new Error("Aborted");
                       abortErr.name = "AbortError";
                       throw abortErr;
                     }
                     const parsed = await parseAIResponse(aiRes, undefined, {
-                      signal: abortController.signal,
+                      signal: fetchAbortSignal,
                       idleTimeoutMs: 35000,
                       maxTotalMs: 55000
                     });
-                    if (abortController.signal.aborted) {
+                    if (fetchAbortSignal.aborted) {
                       const abortErr = new Error("Aborted");
                       abortErr.name = "AbortError";
                       throw abortErr;
@@ -4069,7 +4191,7 @@ export async function executeDAGStream(
                     // LLaVA 1.5 7B Vision Model (Workers AI expects number[] image bytes; gate concurrent expansion peak)
                     const aiRes = await runWithWorkersAiBinaryBudget(
                       imgBytesRef.byteLength,
-                      abortController.signal,
+                      fetchAbortSignal,
                       () =>
                         callWithTimeout(
                           () =>
@@ -4081,15 +4203,17 @@ export async function executeDAGStream(
                               max_tokens: 512
                             }),
                           40000,
-                          abortController.signal
+                          fetchAbortSignal
                         )
                     );
-                    if (abortController.signal.aborted) {
+                    if (fetchAbortSignal.aborted) {
                       const abortErr = new Error("Aborted");
                       abortErr.name = "AbortError";
                       throw abortErr;
                     }
-                    const parsed = await parseAIResponse(aiRes);
+                    const parsed = await parseAIResponse(aiRes, undefined, {
+                      signal: fetchAbortSignal
+                    });
                     if (parsed && parsed.length > 5) {
                       nodeOutput = parsed;
                       recordCandidateSuccess("workers_ai_vision");
@@ -4114,7 +4238,7 @@ export async function executeDAGStream(
                     // Other Workers AI Vision models (e.g. LLaMA Vision expects number[] image bytes; gate concurrent expansion peak)
                     const aiRes = await runWithWorkersAiBinaryBudget(
                       imgBytesRef.byteLength,
-                      abortController.signal,
+                      fetchAbortSignal,
                       () =>
                         callWithTimeout(
                           () =>
@@ -4126,15 +4250,17 @@ export async function executeDAGStream(
                               max_tokens: 512
                             }),
                           40000,
-                          abortController.signal
+                          fetchAbortSignal
                         )
                     );
-                    if (abortController.signal.aborted) {
+                    if (fetchAbortSignal.aborted) {
                       const abortErr = new Error("Aborted");
                       abortErr.name = "AbortError";
                       throw abortErr;
                     }
-                    const parsed = await parseAIResponse(aiRes);
+                    const parsed = await parseAIResponse(aiRes, undefined, {
+                      signal: fetchAbortSignal
+                    });
                     if (parsed && parsed.length > 5) {
                       nodeOutput = parsed;
                       recordCandidateSuccess("workers_ai_vision");
@@ -4158,7 +4284,7 @@ export async function executeDAGStream(
                     // Workers AI Whisper ASR Model (expects number[] audio bytes; gate concurrent expansion peak)
                     const aiRes: any = await runWithWorkersAiBinaryBudget(
                       audioBytes.byteLength,
-                      abortController.signal,
+                      fetchAbortSignal,
                       () =>
                         callWithTimeout(
                           () =>
@@ -4166,10 +4292,10 @@ export async function executeDAGStream(
                               audio: Array.isArray(audioBytes) ? audioBytes : Array.from(audioBytes)
                             }),
                           45000,
-                          abortController.signal
+                          fetchAbortSignal
                         )
                     );
-                    if (abortController.signal.aborted) {
+                    if (fetchAbortSignal.aborted) {
                       const abortErr = new Error("Aborted");
                       abortErr.name = "AbortError";
                       throw abortErr;
@@ -4177,7 +4303,7 @@ export async function executeDAGStream(
                     const parsed =
                       aiRes && typeof aiRes.text === "string"
                         ? sanitizeLLMOutput(aiRes.text)
-                        : await parseAIResponse(aiRes);
+                        : await parseAIResponse(aiRes, undefined, { signal: fetchAbortSignal });
                     if (parsed && parsed.length > 2) {
                       nodeOutput = parsed;
                       recordCandidateSuccess("workers_ai_whisper");
@@ -4222,9 +4348,9 @@ export async function executeDAGStream(
                     const aiRes = await callWithTimeout(
                       () => env.AI.run(endpoint as any, workersAiPayload),
                       ttfbTimeoutMs,
-                      abortController.signal
+                      fetchAbortSignal
                     );
-                    if (abortController.signal.aborted) {
+                    if (fetchAbortSignal.aborted) {
                       const abortErr = new Error("Aborted");
                       abortErr.name = "AbortError";
                       throw abortErr;
@@ -4232,7 +4358,7 @@ export async function executeDAGStream(
                     const parsed = await parseAIResponse(
                       aiRes,
                       (chunkText) => {
-                        if (chunkText && !abortController.signal.aborted) {
+                        if (chunkText && !fetchAbortSignal.aborted) {
                           hasBillableWork = true;
                           inFlightNodeCost = Math.max(
                             inFlightNodeCost,
@@ -4251,12 +4377,12 @@ export async function executeDAGStream(
                         }
                       },
                       {
-                        signal: abortController.signal,
+                        signal: fetchAbortSignal,
                         idleTimeoutMs: 30000,
                         maxTotalMs: 120000
                       }
                     );
-                    if (abortController.signal.aborted) {
+                    if (fetchAbortSignal.aborted) {
                       const abortErr = new Error("Aborted");
                       abortErr.name = "AbortError";
                       throw abortErr;
@@ -4285,7 +4411,7 @@ export async function executeDAGStream(
                   }
                 } catch (execErr: any) {
                   assertBatchRunning();
-                  if (abortController.signal.aborted || execErr?.name === "AbortError") {
+                  if (fetchAbortSignal.aborted || execErr?.name === "AbortError") {
                     throw execErr;
                   }
                   if (leaseLost) throw new Error("会话执行占用已失效");
@@ -4316,7 +4442,7 @@ export async function executeDAGStream(
               }
 
               // 6. Fail-fast: if all top candidate models in role pool failed, terminate without arbitrary fallback
-              if (abortController.signal.aborted) {
+              if (fetchAbortSignal.aborted) {
                 const abortErr = new Error("Aborted");
                 abortErr.name = "AbortError";
                 throw abortErr;
@@ -4356,12 +4482,7 @@ export async function executeDAGStream(
             // CACHE GATEKEEPER:
             // ONLY store in deterministic cache if execution actually succeeded and produced substantial content!
             // NEVER cache errors, exceptions, or fallback placeholders!
-            const isSuspiciousNoImage =
-              nodeOutput.includes("Please provide the") ||
-              nodeOutput.includes("ready to assist you") ||
-              nodeOutput.includes("What's the task") ||
-              nodeOutput.startsWith("[执行未响应") ||
-              nodeOutput.startsWith("已基于输入完成");
+            const isSuspiciousNoImage = suspiciousOutput(nodeOutput);
 
             if (
               isExecutionSuccess &&
@@ -4434,45 +4555,49 @@ export async function executeDAGStream(
           assertBatchRunning();
           nodeOutputs.set(nodeId, { text: nodeOutput, node, model: actualExecutingModel });
 
-          // Record L1 Perceptual Cache update whenever a perception node extracts text from image/audio
+          // Only one verified source can supply a reusable transcript.
+          const sources = nodeCtx.claimed_assets.filter(
+            (a) => a.modality === "audio" || a.modality === "image"
+          );
+          const sensoryAsset = sources.length === 1 ? sources[0] : undefined;
           if (
+            sensoryAsset?.source_digest &&
             nodeOutput.trim().length > 20 &&
-            (node.role.out_modalities?.includes("text") || !isTailNode)
+            !fetchAbortSignal.aborted &&
+            !isStreamCancelled &&
+            !leaseLost &&
+            !suspiciousOutput(nodeOutput) &&
+            (node.role.out_modalities?.includes("text") || !isTailNode) &&
+            (isSensoryMaskedHead || node.custom_prompt?.trim() || node.focus_hint?.trim()) &&
+            verifiedSensoryInput
           ) {
-            const sensoryAsset = nodeCtx.claimed_assets.find(
-              (a) => (a.modality === "image" || a.modality === "audio") && a.source_digest
+            const hasFocusedPrompt = !!(
+              (node.custom_prompt && node.custom_prompt.trim()) ||
+              (node.focus_hint && node.focus_hint.trim())
             );
-            if (sensoryAsset) {
-              const hasFocusedPrompt = !!(
-                (node.custom_prompt && node.custom_prompt.trim()) ||
-                (node.focus_hint && node.focus_hint.trim())
-              );
-              const taskScope: PerceptualTaskScope = hasFocusedPrompt
-                ? "focused_or_custom"
-                : node.task_scope || "objective_full";
-              const promptDigest =
-                taskScope === "focused_or_custom"
-                  ? (
-                      await computeSha256Hex(
-                        `${node.custom_prompt || ""}::${node.focus_hint || ""}`
-                      )
-                    ).slice(0, 16)
-                  : "default";
-              assertBatchRunning();
-              const perceptKey = `${sensoryAsset.source_digest}::${node.role.role_id}::${actualExecutingModel.model_id}::${taskScope}::${promptDigest}`;
-              perceptualCacheUpdates.push({
-                source_digest: sensoryAsset.source_digest,
-                modality: sensoryAsset.modality as "image" | "audio",
-                role_id: node.role.role_id,
-                model_id: actualExecutingModel.model_id,
-                task_scope: taskScope,
-                prompt_digest: promptDigest,
-                percept_key: perceptKey,
-                extracted_text: nodeOutput.slice(0, 6000),
-                summary_snippet: nodeOutput.slice(0, 120).replace(/\s+/g, " "),
-                updated_at: Date.now()
-              });
-            }
+            const taskScope: PerceptualTaskScope = hasFocusedPrompt
+              ? "focused_or_custom"
+              : node.task_scope || "objective_full";
+            const promptDigest =
+              taskScope === "focused_or_custom"
+                ? (
+                    await computeSha256Hex(`${node.custom_prompt || ""}::${node.focus_hint || ""}`)
+                  ).slice(0, 16)
+                : "default";
+            assertBatchRunning();
+            const perceptKey = `${sensoryAsset.source_digest}::${node.role.role_id}::${actualExecutingModel.model_id}::${taskScope}::${promptDigest}`;
+            perceptualCacheUpdates.push({
+              source_digest: sensoryAsset.source_digest,
+              modality: sensoryAsset.modality as "image" | "audio",
+              role_id: node.role.role_id,
+              model_id: actualExecutingModel.model_id,
+              task_scope: taskScope,
+              prompt_digest: promptDigest,
+              percept_key: perceptKey,
+              extracted_text: nodeOutput.slice(0, 6000),
+              summary_snippet: nodeOutput.slice(0, 120).replace(/\s+/g, " "),
+              updated_at: Date.now()
+            });
           }
 
           currentBundle.execution_trace = {
@@ -4511,19 +4636,23 @@ export async function executeDAGStream(
                 }
               }
               const batchAbortController = new AbortController();
+              const abortBatch = () => batchAbortController.abort();
+              if (abortController.signal.aborted) abortBatch();
+              else abortController.signal.addEventListener("abort", abortBatch, { once: true });
               currentBatchAbortSignal = batchAbortController.signal;
               let results: Array<{ output: string; handedOver?: boolean }>;
               try {
                 results = await runWithConcurrencyLimit(
                   batch,
                   PARALLEL_BATCH_LIMIT,
-                  (item) => executeSingleDagNode(item.node, item.index, true, ""),
+                  (item) => executeSingleDagNode(item.node, item.index, true),
                   () => {
                     parallelBatchFailed = true;
                     batchAbortController.abort();
                   }
                 );
               } finally {
+                abortController.signal.removeEventListener("abort", abortBatch);
                 currentBatchAbortSignal = undefined;
               }
               if (results.some((r) => r.handedOver)) {
@@ -4535,7 +4664,7 @@ export async function executeDAGStream(
             }
           }
 
-          const stepRes = await executeSingleDagNode(node, idx, false, upstreamOutput);
+          const stepRes = await executeSingleDagNode(node, idx, false);
           if (stepRes.handedOver) {
             isStreamSettledOrHandedOver = true;
             return;
@@ -4778,24 +4907,27 @@ export async function executeDAGStream(
         await refundReservedCredit();
         const publicFailure = leaseLost
           ? "会话执行占用已失效，请重试。"
-          : exhaustedPool
-            ? exhaustedPool.streamInterrupted
-              ? `岗位【${exhaustedPool.role}】模型（${exhaustedPool.models.join("、")}）在流式输出中途连接中断，未生成完整结果。`
-              : `岗位【${exhaustedPool.role}】未能取得有效结果。候选模型：${exhaustedPool.models.join("、")}。`
-            : "Task execution encountered an error. Please try again later.";
+          : quotaFailure
+            ? quotaFailure.message
+            : exhaustedPool
+              ? exhaustedPool.streamInterrupted
+                ? `岗位【${exhaustedPool.role}】模型（${exhaustedPool.models.join("、")}）在流式输出中途连接中断，未生成完整结果。`
+                : `岗位【${exhaustedPool.role}】未能取得有效结果。候选模型：${exhaustedPool.models.join("、")}。`
+              : "Task execution encountered an error. Please try again later.";
         const safeErrorMsg =
           env.ENVIRONMENT === "production" ? publicFailure : err.message || "Execution error";
         if (options.onFinishWithoutCommit) {
           await options.onFinishWithoutCommit({
             outcome: "FAILED",
-            failureStatus: 500,
-            failureCode: "execution_error",
+            failureStatus: quotaFailure ? quotaFailure.status : 500,
+            failureCode: quotaFailure ? quotaFailure.code : "execution_error",
             failureMessage: safeErrorMsg
           });
         }
         isStreamSettledOrHandedOver = true;
         sendEvent("dag_error", {
-          error: safeErrorMsg
+          error: safeErrorMsg,
+          ...(quotaFailure ? { code: quotaFailure.code, error_code: quotaFailure.code } : {})
         });
       } finally {
         if (heartbeatTimer) clearInterval(heartbeatTimer);

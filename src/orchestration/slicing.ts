@@ -21,6 +21,7 @@ export interface DispatchedBrowserHandshakeMeta {
   model_id: string;
   model_name?: string;
   was_failover: boolean;
+  consumed_before?: string[];
 }
 
 export interface ExtractedHandoverBundle {
@@ -151,6 +152,13 @@ export function extractHandoverBundleFromStepOutputs(
                 node_id: (meta as any).node_id,
                 step_index: (meta as any).step_index,
                 model_id: (meta as any).model_id,
+                ...(Array.isArray((meta as DispatchedBrowserHandshakeMeta).consumed_before)
+                  ? {
+                      consumed_before: (
+                        meta as DispatchedBrowserHandshakeMeta
+                      ).consumed_before!.filter((id) => typeof id === "string")
+                    }
+                  : {}),
                 ...(typeof (meta as any).model_name === "string"
                   ? { model_name: (meta as any).model_name }
                   : {}),
@@ -306,7 +314,7 @@ export function sliceEnvelopeForNode(
   }
 
   // 3. Upstream text from parent (or previous bundle text context)
-  const upstreamText = parentOutput || previousBundle?.text_context || "";
+  const upstreamText = parentOutput ?? previousBundle?.text_context ?? "";
   const isDownstream = node.role.in_degree > 0;
 
   // 4. Instruction & Constraints Injection Responsibility
@@ -329,4 +337,34 @@ export function sliceEnvelopeForNode(
     output_style: envelope.constraint_context?.output_style,
     previous_bundle: previousBundle
   };
+}
+
+// Handshakes issued before consumption snapshots were added only contain the
+// post-claim set. Replay the successful prefix using the frozen model inputs.
+export function consumedBeforeRetry(
+  nodes: InstantiatedDAGNode[],
+  index: number,
+  envelope: UnifiedProtocolEnvelope,
+  bundle: ExtractedHandoverBundle,
+  handshake: string
+): string[] {
+  const meta = bundle.dispatchedBrowserByHandshake?.[handshake];
+  if (meta?.step_index === index && meta.consumed_before) return meta.consumed_before;
+  const copy = {
+    ...envelope,
+    assets_manifest: envelope.assets_manifest.map((a) => ({ ...a, consumed: false }))
+  };
+  for (let i = 0; i < index; i++) {
+    const node = nodes[i];
+    if (node.is_reducer || node.perceptual_cache_hit) {
+      for (const asset of copy.assets_manifest)
+        if (node.claimed_assets?.some((a) => a.asset_id === asset.asset_id)) asset.consumed = true;
+    } else {
+      const downstream = new Set(nodes.slice(i + 1).flatMap((n) => n.role.in_modalities));
+      sliceEnvelopeForNode(node, copy, "", undefined, undefined, downstream);
+    }
+  }
+  return copy.assets_manifest
+    .filter((a) => a.consumed && bundle.consumedAssetIds.includes(a.asset_id))
+    .map((a) => a.asset_id);
 }

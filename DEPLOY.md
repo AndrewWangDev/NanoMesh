@@ -76,8 +76,8 @@ Use [`wrangler.toml.example`](wrangler.toml.example) as the starting configurati
 ### Billing recovery and daily maintenance schedules
 
 - The sample enables both `*/15 * * * *` and `0 3 * * *`.
-- `*/15 * * * *` handles billing recovery only: each invocation reconciles stranded credit reservations and retries up to 50 pending settlements, making no R2 calls.
-- `0 3 * * *` runs daily maintenance at 03:00 UTC: it drains deferred R2 deletion queues (including deleted-account prefix purges), clears expired verification codes, handshakes and stale counters, and sweeps orphaned `tmp/` objects older than 24 hours unless referenced by committed assets or active session locks.
+- `*/15 * * * *` reconciles stranded reservations, closes expired browser tail runs without reservations and retries up to 50 pending settlements. It leaves R2 untouched.
+- `0 3 * * *` runs daily maintenance at 03:00 UTC. It also runs billing recovery and processes a bounded batch of deferred R2 deletion queues (including deleted-account prefix purges), clears expired verification codes, handshakes and stale counters, and sweeps orphaned `tmp/` objects older than 24 hours unless referenced by committed assets or active session locks.
 - With all schedules disabled, a signed-in administrator can open **Gift Codes → Billing recovery** in `/admin` to inspect the queue and retry. The page sends `POST /api/admin/billing/retry` on the same origin. It runs the same billing recovery and returns counts and the age of the oldest pending settlement. A batch failure returns HTTP 503.
 
 Check recent invocations in the Worker’s **Settings → Trigger Events → View events**. Set a log alert for `[BillingRetry] Pending settlements need attention` to detect item failures or a settlement pending for at least one hour. [Cloudflare Cron Triggers](https://developers.cloudflare.com/workers/configuration/cron-triggers/#view-past-events)
@@ -105,8 +105,8 @@ npx wrangler secret put ADMIN_PASSWORD
 # JWT signing secret for user authentication and sessions (>= 32 random characters, Required)
 npx wrangler secret put JWT_SECRET
 
-# Dedicated signing key for external Heavy node (VPS) communications (default for jwt_ephemeral nodes without a node-specific secret)
-npx wrangler secret put HEAVY_JWT_SECRET
+# Only for short-lived JWT nodes without a node-specific secret
+# npx wrangler secret put HEAVY_JWT_SECRET
 
 # Cloudflare Turnstile secret key (Required)
 npx wrangler secret put TURNSTILE_SECRET_KEY
@@ -158,7 +158,7 @@ Enable the models and templates your deployment will use, and verify that each r
 
 ### 3.1 Light Node (Browser WebGPU)
 
-1. In `/admin`, click **声明算力节点** (register a compute node). Under **部署层级 (Target Layer)**, select **轻节点 (Browser / WebGPU)**.
+1. In `/admin`, click **Add compute node** and select **Browser (WebGPU)** under **Compute tier**.
 2. Set a unique NanoMesh model ID. For the endpoint, enter a Hugging Face model repository ID such as `onnx-community/SmolLM2-135M-Instruct-ONNX-GQA`.
 3. Use a repository with the Transformers.js configuration, tokenizer or processor, and ONNX files required for the task. Set the model's actual input and output modalities and capability tags.
 4. General browser models can specify a full 40-character Hugging Face commit SHA. The built-in Janus image-generation path uses the revision in [`local-image-generation.js`](public/local-image-generation.js).
@@ -170,34 +170,33 @@ The browser downloads uncached model files and runs inference locally. The Worke
 
 ### 3.2 Medium Node (Workers AI Edge)
 The Worker calls models through its Workers AI binding. Check availability in the [Workers AI model catalog](https://developers.cloudflare.com/workers-ai/models/).
-1. Click **声明算力节点** (register a compute node).
-2. Under **部署层级 (Target Layer)**, select **中节点 (Edge / Cloudflare)**.
-3. Under **协议格式 (api_format)**, select **Cloudflare Workers AI**.
-4. In **调用端点 (endpoint)**, enter the full Cloudflare model ID.
-   - Text generation uses `@cf/meta/llama-3.2-3b-instruct`.
-   - Vision understanding uses `@cf/meta/llama-3.2-11b-vision-instruct`. Before using this model, review its license and acceptable use policy, then follow Cloudflare’s first-request acceptance procedure. [Cloudflare model instructions](https://developers.cloudflare.com/workers-ai/models/llama-3.2-11b-vision-instruct/)
-5. Under **鉴权模式 (auth_mode)**, select **无鉴权 / 内部调用 (none)**.
-6. Set the model’s input and output modalities and capability tags, save it as active, and verify its eligibility for the intended role.
+1. Click **Add compute node** and select **Edge (Cloudflare)** under **Compute tier**.
+2. Set **API format** to **Cloudflare Workers AI**.
+3. Enter a full model ID in **Endpoint**. Seed examples include `@cf/qwen/qwen2.5-coder-32b-instruct` for code and `@cf/openai/whisper` for transcription. Check the catalog, license and account availability before enabling a model.
+4. Set **Authentication** to **None / internal**.
+5. Set the model’s input and output modalities and capability tags, save it as active, and verify its eligibility for the intended role.
 
 ---
 
 ### 3.3 Heavy Node (Self-Hosted VPS / Commercial API)
-NanoMesh abstracts heavy compute behind standardized protocol adapters, supporting both commercial API gateways and private self-hosted GPU clusters.
+Apply all migrations before creating accounts or accepting traffic. Migration `0039` disables the sample Heavy node and clears its endpoint on fresh installations. It preserves instances with users or run records and nodes with custom endpoints or credentials. Review existing endpoints when upgrading.
+
+In `/admin`, choose **Add compute node** or edit the disabled example. Select **Dedicated / Cloud API**, supply an authorized HTTPS endpoint and check the API format, credentials, modalities and prices before activating. To replace a node, set **Node status** to **Disabled / awaiting credentials** and save. Keep the previous endpoint available until frozen runs finish.
 
 #### Pattern A: Commercial Model APIs (e.g., Google AI Studio, DeepSeek)
 1. **Protocol Adapter**:
    - For Google Gemini, select `Google AI Studio (Gemini REST)` and enter the explicit model URL `https://generativelanguage.googleapis.com/v1beta/models/<remote-model-name>` (or base `.../v1beta/models` only when `model_id` matches the exact remote Gemini model name). NanoMesh automatically appends `:generateContent` or `:streamGenerateContent?alt=sse` for the active execution mode and sends the API key via `x-goog-api-key`.
-   - For DeepSeek / OpenAI-compatible APIs: Select `OpenAI Compatible Protocol (/v1/chat/completions)` with your provider's endpoint URL.
-2. **Authentication Type**: Select `Static Bearer Token (API Key)`.
+   - For DeepSeek / OpenAI-compatible APIs: Select `OpenAI-compatible (/v1/chat/completions)` with your provider's endpoint URL.
+2. **Authentication Type**: Select `API key (Bearer / x-goog-api-key)`.
 3. Enter your API key. The admin view masks the stored value.
 4. Save the configuration to register the node as an execution target.
 
 #### Pattern B: Private VPS / Dedicated GPU Server
 If you operate an on-premises GPU workstation or cloud instance (running vLLM, Ollama, or FastAPI):
-1. **Protocol Adapter**: Select `OpenAI Compatible Protocol`.
+1. **Protocol Adapter**: Select `OpenAI-compatible (/v1/chat/completions)`.
 2. **Endpoint URL**: Enter your server's public FQDN (e.g., `https://gpu.yourdomain.com/v1/chat/completions`).  
    *(Note: The built-in SSRF firewall strictly rejects loopback, RFC1918 private IPs, and cloud metadata endpoints).*
-3. **Authentication Type**: Select `Dynamic Ephemeral JWT (jwt_ephemeral)`.
+3. **Authentication Type**: Select `Short-lived JWT`.
 4. **Credentials**: Enter the node-specific communication secret (or use the global `HEAVY_JWT_SECRET`).
 5. NanoMesh sends a signed JWT in `Authorization: Bearer <token>`. The token expires after 60 seconds and contains a SHA-256 request-body digest and a unique `jti`. Configure your gateway to verify the signature, expiry and body digest, and to reject reused `jti` values within the token lifetime.
 

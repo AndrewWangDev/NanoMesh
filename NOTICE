@@ -1,8 +1,89 @@
 NanoMesh
-Copyright (c) 2026 Andrew Wang Dev and NanoMesh Contributors.
+Copyright (c) 2026 NanoMesh Contributors
 
 NanoMesh source code is distributed under the MIT License. See LICENSE.
 Project source: https://github.com/AndrewWangDev/NanoMesh
+
+Worker dependencies
+-------------------
+
+- aws4fetch (MIT), Michael Hart: https://github.com/mhart/aws4fetch
+- bcrypt.js (Nevins Bartolomeo, Shane Girish and Daniel Wirtz):
+  https://github.com/dcodeIO/bcrypt.js
+  The installed package includes the following notice in bcryptjs/LICENSE.
+
+bcrypt.js
+---------
+Copyright (c) 2012 Nevins Bartolomeo <nevins.bartolomeo@gmail.com>
+Copyright (c) 2012 Shane Girish <shaneGirish@gmail.com>
+Copyright (c) 2014 Daniel Wirtz <dcode@dcode.io>
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+1. Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in the
+   documentation and/or other materials provided with the distribution.
+3. The name of the author may not be used to endorse or promote products
+   derived from this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE AUTHOR ``AS IS'' AND ANY EXPRESS OR
+IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES
+OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED.
+IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY DIRECT, INDIRECT,
+INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT
+NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF
+THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+isaac.js
+--------
+Copyright (c) 2012 Yves-Marie K. Rinquin
+
+Permission is hereby granted, free of charge, to any person obtaining
+a copy of this software and associated documentation files (the
+"Software"), to deal in the Software without restriction, including
+without limitation the rights to use, copy, modify, merge, publish,
+distribute, sublicense, and/or sell copies of the Software, and to
+permit persons to whom the Software is furnished to do so, subject to
+the following conditions:
+
+The above copyright notice and this permission notice shall be
+included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
+LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
+WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+aws4fetch license text
+
+Copyright 2018 Michael Hart (michael.hart.au@gmail.com)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of
+this software and associated documentation files (the "Software"), to deal in
+the Software without restriction, including without limitation the rights to
+use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies
+of the Software, and to permit persons to whom the Software is furnished to do
+so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 
 Browser distribution
 --------------------
@@ -25,8 +106,9 @@ in scripts/browser-dependencies.json. License texts accompanying this distributi
 - @petamoriken/float16 3.8.7 (MIT):
   public/vendor/float16/LICENSE
 
-The hosted pages load Marked and DOMPurify from a CDN and load Turnstile from
-Cloudflare. The browser dependency manifest tracks their versions or URLs.
+The hosted pages load Marked (https://github.com/markedjs/marked),
+DOMPurify (https://github.com/cure53/DOMPurify) and Cloudflare Turnstile.
+The browser dependency manifest tracks their versions or URLs.
 
 Models and inference services
 -----------------------------
@@ -50,6 +132,16 @@ weights or making them publicly downloadable from your deployment.
   Copyright (c) Meta Platforms, Inc. All Rights Reserved.
   Llama 3.1 Community License Agreement:
   https://dev.meta.ai/llama/llama3_1/license
+
+Other model families referenced by the Worker or active seed entries:
+- Cloudflare Clef Flash and Clef 2 (routing and review)
+- BAAI BGE-M3 (embeddings)
+- Moondream 3.1 (vision), OpenAI Whisper (speech)
+- Alibaba Qwen (Qwen2.5-Coder and Qwen3.8) and Google Gemma 4 (text)
+- Black Forest Labs FLUX.1 [schnell] (image generation)
+
+Provider model catalog and applicable model cards:
+https://developers.cloudflare.com/workers-ai/models/
 
 Hosted inference is also subject to the selected service's terms. Instances
 that register additional models or host weights should record the model source,

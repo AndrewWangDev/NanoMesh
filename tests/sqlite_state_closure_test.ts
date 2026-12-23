@@ -1263,6 +1263,30 @@ async function runRealSqliteClosureSuite() {
     .filter((f) => f.endsWith(".sql"))
     .sort();
   for (const mf of migrationFiles) {
+    if (mf === "0039_disable_sample_heavy.sql") {
+      const sql = fs.readFileSync(path.join(migrationsDir, mf), "utf8");
+      db.exec("SAVEPOINT configured");
+      db.exec(
+        "UPDATE models SET endpoint='https://example.invalid/v1/chat/completions' WHERE model_id='heavy-llama-3.1-8b'"
+      );
+      db.exec(sql);
+      assert.equal(
+        (db.prepare("SELECT endpoint FROM models WHERE model_id='heavy-llama-3.1-8b'").get() as any)
+          .endpoint,
+        "https://example.invalid/v1/chat/completions"
+      );
+      db.exec("ROLLBACK TO configured");
+      db.exec(
+        "INSERT INTO users(user_id,email,username,credits,token_version) VALUES ('existing','test@example.invalid','test',10,1)"
+      );
+      db.exec(sql);
+      assert.equal(
+        (db.prepare("SELECT status FROM models WHERE model_id='heavy-llama-3.1-8b'").get() as any)
+          .status,
+        "active"
+      );
+      db.exec("ROLLBACK TO configured;RELEASE configured");
+    }
     db.exec(fs.readFileSync(path.join(migrationsDir, mf), "utf8"));
   }
   assert.ok(migrationFiles.includes("0025_state_security_closure.sql"));
@@ -1277,6 +1301,16 @@ async function runRealSqliteClosureSuite() {
     .prepare("SELECT prior_score, user_rating FROM models WHERE model_id = 'heavy-llama-3.1-8b'")
     .get() as any;
   assert.ok(heavyRow && heavyRow.prior_score === 0.0 && heavyRow.user_rating === 4.75);
+  assert.equal(
+    (
+      db
+        .prepare(
+          "SELECT COUNT(*) AS n FROM models WHERE inference_target='heavy' AND (status='active' OR endpoint<>'')"
+        )
+        .get() as any
+    ).n,
+    0
+  );
   for (const id of ["cf-qwq-32b", "cf-llama-3.1-8b", "cf-llama-3.2-3b", "cf-llava-1.5-7b"]) {
     assert.ok(
       db.prepare("SELECT 1 FROM models WHERE model_id = ? AND status = 'inactive'").get(id)
@@ -1789,6 +1823,26 @@ async function runRealSqliteClosureSuite() {
   assert.equal(foreignPayload.run_id, undefined);
   assert.equal(foreignPayload.final_output, undefined);
   assert.equal((await getRunResult(idempSess, "runId=x&clientOpId=y")).status, 400);
+
+  db.prepare(
+    "UPDATE chat_session_states SET active_run_id='new-run',active_client_op_id='new-operation',occupancy_phase='EXECUTING',lock_expires_at=datetime('now','+1 minute') WHERE session_id=?"
+  ).run(idempSess);
+  for (const [query, expected] of [
+    ["runId=missing", "not_found"],
+    ["clientOpId=missing", "not_found"],
+    ["runId=new-run", "pending"],
+    ["clientOpId=new-operation", "pending"],
+    ["runId=" + confirmed.run_id, "committed"]
+  ]) {
+    assert.equal(
+      ((await (await getRunResult(idempSess, query)).json()) as any).status,
+      expected,
+      query
+    );
+  }
+  db.prepare(
+    "UPDATE chat_session_states SET active_run_id=NULL,active_client_op_id=NULL,occupancy_phase=NULL,lock_expires_at=NULL WHERE session_id=?"
+  ).run(idempSess);
   const saveOwnedRun = (sessionId: string, runId: string) =>
     handleSaveHistory(
       new Request("https://nanomesh.local/api/history", {
@@ -2668,6 +2722,194 @@ async function runRealSqliteClosureSuite() {
   const tokenZero = await signJWT({ userId: userZero, tokenVersion: 1 }, env.JWT_SECRET, 3600);
 
   // R04: Pre-deduction 403 insufficient_quota immediately releases lock & records FAILED terminal state
+
+  {
+    const uid = "cache-wallet-test";
+    db.prepare(
+      "INSERT INTO users(user_id,email,username,credits,token_version) VALUES (?,?,?,1,1)"
+    ).run(uid, "wallet@example.invalid", "cachewallet");
+    const token = await signJWT({ userId: uid, tokenVersion: 1 }, env.JWT_SECRET, 3600);
+    let calls = 0;
+    const isolatedEnv = {
+      ...env,
+      AI: {
+        async run(endpoint: string) {
+          if (endpoint === "@cf/meta/llama-3.1-8b-instruct-fp8") calls++;
+          return { response: "This answer is long enough for deterministic reuse." };
+        }
+      }
+    };
+    const ask = async (op: string, base?: string, custom?: string) => {
+      const res = await handleChat(
+        new Request("https://nanomesh.local/api/chat", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Cookie: "session=" + token },
+          body: JSON.stringify({
+            clientOpId: op,
+            reRouteMode: "switch_model",
+            chosenTemplateId: "tpl-sql-chat",
+            chosenRoleModels: { "role-sql-chat": "cf_sql_text" },
+            isReRun: !!base,
+            baseCommitId: base,
+            customNodePrompt: custom,
+            disableBrowserInference: true,
+            envelope: {
+              envelope_id: op,
+              session_id: "cache-wallet",
+              round_index: 1,
+              constraint_context: { target_language: "auto", output_style: "concise" },
+              instruction_payload: "Summarize this text"
+            }
+          })
+        }),
+        isolatedEnv
+      );
+      return res.text();
+    };
+    const catalogResponse = await worker.fetch(
+      new Request("https://nanomesh.local/api/models"),
+      env,
+      {} as ExecutionContext
+    );
+    assert.equal(catalogResponse.status, 200);
+    const catalog = (await catalogResponse.json()) as { models: Record<string, unknown>[] };
+    const image = catalog.models.find((m) => m.model_id === "cf-flux-schnell");
+    assert.equal(image?.cost_per_invocation, 2);
+    assert.equal(image?.cost_per_1k_tokens, 0);
+    assert.ok(catalog.models.every((m) => !("endpoint" in m) && !("auth_secret" in m)));
+    const fresh = await ask("warm");
+    assert.match(fresh, /"estimated_cost":1/);
+    assert.match(fresh, /"cost_per_invocation":0/);
+    assert.match(fresh, /"state_committed":true/);
+    const base = (db.prepare("SELECT run_id FROM dag_run_plans WHERE user_id=?").get(uid) as any)
+      .run_id;
+    assert.equal(calls, 1);
+    assert.equal(
+      (db.prepare("SELECT credits FROM users WHERE user_id=?").get(uid) as any).credits,
+      0
+    );
+    const hit = await ask("reuse", base);
+    assert.match(hit, /"cache_source":"deterministic_cache"/);
+    assert.match(hit, /"state_committed":true/);
+    assert.match(hit, /"total_cost":0/);
+    const miss = await ask("miss", base, "Use a new style");
+    assert.doesNotMatch(miss, /"state_committed":true/);
+    assert.match(miss, /"code":"insufficient_quota"/);
+    assert.match(miss, /"error_code":"insufficient_quota"/);
+    assert.equal(calls, 1, "A cache miss cannot invoke a paid model without a reservation");
+    assert.equal(
+      (db.prepare("SELECT credits FROM users WHERE user_id=?").get(uid) as any).credits,
+      0
+    );
+
+    // Zero-credit cache-pass-through miss in production with an active free browser standby
+    // must NOT silently failover to browser and must emit explicit insufficient_quota (403).
+    const prodUid = "cache-wallet-prod-standby-test";
+    db.prepare(
+      "INSERT INTO users(user_id,email,username,credits,token_version) VALUES (?,?,?,1,1)"
+    ).run(prodUid, "wallet-prod@example.invalid", "cachewalletprod");
+    const prodToken = await signJWT({ userId: prodUid, tokenVersion: 1 }, env.JWT_SECRET, 3600);
+    db.prepare(
+      `INSERT OR IGNORE INTO models
+       (model_id, display_name, provider, endpoint, modalities, in_modalities, out_modalities, tags, context_window, max_concurrency, precision, cost_per_1k_tokens, cost_per_invocation, status, inference_target, auth_mode, api_format)
+       VALUES ('browser_sql_free_standby', 'Free Browser Standby', 'WebGPU', 'onnx-community/SmolLM2-135M-Instruct-ONNX', '["text"]', '["text"]', '["text"]', '["#general"]', 4096, 100, 0.5, 0, 0, 'active', 'browser', 'none', 'workers_ai')`
+    ).run();
+    try {
+      const prodEnv = { ...isolatedEnv, ENVIRONMENT: "production" };
+      // Call 1: warm cache and consume the user's only credit (credits: 1 -> 0)
+      const warmProdRes = await handleChat(
+        new Request("https://nanomesh.local/api/chat", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Cookie: "session=" + prodToken },
+          body: JSON.stringify({
+            clientOpId: "warm-prod-standby",
+            chosenTemplateId: "tpl-sql-chat",
+            chosenRoleModels: { "role-sql-chat": "cf_sql_text" },
+            isReRun: false,
+            disableBrowserInference: false,
+            envelope: {
+              envelope_id: "warm-prod-standby",
+              session_id: "cache-wallet-prod",
+              round_index: 1,
+              constraint_context: { target_language: "auto", output_style: "concise" },
+              instruction_payload: "Warm deterministic cache in production mode"
+            }
+          })
+        }),
+        prodEnv
+      );
+      assert.match(await warmProdRes.text(), /"state_committed":true/);
+      const prodBase = (
+        db.prepare("SELECT run_id FROM dag_run_plans WHERE user_id=?").get(prodUid) as any
+      ).run_id;
+      assert.equal(calls, 2);
+      assert.equal(
+        (db.prepare("SELECT credits FROM users WHERE user_id=?").get(prodUid) as any).credits,
+        0
+      );
+
+      // Call 2: 0-credit request passes hasPossibleCache into executeDAGStream, misses L2 cache,
+      // and has browser_sql_free_standby in standby_models with allowStandbyFailover=true.
+      const prodMissRes = await handleChat(
+        new Request("https://nanomesh.local/api/chat", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Cookie: "session=" + prodToken },
+          body: JSON.stringify({
+            clientOpId: "miss-prod-with-browser-standby",
+            chosenTemplateId: "tpl-sql-chat",
+            chosenRoleModels: { "role-sql-chat": "cf_sql_text" },
+            isReRun: true,
+            baseCommitId: prodBase,
+            customNodePrompt: "Use a brand new uncached style",
+            disableBrowserInference: false,
+            envelope: {
+              envelope_id: "miss-prod-with-browser-standby",
+              session_id: "cache-wallet-prod",
+              round_index: 1,
+              constraint_context: { target_language: "auto", output_style: "concise" },
+              instruction_payload: "Warm deterministic cache in production mode"
+            }
+          })
+        }),
+        prodEnv
+      );
+      const prodMissBody = await prodMissRes.text();
+      assert.match(
+        prodMissBody,
+        /"browser_sql_free_standby"/,
+        "Test fixture must include the free browser standby in the arbitrated standby pool"
+      );
+      assert.doesNotMatch(
+        prodMissBody,
+        /client_exec_request|dag_handover/,
+        "Zero-credit primary cache miss must NEVER silently failover to a free browser standby"
+      );
+      assert.doesNotMatch(prodMissBody, /"state_committed":true/);
+      assert.match(prodMissBody, /event: dag_error/);
+      assert.match(prodMissBody, /"code":"insufficient_quota"/);
+      assert.match(prodMissBody, /"error_code":"insufficient_quota"/);
+      assert.match(prodMissBody, /可用积分不足/);
+      assert.doesNotMatch(prodMissBody, /未能取得有效结果/);
+      const prodFailRow = db
+        .prepare(
+          "SELECT commit_state, failure_status, failure_code FROM dag_run_plans WHERE user_id = ? AND session_id = ? AND client_op_id = ?"
+        )
+        .get(prodUid, "cache-wallet-prod", "miss-prod-with-browser-standby") as any;
+      assert.equal(prodFailRow?.commit_state, "FAILED");
+      assert.equal(prodFailRow?.failure_status, 403);
+      assert.equal(prodFailRow?.failure_code, "insufficient_quota");
+      assert.equal(calls, 2, "Production zero-credit miss must not invoke paid model");
+      assert.equal(
+        (db.prepare("SELECT credits FROM users WHERE user_id=?").get(prodUid) as any).credits,
+        0
+      );
+    } finally {
+      db.prepare("DELETE FROM models WHERE model_id = 'browser_sql_free_standby'").run();
+    }
+    console.log(
+      "  ✓ Paid cold run, free exact replay and blocked zero-credit cache miss (incl. production + browser standby guard)"
+    );
+  }
   const r04Sess = "sess_r04_quota";
   const r04Op = "op_r04_quota_1";
   const quotaFailRes = await handleChat(
@@ -3951,6 +4193,7 @@ async function runRealSqliteClosureSuite() {
       in_modalities: ["image"]
     };
     ocrNode.claimed_assets = [ocrAsset];
+    ocrNode.role.out_degree = 1; // The generic extraction uses the masked perception prompt.
     ocrNode.task_scope = "objective_full"; // Existing frozen plans can still carry this scope.
     if (idx) ocrNode.custom_prompt = "Read only the total field.";
     await acquireSessionExecutionLock(env, {
@@ -4028,6 +4271,54 @@ async function runRealSqliteClosureSuite() {
     "  [PASS] NM-REL-03 custom OCR becomes the latest summary without overwriting generic OCR"
   );
 
+  for (const variant of ["question", "multi", "invalid"]) {
+    const plan = buildSampleDag();
+    const item = plan.nodes[0];
+    item.role.in_modalities = ["image"];
+    item.role.out_degree = variant === "question" ? 0 : 1;
+    item.selected_model = {
+      ...item.selected_model,
+      model_id: "no-l1-" + variant,
+      endpoint: "@cf/test/llava",
+      modalities: ["image", "text"],
+      in_modalities: ["image"]
+    };
+    item.claimed_assets = [ocrAsset];
+    if (variant === "multi")
+      item.claimed_assets.push({ ...ocrAsset, asset_id: "second", source_digest: "other" });
+    let updates = -1;
+    const res = await new Response(
+      await executeDAGStream(
+        {
+          ...env,
+          AI: {
+            run: async () => ({
+              response:
+                variant === "invalid"
+                  ? "Please provide the missing input image for analysis."
+                  : "Specific detail from this question only."
+            })
+          }
+        },
+        plan,
+        structuredClone(ocrEnvelope),
+        {
+          userId: billingUser,
+          sessionId: ocrSession,
+          runId: "scope-" + variant,
+          onSettlePhaseBilling: async () => "settled",
+          onCompleteStateCommit: async ({ perceptualCacheUpdates }) => {
+            updates = perceptualCacheUpdates.length;
+            return {} as any;
+          }
+        }
+      )
+    ).text();
+    assert.equal(updates, 0, variant + res.slice(-400));
+  }
+  console.log(
+    "  ✓ Local question, mixed media and unusable output excluded from generic perception"
+  );
   const creditsBeforeJanus = balance();
   const janusSession = "browser-janus-text-image";
   const janusEnvelope = buildEnvelope(

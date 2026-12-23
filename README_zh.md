@@ -1,6 +1,6 @@
 <div align="center">
   <img src="docs/readme/hero.svg" alt="NanoMesh — 一套工作流，三层算力" width="100%" />
-  <p><strong>面向端侧、边缘与云端的多模态 AI 编排引擎。</strong></p>
+  <p><strong>跨浏览器、边缘与云端的多模态 AI 模型路由与工作流编排系统。</strong></p>
   <p>
     <a href="https://nano.andrewwangdev.com"><strong>在线工作台</strong></a> ·
     <a href="#产品界面">产品界面</a> ·
@@ -58,7 +58,7 @@ Worker 负责统一编排。D1 保存模板、运行状态、修订、历史、�
 
 1. **筛选：**校验启用状态、上下文容量和输入模态，选择兼容模板。
 2. **岗位解析：**输入输出模态匹配、有序能力标签及既定降级策略。
-3. **评分：**语义锚点、评分、上下文余量、算力层偏好和确定性会话扰动。
+3. **评分：**综合用户评分、上下文余量、算力层偏好和会话扰动。候选模型有有效专长向量时，加入语义相似度评分。
 4. **执行：**冻结主候选及兼容备用模型，流式反馈执行过程，提交权威结果。
 
 每条工作流按岗位需求和模型可用性选择算力层。
@@ -112,16 +112,7 @@ npm run format:check
 node scripts/check-browser-dependencies.mjs --advisories
 ```
 
-| 最近一次已验证基线（`599fbb0`，本地门禁） | 结果 |
-| :--- | :--- |
-| 单元测试套件 | 37 / 37 |
-| Worker 集成场景 | 30 / 30 |
-| SQLite 真实 D1 迁移 | 40 份成功应用 |
-| 多轮意图与资产召回套件 | 通过（意图单元、召回对照与离线回放核验） |
-| 浏览器依赖清单 | 20 项验证通过 |
-| 类型、Lint、格式与依赖安全门禁 | 通过 |
-
-分支实时状态：[GitHub Actions CI Quality Gate](https://github.com/AndrewWangDev/NanoMesh/actions/workflows/ci.yml)
+在 [CI 运行记录](https://github.com/AndrewWangDev/NanoMesh/actions/workflows/ci.yml) 中按提交查看结果。集成测试使用模拟推理服务，SQLite 测试从空库回放迁移。
 
 | 源码入口 | 文件 |
 | :--- | :--- |

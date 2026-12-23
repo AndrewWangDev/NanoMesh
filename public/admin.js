@@ -445,7 +445,7 @@ async function loadNodes(filter = currentNodeFilter) {
           </td>
           <td>
             <div style="font-size:0.85rem; font-family:'JetBrains Mono',monospace;">${n.context_window >= 1024 ? Math.round(n.context_window/1024) + 'K' : n.context_window} Tokens</div>
-            <span class="admin-meta-text">${Number(n.cost_per_1k_tokens).toFixed(2)} ⚡ / 1K</span>
+            <span class="admin-meta-text">${Number(n.cost_per_1k_tokens).toFixed(2)} ⚡ / 1K · ${Number(n.cost_per_invocation || 0).toFixed(2)} ⚡ / ${currentLang === "en" ? "call" : "次"}</span>
           </td>
           <td><span class="badge-pill ${statusClass}">${statusText}</span></td>
           <td style="text-align:right;">

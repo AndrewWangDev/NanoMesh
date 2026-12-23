@@ -19,7 +19,9 @@ export function estimateInputTokensFromTexts(texts: Array<string | null | undefi
   }
   return Math.max(1, Math.ceil(cjkChars * 1.2 + otherChars / 3));
 }
-
+export function inputTokenBudget(contextWindow: number, reserveOutputTokens: number): number {
+  return contextWindow - Math.min(reserveOutputTokens, Math.floor(contextWindow / 2));
+}
 /**
  * Step 1: Hard Filtering for Models
  * Drops models with user rating < 1.0, status inactive, or insufficient context window

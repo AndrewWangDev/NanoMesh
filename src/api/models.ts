@@ -13,7 +13,7 @@ export async function handleGetPublicModels(request: Request, env: Env): Promise
   try {
     const { results } = await env.DB.prepare(
       `SELECT model_id, display_name, provider, modalities, tags, context_window,
-              precision, user_rating, usage_count, cost_per_1k_tokens, status,
+              precision, user_rating, usage_count, cost_per_1k_tokens, cost_per_invocation, status,
               inference_target, browser_runtime, download_size_bytes, api_format
        FROM models
        WHERE status = 'active'

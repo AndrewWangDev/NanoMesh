@@ -16,12 +16,14 @@ import {
 } from "../orchestration/dispatcher";
 import {
   DispatchedBrowserHandshakeMeta,
+  consumedBeforeRetry,
   extractHandoverBundleFromStepOutputs,
   HANDOVER_KEY_FAILED_MODELS
 } from "../orchestration/slicing";
 import { estimateInputTokensFromTexts } from "../orchestration/subsistence";
 import {
   AssetOrigin,
+  InstantiatedDAGNode,
   CompletedBrowserNodeReceipt,
   Modality,
   NodeOutputFact,
@@ -60,6 +62,40 @@ import {
   sweepPendingR2Cleanups,
   verifySessionAssetR2Access
 } from "./session";
+
+export function phaseCost(nodes: InstantiatedDAGNode[]) {
+  let cost = 0;
+  for (const n of nodes) {
+    if (n.is_reducer || n.perceptual_cache_hit) continue;
+    if (n.selected_model.inference_target === "browser") break;
+    cost += calculateExpectedNodeCost(n.selected_model);
+  }
+  return cost;
+}
+
+// Only defer prepayment when this session could reuse a result. The dispatcher
+// still checks the exact signature and reserves each miss before inference.
+async function hasPossibleCache(
+  env: Env,
+  userId: string,
+  sessionId: string,
+  nodes: InstantiatedDAGNode[]
+) {
+  for (const n of nodes) {
+    if (n.is_reducer || n.perceptual_cache_hit) continue;
+    if (n.selected_model.inference_target === "browser") break;
+    if (n.role.out_modalities.includes("image")) continue;
+    if (
+      await env.DB.prepare(
+        "SELECT 1 AS hit FROM dag_execution_cache WHERE user_id=? AND session_id=? AND role_id=? AND model_id=? AND created_at >= datetime('now','-7 days') LIMIT 1"
+      )
+        .bind(userId, sessionId, n.role.role_id, n.selected_model.model_id)
+        .first()
+    )
+      return true;
+  }
+  return false;
+}
 
 /**
  * Lazy sweep for expired orphan handshake records and deferred R2 deletions.
@@ -835,6 +871,7 @@ export async function handleChat(
         : body.activeBranchSummary;
 
     orchestrationOptions = {
+      isReRun: effectiveIsReRun,
       reRouteMode: effectiveIsReRun
         ? body.reRouteMode === "switch_template"
           ? "switch_template"
@@ -1151,31 +1188,7 @@ export async function handleChat(
   let hasReservedCredit = false;
   let expectedCloudCost = 0;
   if (!dag.is_security_violation && !dag.is_unreachable && !dag.is_clarification_required) {
-    const isFirstNodeWebGPU = dag.nodes[0]?.selected_model?.inference_target === "browser";
-    const firstNodeHasCloudStandby = (dag.nodes[0]?.standby_models || []).some(
-      (m) => m.inference_target !== "browser"
-    );
-    const clientSupportsWebGPU =
-      body.capabilities?.webgpu_handover_v3 ?? !body.disableBrowserInference;
-
-    // Zero Pre-Deduction Law:
-    // If the first node is executed client-side via WebGPU, Phase 1 MUST NOT pre-deduct any credits!
-    if (!isFirstNodeWebGPU || !clientSupportsWebGPU) {
-      for (const n of dag.nodes) {
-        if (n.is_reducer || n.perceptual_cache_hit) {
-          continue;
-        }
-        if (n.selected_model && n.selected_model.inference_target !== "browser") {
-          expectedCloudCost += calculateExpectedNodeCost(n.selected_model);
-        } else if (clientSupportsWebGPU) {
-          // Reached a client WebGPU node, execution will handover here
-          break;
-        }
-      }
-      if (expectedCloudCost === 0 && firstNodeHasCloudStandby) {
-        expectedCloudCost = 1;
-      }
-    }
+    expectedCloudCost = phaseCost(dag.nodes);
   }
 
   try {
@@ -1198,7 +1211,12 @@ export async function handleChat(
         });
         return Response.json({ error: "phase_already_reserved" }, { status: 409 });
       }
-      if (reserveResult === "insufficient_quota") {
+      if (
+        reserveResult === "insufficient_quota" &&
+        (await hasPossibleCache(env, session.userId, envelope.session_id, dag.nodes))
+      ) {
+        expectedCloudCost = 0;
+      } else if (reserveResult === "insufficient_quota") {
         const quotaMsg = `可用积分不足，执行该工作流需预扣 ${expectedCloudCost} 积分，请先充值额度。`;
         await releaseLockOnAbort({
           outcome: "FAILED",
@@ -1217,7 +1235,7 @@ export async function handleChat(
           }
         );
       }
-      hasReservedCredit = true;
+      hasReservedCredit = reserveResult === "reserved";
     }
 
     // 5. Return SSE Stream (with pre-deduction tracking for atomic billing + plan identity + occupancy lifecycle)
@@ -1821,6 +1839,13 @@ export async function handleChatContinue(
       }
 
       // Transparently advance to Top Standby cloud model
+      phase1Bundle.consumedAssetIds = consumedBeforeRetry(
+        dag.nodes,
+        failedStepIdx,
+        effectiveEnvelope,
+        phase1Bundle,
+        claims.jti
+      );
       targetNode.selected_model = availableStandbys[0];
       targetNode.standby_models = availableStandbys.slice(1);
       targetNode.downgraded = true;
@@ -1992,32 +2017,32 @@ export async function handleChatContinue(
         { status: 409 }
       );
     }
-    for (const n of remainingNodes) {
-      if (n.is_reducer || n.perceptual_cache_hit) {
-        continue;
-      }
-      if (n.selected_model && n.selected_model.inference_target !== "browser") {
-        expectedContinueCost += calculateExpectedNodeCost(n.selected_model);
-      } else if (clientSupportsWebGPU) {
-        // Reached next client WebGPU step, execution will handover here
-        break;
-      }
-    }
+    expectedContinueCost = phaseCost(remainingNodes);
 
     const takeover =
       body.status === "candidate_failed" && planRunId && planExecOwner === "BROWSER_TAIL";
-    const reservation = await reservePhaseCredits(
-      env,
-      session.userId,
-      billingRunId,
-      resumePhaseLabel,
-      "resume",
-      expectedContinueCost,
-      claims.jti,
-      takeover ? effectiveEnvelope.session_id : undefined,
-      planRunId ? effectiveEnvelope.session_id : undefined,
-      handshakeClaimToken
-    );
+    const reserveResume = (cost: number) =>
+      reservePhaseCredits(
+        env,
+        session.userId,
+        billingRunId,
+        resumePhaseLabel,
+        "resume",
+        cost,
+        claims.jti,
+        takeover ? effectiveEnvelope.session_id : undefined,
+        planRunId ? effectiveEnvelope.session_id : undefined,
+        handshakeClaimToken
+      );
+    let reservation = await reserveResume(expectedContinueCost);
+    if (
+      reservation === "insufficient_quota" &&
+      expectedContinueCost > 0 &&
+      (await hasPossibleCache(env, session.userId, effectiveEnvelope.session_id, remainingNodes))
+    ) {
+      expectedContinueCost = 0;
+      reservation = await reserveResume(0);
+    }
     if (reservation !== "reserved") {
       const quota = reservation === "insufficient_quota";
       if (!quota) {

@@ -410,7 +410,7 @@ const translations = {
     'dag.route_fast': '低时延直出路线',
     'step.processing': '处理中...',
     'step.done': '完成',
-    'chat.est_cost': '预估: ~0 ⚡',
+    'chat.est_cost': '调度后估算',
     'chat.copy': '复制',
     'models.empty': '还没有上传模型',
     'error.unsupportedFile': '暂不支持此类型文件',
@@ -488,7 +488,7 @@ const translations = {
     'chat.credits.topup': '兑换积分',
     'chat.credits.empty': '暂无流水',
     'chat.welcome': '欢迎使用 NanoMesh',
-    'chat.subtitle': '具备自主认知的分布式AI调度系统',
+    'chat.subtitle': '跨浏览器、边缘与云端的多模态 AI 模型路由与工作流编排系统。',
     'chat.disclaimer': 'AI 可能会出错。请参阅<a href="/terms.html" target="_blank">服务条款</a>和<a href="/privacy.html" target="_blank">隐私政策</a>。',
     'chat.menu.quota': 'QUOTA',
     'chat.menu.points': '可用积分',
@@ -1152,7 +1152,7 @@ const translations = {
     'dag.route_fast': 'Fast / Direct Route',
     'step.processing': 'Processing...',
     'step.done': 'Done',
-    'chat.est_cost': 'Est: ~0 ⚡',
+    'chat.est_cost': 'Cost after routing',
     'chat.copy': 'Copy',
     'models.empty': 'No models uploaded yet',
     'error.unsupportedFile': 'Unsupported file type',
@@ -1230,7 +1230,7 @@ const translations = {
     'chat.credits.topup': 'Redeem credits',
     'chat.credits.empty': 'No transactions yet',
     'chat.welcome': 'Welcome to NanoMesh',
-    'chat.subtitle': 'Distributed AI orchestration system with autonomous cognition',
+    'chat.subtitle': 'Multi-tier AI model routing and DAG orchestration across browser, edge, and cloud.',
     'chat.disclaimer': 'AI may make mistakes. See the <a href="/terms.html" target="_blank">Terms of Service</a> and <a href="/privacy.html" target="_blank">Privacy Policy</a>.',
     'chat.menu.quota': 'QUOTA',
     'chat.menu.points': 'Available Points',
@@ -1648,7 +1648,9 @@ export function getCompactArbitrationText(isFirewall, isUnreachable, latency, is
 }
 
 export function init() {
-  const savedLocale = localStorage.getItem('nanomesh-lang');
+  let savedLocale;
+  try { savedLocale = localStorage.getItem('nanomesh-lang'); }
+  catch (error) { console.warn('Language preference unavailable', error); }
   if (savedLocale && translations[savedLocale]) {
     currentLocale = savedLocale;
   } else {

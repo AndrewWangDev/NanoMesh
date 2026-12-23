@@ -1,6 +1,6 @@
 <div align="center">
   <img src="docs/readme/hero.svg" alt="NanoMesh — One workflow. Three compute tiers." width="100%" />
-  <p><strong>Capability-aware, multimodal AI orchestration from browser to edge to cloud.</strong></p>
+  <p><strong>Multi-tier AI model routing and DAG orchestration across browser, edge, and cloud.</strong></p>
   <p>
     <a href="https://nano.andrewwangdev.com"><strong>Live workspace</strong></a> ·
     <a href="#see-it-in-action">Product tour</a> ·
@@ -58,7 +58,7 @@ The Worker coordinates orchestration. D1 stores workflow metadata, run state, re
 
 1. **Filter** active, context-compatible models and templates that can consume the request's modalities.
 2. **Resolve roles** by input/output compatibility and ordered capability tags; use the defined downgrade path when needed.
-3. **Rank** eligible models using semantic anchors, rating, context headroom, tier preference and deterministic session jitter.
+3. **Rank** eligible models by rating, context headroom, tier preference and deterministic session jitter. Models with valid anchor vectors can earn a semantic similarity bonus.
 4. **Execute** a resolved plan with primary and eligible standby models; stream events, then commit the authoritative result.
 
 Each workflow selects compute tiers based on role requirements and model availability.
@@ -112,16 +112,7 @@ npm run format:check
 node scripts/check-browser-dependencies.mjs --advisories
 ```
 
-| Latest verified baseline (`599fbb0`, local gate) | Result |
-| :--- | :--- |
-| Unit test suites | 37 / 37 |
-| Worker integration scenarios | 30 / 30 |
-| Real D1 SQLite migrations | 40 applied successfully |
-| Multi-turn intent & asset recall suites | Passed (unit, recall & offline eval verification) |
-| Browser dependency inventory | 20 entries verified |
-| Typecheck, lint, formatting and dependency gate | Passed |
-
-Live branch status: [GitHub Actions CI Quality Gate](https://github.com/AndrewWangDev/NanoMesh/actions/workflows/ci.yml)
+Find results by commit in the [CI runs](https://github.com/AndrewWangDev/NanoMesh/actions/workflows/ci.yml). Integration tests simulate inference providers. SQLite tests replay migrations against an empty database.
 
 | Code guide | Start here |
 | :--- | :--- |

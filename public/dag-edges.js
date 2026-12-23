@@ -245,7 +245,7 @@ function readOmittedCount(primary, legacy) {
 }
 
 function resolveNodeInputFactBundle(node) {
-  if (Array.isArray(node.actual_inputs)) {
+  if (!['unknown', 'planned'].includes(node.io_fact_source) && Array.isArray(node.actual_inputs)) {
     const facts = node.actual_inputs.map((f) => cloneFact(f, ORIGIN_ID)).filter(Boolean);
     const isL2Cache = node.cache_source === 'deterministic_cache' && facts.length === 0;
     const plannedFacts =
@@ -260,7 +260,7 @@ function resolveNodeInputFactBundle(node) {
       omittedCount: readOmittedCount(node.omitted_inputs_count, node.inputs_omitted_count)
     };
   }
-  if (node.io_fact_source === 'actual') {
+  if (node.io_fact_source === 'actual' && node.cache_source === 'deterministic_cache') {
     const isL2Cache = node.cache_source === 'deterministic_cache';
     const plannedFacts =
       isL2Cache && Array.isArray(node.claimed_inputs)
@@ -274,13 +274,13 @@ function resolveNodeInputFactBundle(node) {
       omittedCount: readOmittedCount(node.omitted_inputs_count, node.inputs_omitted_count)
     };
   }
-  if (node.io_fact_source === 'unknown') {
+  if (node.io_fact_source === 'unknown' || node.io_fact_source === 'actual') {
     return {
       factSource: 'unknown',
       facts: [],
       isL2Cache: node.cache_source === 'deterministic_cache' && !!node.cache_hit,
       plannedFacts: [],
-      omittedCount: 0
+      omittedCount: readOmittedCount(node.omitted_inputs_count,node.inputs_omitted_count)
     };
   }
   if (Array.isArray(node.claimed_inputs)) {
@@ -359,7 +359,7 @@ function resolveNodeOutputFactBundle(node, nodeId, liveGeneratedAssets, activeRu
   }
 
   const deduped = dedupeFacts(rawOutputs, 'output');
-  const factSource = Array.isArray(node.actual_outputs) || node.io_fact_source === 'actual'
+  const factSource = Array.isArray(node.actual_outputs)
     ? 'actual'
     : deduped.length > 0
       ? 'actual'

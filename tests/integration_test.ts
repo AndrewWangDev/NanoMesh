@@ -528,6 +528,18 @@ function createMockD1(store: TableStore) {
           // 11h. SELECT * FROM dag_execution_cache
           if (cleanSql.includes("FROM dag_execution_cache")) {
             let res = [...(store.dag_execution_cache || [])];
+            if (cleanSql.includes("SELECT 1 AS hit"))
+              return {
+                results: res
+                  .filter(
+                    (r) =>
+                      r.user_id === boundArgs[0] &&
+                      r.session_id === boundArgs[1] &&
+                      r.role_id === boundArgs[2] &&
+                      r.model_id === boundArgs[3]
+                  )
+                  .map(() => ({ hit: 1 })) as any
+              };
             if (cleanSql.includes("WHERE user_id = ? AND session_id = ? AND cache_key = ?")) {
               res = res.filter(
                 (r) =>
@@ -8878,6 +8890,7 @@ async function runIntegrationTests() {
     metadata: { client_timestamp: Date.now(), char_count_total: 10, estimated_input_tokens: 20 }
   };
   const dagReRouteTest = await runOrchestrationPipeline(env, envelopeToTest, {
+    isReRun: true,
     reRouteMode: "switch_model",
     chosenTemplateId: "tpl-direct-chat",
     hasPreviousRound: true,
@@ -13582,7 +13595,49 @@ async function runIntegrationTests() {
     );
   }
 
-  // 29b. Overlong 2-doc truncation + history_context present vs absent
+  for (const cached of [false, true]) {
+    if (cached) s29CacheStore.clear();
+    const isolated = structuredClone(s29ParallelDag);
+    for (const n of isolated.nodes) delete n.parallel_group;
+    if (cached) {
+      isolated.nodes[0].perceptual_cache_hit = true;
+      isolated.nodes[0].cached_output = "FIRST_IMAGE_ONLY";
+    }
+    s29AiCalls = [];
+    const events = parseS29Sse(
+      await new Response(
+        await executeDAGStream(s29Env, isolated, structuredClone(s29ParallelEnv), {
+          userId: s29User,
+          sessionId: "sess_s29_parallel",
+          runId: "serial" + cached
+        })
+      ).text()
+    );
+    const outputs = events.filter((e) => e.event === "node_complete").map((e) => e.data);
+    assert.equal(outputs.length, isolated.nodes.length);
+    for (const prep of outputs.slice(0, 4))
+      assert.ok(!prep.actual_inputs.some((f: any) => f.kind === "upstream_text"));
+    assert.deepEqual(
+      outputs[4].actual_inputs
+        .filter((f: any) => f.kind === "upstream_text")
+        .map((f: any) => f.source_node_id)
+        .sort(),
+      ["prep-asr-0", "prep-doc-0", "prep-img-0", "prep-img-1"]
+    );
+    if (!cached)
+      assert.equal(
+        s29AiCalls.length,
+        0,
+        "Serial roots use the same input signatures as parallel roots"
+      );
+    if (cached) {
+      assert.equal(s29AiCalls.length, 3);
+      assert.ok(!JSON.stringify(s29AiCalls.slice(0, -1)).includes("FIRST_IMAGE_ONLY"));
+      assert.ok(JSON.stringify(s29AiCalls.at(-1)).includes("FIRST_IMAGE_ONLY"));
+    }
+  }
+  console.log("  ✓ Independent serialized roots and reducer with and without cached perception");
+
   s29AiCalls = [];
   const docLong1 = {
     asset_id: "doc_long_1",

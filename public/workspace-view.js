@@ -1,6 +1,6 @@
 // Presentation only. Keep the live DAG mounted while its stream or local worker runs.
-import { resolveAssetOriginCommit } from './history-dag.js?v=20261222-ui3';
-import { computeSessionAssetPrefixes } from './asset-inspector.js?v=20261222-ui3';
+import { resolveAssetOriginCommit } from './history-dag.js?v=20261223-ui1';
+import { computeSessionAssetPrefixes } from './asset-inspector.js?v=20261223-ui1';
 
 const LANE_PALETTE_SIZE = 6;
 const GRAPH_PAD_X = 18;
@@ -713,7 +713,8 @@ export function createWorkspaceView(t, redrawWorkflow, closeInspector, callbacks
   function setViewMode(nextMode, { redrawLive = true } = {}) {
     const targetMode =
       nextMode === 'tree' || nextMode === 'history_dag' ? nextMode : 'workflow';
-    if (targetMode !== 'workflow' && switcher.hidden) return;
+    if (targetMode === 'tree' && switcher.hidden) return;
+    if (targetMode === 'history_dag' && switcher.hidden && !lastModel.rows.length) return;
     if (targetMode === 'history_dag' && !historyPanel) return;
 
     const prevMode = viewMode;
@@ -1657,7 +1658,7 @@ export function createWorkspaceView(t, redrawWorkflow, closeInspector, callbacks
       if (graphWrap) graphWrap.replaceChildren();
       if (detailEl) detailEl.replaceChildren();
       if (locateBtn) locateBtn.disabled = true;
-      setViewMode('workflow', { redrawLive: false });
+      if (viewMode !== 'history_dag' || !turns) setViewMode('workflow', { redrawLive: false });
       return;
     }
 

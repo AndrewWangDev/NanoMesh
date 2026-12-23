@@ -2,7 +2,7 @@
 
 [Product overview](../README.md) · [中文工程说明](engineering.zh-CN.md) · [Deployment](../DEPLOY.md)
 
-These notes describe the repository implementation. The local regression evidence below is verified at [`599fbb0`](https://github.com/AndrewWangDev/NanoMesh/tree/599fbb02280583c2d4e824500a83cdba2256e6e4); live branch checks run in [GitHub Actions CI](https://github.com/AndrewWangDev/NanoMesh/actions/workflows/ci.yml). Active models and endpoint availability depend on each deployment.
+These notes describe the implementation. Check [GitHub Actions CI](https://github.com/AndrewWangDev/NanoMesh/actions/workflows/ci.yml) for results by commit. Each deployment configures its own models and endpoints.
 
 ## 1. Request and asset model
 
@@ -20,7 +20,7 @@ Source: [`types.ts`](../src/orchestration/types.ts), [`public/app.js`](../public
 
 **Competence resolution.** Role input and output sets must fit the model's declared capabilities. Requisition tags are evaluated in priority order, not as one intersection of every fallback tag. If no tag-based candidate exists, the implementation can fall back to modality-only compatibility and apply a compensation prompt. Template relevance is scored through Workers AI; the fast-fail sentinel handles requests that do not meet the capability/confidence criteria.
 
-**Ranking.** The runtime uses `@cf/baai/bge-m3` through the Workers AI binding for semantic scoring. When no embedding is available, the semantic bonus contributes zero. It combines generalist prior, gated semantic similarity, rating, context headroom, tier affinity and session hash jitter:
+**Ranking.** When a role has eligible models with valid 1024-dimensional anchor vectors, the planner requests one `@cf/baai/bge-m3` embedding shared across ranked roles. Missing embeddings yield no semantic bonus. Manual model selection skips this ranking call. Stage 0A computes embeddings for historical asset retrieval separately. The score combines the following terms.
 
 $$
 S = \mu_0 + 1.25\max(0,s-0.65) + 0.25\frac{R_m}{5} + 0.15F + A_{tier} + J_{session}
@@ -35,7 +35,7 @@ $$
 | $A_{tier}$ | Browser +0.15, edge +0.10, other tiers 0 |
 | $J_{session}$ | Deterministic session/model hash jitter, 0–0.049 |
 
-The production implementation has `concurrency_penalty = 0`: it does not use transactionally updated global live connection counters in model scoring. The ranked list supplies the primary model and up to two eligible standbys. Frozen plans preserve model assignment and compatible revision semantics. The cost or latency of a route depends on the actual chosen models; a tier preference is not a measured optimality guarantee.
+The production implementation has `concurrency_penalty = 0`: it does not use transactionally updated global live connection counters in model scoring. The ranked list supplies the primary model and up to six eligible standbys. Frozen plans preserve model assignment and compatible revision semantics. The cost or latency of a route depends on the actual chosen models; a tier preference is not a measured optimality guarantee.
 
 Source: [`subsistence.ts`](../src/orchestration/subsistence.ts), [`competence.ts`](../src/orchestration/competence.ts), [`scoring.ts`](../src/orchestration/scoring.ts), [`dispatcher.ts`](../src/orchestration/dispatcher.ts).
 
@@ -105,6 +105,6 @@ Source: [`session.ts`](../src/api/session.ts), [`history.ts`](../src/api/history
 
 ## 7. Reproducing the regression evidence
 
-Run the documented commands in the repository root (`npm test`, `npm run typecheck:all`, `npm run lint`, `npm run format:check`, and `node scripts/check-browser-dependencies.mjs --advisories`). `npm test` runs six scripts: `tests/unit_test.ts` (core orchestration logic and browser VM flows), `tests/integration_test.ts` (simulated Worker dependencies, including nine browser/edge/VPS scheduling combinations), `tests/sqlite_state_closure_test.ts` (real in-memory SQLite migrations and state contracts with simulated R2/inference), `tests/intent_test.ts` (multi-turn intent arbitration rules), `tests/recall_test.ts` (Stage 0A recall ranking), and `tests/intent_eval.ts --verify` (offline verification of recorded Stage 0B/0C choices). Local verification at `599fbb0` passed 37 unit suites, 30 integration scenarios, 40 migrations, all three intent/recall suites, 20 browser dependency entries, and static/advisory checks; ongoing branch status is tracked by [GitHub Actions CI](https://github.com/AndrewWangDev/NanoMesh/actions/workflows/ci.yml). Production throughput, latency, hardware compatibility and authenticated live workflows require runtime measurements.
+Run the documented commands in the repository root (`npm test`, `npm run typecheck:all`, `npm run lint`, `npm run format:check`, and `node scripts/check-browser-dependencies.mjs --advisories`). `npm test` runs six scripts: `tests/unit_test.ts` (core orchestration logic and browser VM flows), `tests/integration_test.ts` (simulated Worker dependencies, including nine browser/edge/VPS scheduling combinations), `tests/sqlite_state_closure_test.ts` (real in-memory SQLite migrations and state contracts with simulated R2/inference), `tests/intent_test.ts` (multi-turn intent arbitration rules), `tests/recall_test.ts` (Stage 0A recall ranking), and `tests/intent_eval.ts --verify` (offline verification of recorded Stage 0B/0C choices). Production throughput, latency, hardware compatibility and authenticated live workflows require runtime measurements.
 
 [Earlier technical README](https://github.com/AndrewWangDev/NanoMesh/blob/ea6936c41a8701d75eb64e1118346ddf25ce8ba8/README.md#english) contains historical protocol examples. Use the current source and these notes for implementation semantics.

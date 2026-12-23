@@ -1,2 +1,2 @@
-import { init } from './i18n.js?v=20261222-ui3';
+import { init } from './i18n.js?v=20261223-ui1';
 init();

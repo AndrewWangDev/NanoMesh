@@ -1526,6 +1526,10 @@
   gap: 7px;
 }
 
+.history-dag-action-btn[hidden] {
+  display: none;
+}
+
 .history-dag-action-btn {
   display: inline-flex;
   align-items: center;

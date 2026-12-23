@@ -76,8 +76,8 @@ npx wrangler r2 bucket create nanomesh-assets
 ### 结算恢复与每日维护定时任务
 
 - 示例默认同时启用 `*/15 * * * *` 与 `0 3 * * *`。
-- `*/15 * * * *` 专责积分结算恢复：每次处理滞留的积分预占并重试最多 50 条待结算记录，全程无需访问 R2。
-- `0 3 * * *` 在每天 03:00 UTC 执行维护任务：全局重试并清空延迟 R2 删除队列（含已注销账号的前缀清理），清理过期验证码、交接记录和历史计数器，并回收 `tmp/` 中超过 24 小时且未被已提交资产或有效会话锁引用的孤儿对象。
+- `*/15 * * * *` 处理滞留预占、终止占用过期且无预占的浏览器尾节点运行，并重试最多 50 条待结算记录。此任务不清理 R2。
+- `0 3 * * *` 在每天 03:00 UTC 执行维护任务，同时执行结算恢复，按预算重试延迟 R2 删除队列（含已注销账号的前缀清理），清理过期验证码、交接记录和历史计数器，并回收 `tmp/` 中超过 24 小时且未被已提交资产或有效会话锁引用的孤儿对象。
 - 所有定时任务关闭时，已登录的管理员可在 `/admin` 的「兑换码管理 → 积分结算恢复」查看积压并重试。页面从同源发送 `POST /api/admin/billing/retry`。该入口执行相同的结算恢复，并返回处理条数及最老待结算记录的等待时间。批次失败返回 HTTP 503。
 
 在 Worker 的 **Settings → Trigger Events → View events** 查看最近的触发记录。可对 Worker 日志中的 `[BillingRetry] Pending settlements need attention` 配置告警，用于发现单笔恢复失败或等待至少一小时的待结算记录。[Cloudflare 定时任务文档](https://developers.cloudflare.com/workers/configuration/cron-triggers/#view-past-events)
@@ -105,8 +105,8 @@ npx wrangler secret put ADMIN_PASSWORD
 # 用户身份认证与会话签发 JWT 密钥 (至少 32 字符随机串, 必填)
 npx wrangler secret put JWT_SECRET
 
-# 外部重节点 (VPS) 动态通信签名专用密钥 (节点选择 jwt_ephemeral 且无节点专用密钥时使用)
-npx wrangler secret put HEAVY_JWT_SECRET
+# 仅在短效 JWT 节点未配置独立密钥时需要全局密钥
+# npx wrangler secret put HEAVY_JWT_SECRET
 
 # Cloudflare Turnstile 密钥 (必填)
 npx wrangler secret put TURNSTILE_SECRET_KEY
@@ -158,7 +158,7 @@ Worker 对部分 API 操作实施限流。需要额外的流量控制时，可�
 
 ### 1. 轻节点 (Light Node - Browser WebGPU)
 
-1. 在 `/admin` 点击「声明算力节点」，在「部署层级 (Target Layer)」选择「轻节点 (Browser / WebGPU)」。
+1. 在 `/admin` 的「算力节点管理」点击「声明算力节点」，在「部署层级 (Target Layer)」选择「轻节点 (Browser / WebGPU)」。
 2. 填写唯一的 NanoMesh 模型 ID。在端点栏填写 Hugging Face 模型仓库 ID，例如 `onnx-community/SmolLM2-135M-Instruct-ONNX-GQA`。
 3. 选择包含任务所需 Transformers.js 配置、分词器或处理器及 ONNX 文件的仓库。按实际能力填写输入、输出模态和能力标签。
 4. 通用浏览器模型可填写完整的 40 位 Hugging Face 提交 SHA。内置 Janus 文生图使用 [`local-image-generation.js`](public/local-image-generation.js) 固定的版本。
@@ -170,34 +170,33 @@ Worker 对部分 API 操作实施限流。需要额外的流量控制时，可�
 
 ### 2. 中节点 (Medium Node - Workers AI Edge)
 Worker 通过 Workers AI 绑定调用模型。当前可用模型请查阅 [Workers AI 模型目录](https://developers.cloudflare.com/workers-ai/models/)。
-1. 点击「声明算力节点」。
-2. 在「部署层级 (Target Layer)」选择「中节点 (Edge / Cloudflare)」。
-3. 在「协议格式 (api_format)」选择「Cloudflare Workers AI」。
-4. 在「调用端点 (endpoint)」填入完整的 Cloudflare 模型 ID。
-   - 文本生成可用 `@cf/meta/llama-3.2-3b-instruct`。
-   - 视觉理解可用 `@cf/meta/llama-3.2-11b-vision-instruct`。使用前请查阅模型许可和可接受使用政策，并按 Cloudflare 的说明完成首次调用确认。[Cloudflare 模型说明](https://developers.cloudflare.com/workers-ai/models/llama-3.2-11b-vision-instruct/)
-5. 在「鉴权模式 (auth_mode)」选择「无鉴权 / 内部调用 (none)」。
-6. 填写模型的输入、输出模态和能力标签，保存为启用状态，再检查模型是否出现在目标岗位的胜任模型列表。
+1. 点击「声明算力节点」，在「部署层级」选择「中节点 (Edge / Cloudflare)」。
+2. 在「协议格式」选择「Cloudflare Workers AI」。
+3. 在「调用端点」填写完整模型 ID。例如种子配置中的 `@cf/qwen/qwen2.5-coder-32b-instruct`（代码）或 `@cf/openai/whisper`（转录）。部署时请核对目录、许可和账号可用性。
+4. 在「鉴权模式」选择「无鉴权 / 内部调用 (none)」。
+5. 填写模型的输入、输出模态和能力标签，保存为启用状态，再检查模型是否出现在目标岗位的胜任模型列表。
 
 ---
 
 ### 3. 重节点 (Heavy Node - 自备 VPS / 商业 API)
-NanoMesh 统一抽象了标准化协议接口，支持自建算力与第三方商用 API 两种形态：
+空库先执行全部迁移，再创建账号或开放服务。迁移 `0039` 会停用并清空新安装中预置重节点的地址。已有用户、运行记录或自定义地址、密钥的实例保留原配置，升级时请在「算力节点管理」核对端点。
+
+使用外部模型时，在 `/admin` 选择「声明算力节点」或编辑停用的示例，选择「重节点 (Dedicated / Cloud API)」。填入你控制或授权的 HTTPS 地址，核对协议、凭据、模态和价格后再启用。替换前将旧节点的「节点状态」设为「停用下线」并保存。已冻结的运行保留原端点，待其结束后再关闭旧服务。
 
 #### 形态 A：接入商业大模型 API（如 Google AI Studio / DeepSeek）
 1. **接口协议格式**：
    - 接入 Google Gemini 时选择 `Google AI Studio (Gemini REST)`，填入显式模型地址 `https://generativelanguage.googleapis.com/v1beta/models/<远程模型名>`（仅当节点 `model_id` 与远程 Gemini 模型名完全一致时才可填写基础路径 `.../v1beta/models`）。NanoMesh 会按当前流式/非流式或生图模式自动规范追加 `:generateContent` 或 `:streamGenerateContent?alt=sse`，并仅通过 `x-goog-api-key` 发送密钥。
    - 若使用 DeepSeek / OpenAI 兼容接口：选择 `OpenAI 兼容协议 (/v1/chat/completions)`，终端地址填入如 `https://api.deepseek.com/v1/chat/completions`；
-2. **鉴权方式**：选择 `静态 Bearer 令牌 (API Key)`；
+2. **鉴权方式**：选择 `静态 API Key (Bearer / x-goog-api-key)`；
 3. 填入 API Key。管理页面查看节点时会遮罩已配置的密钥。
 4. 保存后，该节点即可作为复杂任务的保底算力。
 
 #### 形态 B：接入自家 VPS / 私网 GPU 服务器
 若你拥有一台自建 GPU 服务器（例如装有 vLLM、Ollama 或 FastAPI 的云主机）：
-1. **接口协议格式**：选择 `OpenAI 兼容协议`；
+1. **接口协议格式**：选择 `OpenAI 兼容协议 (/v1/chat/completions)`；
 2. **终端调用地址**：填写你的 VPS 域名（如 `https://gpu.yourdomain.com/v1/chat/completions`）；
    *(注意：NanoMesh 内置 SSRF 防御守卫，禁止填写 `127.0.0.1` 或内网私有 IP)*
-3. **鉴权方式**：选择 `动态短期 JWT 凭据 (jwt_ephemeral)`；
+3. **鉴权方式**：选择 `防重放防篡改短效 JWT 凭据 (jwt_ephemeral)`；
 4. **认证凭据**：填入该节点的私有通信密钥（或在 Step 5 配置全局 `HEAVY_JWT_SECRET`）；
 5. NanoMesh 通过 `Authorization: Bearer <token>` 发送签名 JWT。令牌有效期为 60 秒，携带请求体的 SHA-256 摘要和唯一的 `jti`。接收网关负责校验签名、过期时间和请求体摘要，并在令牌有效期内拒绝重复使用的 `jti`。
 

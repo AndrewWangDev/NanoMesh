@@ -2,7 +2,7 @@
 
 [产品首页](../README_zh.md) · [English](engineering.md) · [部署指南](../DEPLOY_zh.md)
 
-本文说明仓库中的实现。下方回归结果已在 [`599fbb0`](https://github.com/AndrewWangDev/NanoMesh/tree/599fbb02280583c2d4e824500a83cdba2256e6e4) 完成本地核验；分支实时状态见 [GitHub Actions CI](https://github.com/AndrewWangDev/NanoMesh/actions/workflows/ci.yml)。各部署的启用模型和端点可用性由实际配置决定。
+本文说明仓库中的实现。请在 [GitHub Actions CI](https://github.com/AndrewWangDev/NanoMesh/actions/workflows/ci.yml) 按提交核对验证结果。启用的模型及端点由部署方配置。
 
 ## 1. 请求协议与资产
 
@@ -20,7 +20,7 @@
 
 **岗位胜任力：**岗位输入、输出集合均需得到模型支持；能力标签按优先级逐个尝试，而不是同时要求所有降级标签。当标签无匹配时，可按模态回退并注入补偿 Prompt。模板相关度及能力边界由 Workers AI 辅助判断，无法满足时返回 fast-fail 哨兵。
 
-**模型评分：**Worker 通过 Workers AI 绑定调用 `@cf/baai/bge-m3` 生成用于语义评分的向量。未取得向量时，语义加分为零。实际运行公式为
+**模型评分：**按岗位筛选后，至少一个候选有有效的 1024 维专长向量时，才为模型排序请求 `@cf/baai/bge-m3`。同一计划共享一次请求，未取得向量时语义加分为零。手动指定模型跳过这次评分。Stage 0A 的历史资产召回独立计算。评分公式为
 
 $$
 S = \mu_0 + 1.25\max(0,s-0.65) + 0.25\frac{R_m}{5} + 0.15F + A_{tier} + J_{session}
@@ -35,7 +35,7 @@ $$
 | $A_{tier}$ | Browser +0.15，Edge +0.10，其他层 0 |
 | $J_{session}$ | 基于会话及模型 ID 的确定性扰动，0–0.049 |
 
-当前 `concurrency_penalty = 0`，不在评分中依赖全局实时连接计数。排序生成主候选和最多两个兼容备用；冻结计划保留模型及版本身份。算力层偏好并不等价于已经证明的成本或时延全局最优。
+当前 `concurrency_penalty = 0`，不在评分中依赖全局实时连接计数。排序生成主候选和最多六个兼容备用；冻结计划保留模型及版本身份。算力层偏好并不等价于已经证明的成本或时延全局最优。
 
 参考 [`subsistence.ts`](../src/orchestration/subsistence.ts)、[`competence.ts`](../src/orchestration/competence.ts)、[`scoring.ts`](../src/orchestration/scoring.ts)。
 
@@ -104,6 +104,6 @@ $$
 
 ## 7. 测试证据
 
-在仓库根目录执行 `npm test`、`npm run typecheck:all`、`npm run lint`、`npm run format:check` 与 `node scripts/check-browser-dependencies.mjs --advisories`。其中 `npm test` 顺序运行 6 组脚本：`tests/unit_test.ts`（核心编排与浏览器 VM 流程）、`tests/integration_test.ts`（模拟 Worker 依赖与九种端/边/云算力组合）、`tests/sqlite_state_closure_test.ts`（真实内存 SQLite 迁移与状态契约，模拟 R2/推理）、`tests/intent_test.ts`（多轮意图仲裁规则）、`tests/recall_test.ts`（Stage 0A 召回排序）及 `tests/intent_eval.ts --verify`（Stage 0B/0C 离线回放核验）。在 `599fbb0` 基线的本地门禁中，37 个单元套件、30 个集成场景、40 份迁移、3 组意图/召回套件、20 项浏览器依赖与静态/安全门禁全部通过；持续集成状态见 [GitHub Actions CI](https://github.com/AndrewWangDev/NanoMesh/actions/workflows/ci.yml)。生产吞吐量、延迟、硬件兼容性和真实模型流程需要在对应环境中实测验证。
+在仓库根目录执行 `npm test`、`npm run typecheck:all`、`npm run lint`、`npm run format:check` 与 `node scripts/check-browser-dependencies.mjs --advisories`。其中 `npm test` 顺序运行 6 组脚本：`tests/unit_test.ts`（核心编排与浏览器 VM 流程）、`tests/integration_test.ts`（模拟 Worker 依赖与九种端/边/云算力组合）、`tests/sqlite_state_closure_test.ts`（真实内存 SQLite 迁移与状态契约，模拟 R2/推理）、`tests/intent_test.ts`（多轮意图仲裁规则）、`tests/recall_test.ts`（Stage 0A 召回排序）及 `tests/intent_eval.ts --verify`（Stage 0B/0C 离线回放核验）。生产吞吐量、延迟、硬件兼容性和真实模型流程需要在对应环境中实测验证。
 
 历史版本中的协议示例可从[原中文 README](https://github.com/AndrewWangDev/NanoMesh/blob/ea6936c41a8701d75eb64e1118346ddf25ce8ba8/README_zh.md)查阅。以当前源码和本说明为准，不将历史设计指标视作实际保证。
