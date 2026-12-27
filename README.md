@@ -86,7 +86,7 @@ Open the canvas to follow the workflow and see which models are running. To refi
 
 ## Self-hosting
 
-**Requirements:** Node.js 22.12+, Cloudflare Workers, D1, R2 and Workers AI; configure the authentication, mail and storage credentials described in the deployment guide.
+**Requirements:** Node.js 22.19+, Cloudflare Workers, D1, R2 and Workers AI; configure the authentication, mail and storage credentials described in the deployment guide.
 
 ```bash
 git clone https://github.com/AndrewWangDev/NanoMesh.git

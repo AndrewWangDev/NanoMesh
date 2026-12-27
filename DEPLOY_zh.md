@@ -30,7 +30,7 @@ Worker 协调工作流，D1 保存工作流状态和积分账本，R2 保存上�
 
 ### 前置环境
 
-- [Node.js 22.12.0 或更新版本](https://nodejs.org/)及 npm。
+- [Node.js 22.19.0 或更新版本](https://nodejs.org/)及 npm。
 - 可使用 Workers、D1、R2 和 Workers AI 的 [Cloudflare 账户](https://dash.cloudflare.com/)。
 - 与站点对应的 Turnstile 组件，以及通过验证的 Resend 发信地址。
 

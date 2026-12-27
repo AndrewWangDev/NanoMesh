@@ -86,7 +86,7 @@ Worker 负责统一编排。D1 保存模板、运行状态、修订、历史、�
 
 ## 自主部署
 
-**环境：**Node.js 22.12+，Cloudflare Workers、D1、R2、Workers AI，以及部署指南中列出的认证、邮件和存储配置。
+**环境：**Node.js 22.19+，Cloudflare Workers、D1、R2、Workers AI，以及部署指南中列出的认证、邮件和存储配置。
 
 ```bash
 git clone https://github.com/AndrewWangDev/NanoMesh.git

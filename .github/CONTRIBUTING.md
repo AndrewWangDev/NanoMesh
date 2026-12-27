@@ -8,7 +8,7 @@ By participating in this project, you agree to abide by our [Code of Conduct](CO
 
 ## Getting started
 
-Use Node.js 22.12.0 or later and npm. For browser inference changes, test with a browser and device that support the model's WebGPU or Wasm requirements.
+Use Node.js 22.19.0 or later and npm. For browser inference changes, test with a browser and device that support the model's WebGPU or Wasm requirements.
 
 1. Fork and clone the repository, then run `npm ci` from the cloned root. The project scripts use the lockfile's Wrangler version.
 2. Follow the [local development guide](../DEPLOY.md#local-worker-setup) to copy the example config, set local secrets and apply migrations to local D1.

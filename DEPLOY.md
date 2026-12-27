@@ -30,7 +30,7 @@ The Worker coordinates workflows. D1 stores workflow state and accounting record
 
 ### Prerequisites
 
-- [Node.js 22.12.0 or later](https://nodejs.org/) and npm.
+- [Node.js 22.19.0 or later](https://nodejs.org/) and npm.
 - A [Cloudflare account](https://dash.cloudflare.com/) with Workers, D1, R2 and Workers AI.
 - A Turnstile widget for your site and a verified Resend sender for email verification.
 
