@@ -7976,6 +7976,7 @@ async function runUnitTests() {
   }));
   const secondStarted = Promise.withResolvers<void>();
   const secondResult = Promise.withResolvers<{ response: string }>();
+  const batchOutcome = Promise.withResolvers<"FAILED" | "ABORTED">();
   const providerCalls: string[] = [];
   let writesAfterFailure = 0;
   let parallelRunFinished = false;
@@ -7997,20 +7998,34 @@ async function runUnitTests() {
   const parallelStream = await executeDAGStream(parallelEnv, parallelDag, sampleEnvelope, {
     userId: "unit-parallel",
     onCompleteStateCommit: async () => assert.fail("Failed batch must never commit"),
-    onFinishWithoutCommit: async () => {
+    onFinishWithoutCommit: async ({ outcome }) => {
       parallelRunFinished = true;
+      batchOutcome.resolve(outcome);
     }
   });
   const parallelEvents = new Response(parallelStream).text();
-  await secondStarted.promise;
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  assert.equal(
-    parallelRunFinished,
-    true,
-    "Settle after the local sibling aborts, even if the provider never returns"
+  // Either provider may start first. Keep the sibling pending until failure and stream closure.
+  const deadline = Promise.withResolvers<never>();
+  const finishTimer = setTimeout(
+    () => deadline.reject(new Error("Timed out waiting for the failed batch to finish")),
+    5000
   );
-  assert.equal(providerCalls.length, 2, "Do not take queued work after the first failure");
-  secondResult.resolve({ response: "This late sibling output must never enter the node cache" });
+  try {
+    const [, outcome] = await Promise.race([
+      Promise.all([secondStarted.promise, batchOutcome.promise, parallelEvents]),
+      deadline.promise
+    ]);
+    assert.equal(outcome, "FAILED");
+    assert.equal(
+      parallelRunFinished,
+      true,
+      "Settle after the local sibling aborts, even if the provider never returns"
+    );
+    assert.equal(providerCalls.length, 2, "Do not take queued work after the first failure");
+  } finally {
+    clearTimeout(finishTimer);
+    secondResult.resolve({ response: "This late sibling output must never enter the node cache" });
+  }
   const failedBatchSse = await parallelEvents;
   await new Promise<void>((resolve) => setImmediate(resolve));
   assert.equal(parallelRunFinished, true);
